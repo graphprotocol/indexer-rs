@@ -173,6 +173,8 @@ max_receipts_per_request = 10000
 # Key-Value of all senders and their aggregator endpoints
 0x6AA2Ace7Ec77C06C1DAb1b0aFaC9d56d9C9D0e50 = "https://tap-aggregator.network.thegraph.com"
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"
+0xd46b87020AB3E8B4E5A64EC7c0e3496142c5CA1B = "https://tap-aggregator-arbitrum-one.graphops.xyz"
+0x382411dE4eaed896E289E6b57B3F48A766980e1F = "https://tap-aggregator-arbitrum-one.graphops.xyz"
 
 # DIPs (Direct Indexing Payments)
 # These fields are consumed by the public `/dips/info` HTTP endpoint. External
