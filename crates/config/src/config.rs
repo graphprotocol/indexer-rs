@@ -314,8 +314,8 @@ impl Config {
             );
         }
 
-        // DIPs settings are checked by `DipsConfig::validate` when the service starts DIPs, so a
-        // DIPs problem turns DIPs off instead of also stopping tap-agent, which shares this.
+        // `validate_dips` checks the DIPs settings when the service starts DIPs, so a DIPs
+        // problem turns DIPs off instead of also stopping tap-agent, which shares this.
 
         // Warn about auth tokens over cleartext HTTP (TRST-L-3)
         // This is a security risk as tokens can be intercepted
@@ -745,27 +745,52 @@ impl Default for DipsConfig {
     }
 }
 
-impl DipsConfig {
-    /// Checks the settings DIPs needs. The service runs this when it starts DIPs and runs on
-    /// without DIPs if it fails; `Config::validate` leaves it out because tap-agent shares that.
-    pub fn validate(&self) -> Result<(), String> {
-        // A zero period panics the role refresh task, since tokio rejects it.
-        if self.role_refresh_interval_secs == 0 {
-            return Err("dips.role_refresh_interval_secs must be greater than 0".to_string());
-        }
-        if self.recurring_collector.is_none() {
-            return Err("dips.recurring_collector must be set when DIPs is enabled".to_string());
-        }
-        if self.port.is_some() {
-            return Err(format!(
+/// The DIPs settings once [`Config::validate_dips`] has found everything DIPs needs.
+#[derive(Debug)]
+pub struct DipsSettings<'a> {
+    pub dips: &'a DipsConfig,
+    pub recurring_collector: Address,
+    pub indexing_payments: &'a SubgraphConfig,
+}
+
+impl Config {
+    /// Checks the settings DIPs needs and reports every problem at once; `None` when DIPs is
+    /// off. The service runs this before starting DIPs and runs without DIPs if it fails.
+    pub fn validate_dips(&self) -> Option<Result<DipsSettings<'_>, String>> {
+        let dips = self.dips.as_ref()?;
+        let mut problems = Vec::new();
+        if dips.port.is_some() {
+            problems.push(format!(
                 "dips.port is no longer configurable. The payer delivers agreement proposals \
-                 to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
-                 indexer unreachable, with no error on either side. Remove the line. If a \
-                 proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
-                 where you like with dips.host."
+                     to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
+                     indexer unreachable, with no error on either side. Remove the line. If a \
+                     proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
+                     where you like with dips.host."
             ));
         }
-        Ok(())
+        if dips.recurring_collector.is_none() {
+            problems.push("dips.recurring_collector must be set when DIPs is enabled.".to_string());
+        }
+        if self.subgraphs.indexing_payments.is_none() {
+            problems
+                .push("subgraphs.indexing_payments must be set when DIPs is enabled.".to_string());
+        }
+        // A zero period panics the role refresh task, since tokio rejects it.
+        if dips.role_refresh_interval_secs == 0 {
+            problems.push("dips.role_refresh_interval_secs must be greater than 0.".to_string());
+        }
+        Some(
+            match (dips.recurring_collector, &self.subgraphs.indexing_payments) {
+                (Some(recurring_collector), Some(indexing_payments)) if problems.is_empty() => {
+                    Ok(DipsSettings {
+                        dips,
+                        recurring_collector,
+                        indexing_payments,
+                    })
+                }
+                _ => Err(problems.join(" ")),
+            },
+        )
     }
 }
 
@@ -1679,29 +1704,13 @@ mod tests {
         );
     }
 
-    /// A config that still sets the removed `dips.port` must keep DIPs off with an explanation,
-    /// rather than bind somewhere the payer never dials and receive nothing.
-    #[test]
-    fn test_dips_port_is_rejected() {
-        // Arrange
-        let mut config: Config = toml::from_str(
+    fn maximal_config() -> Config {
+        toml::from_str(
             fs::read_to_string("maximal-config-example.toml")
                 .unwrap()
                 .as_str(),
         )
-        .unwrap();
-        config.dips.as_mut().unwrap().port = Some("7601".to_string());
-
-        // Act
-        let result = config.dips.unwrap().validate();
-
-        // Assert
-        let err = result.expect_err("a config setting dips.port should be rejected");
-        assert!(
-            err.contains("dips.port is no longer configurable")
-                && err.contains(&super::DIPS_GRPC_PORT.to_string()),
-            "the error should name the removed field and the port the payer dials, got: {err}"
-        );
+        .unwrap()
     }
 
     /// A `[dips]` section written before `dips.port` was removed, and before the collector
@@ -1710,12 +1719,7 @@ mod tests {
     #[test]
     fn test_old_dips_section_still_loads() {
         // Arrange
-        let mut config: Config = toml::from_str(
-            fs::read_to_string("maximal-config-example.toml")
-                .unwrap()
-                .as_str(),
-        )
-        .unwrap();
+        let mut config = maximal_config();
         let dips = config.dips.as_mut().unwrap();
         dips.port = Some("7601".to_string());
         dips.recurring_collector = None;
@@ -1731,19 +1735,47 @@ mod tests {
         );
     }
 
-    /// The example config's `[dips]` section must pass the checks DIPs runs at startup.
+    /// An old `[dips]` section gets every problem in 1 message, the port first, so the operator
+    /// can fix them all before the next restart instead of 1 per restart.
     #[test]
-    fn test_dips_validate_accepts_example_config() {
+    fn test_validate_dips_reports_every_problem_at_once() {
         // Arrange
-        let config: Config = toml::from_str(
-            fs::read_to_string("maximal-config-example.toml")
-                .unwrap()
-                .as_str(),
-        )
-        .unwrap();
+        let mut config = maximal_config();
+        let dips = config.dips.as_mut().unwrap();
+        dips.port = Some("7601".to_string());
+        dips.recurring_collector = None;
+        dips.role_refresh_interval_secs = 0;
+        config.subgraphs.indexing_payments = None;
 
         // Act
-        let result = config.dips.unwrap().validate();
+        let err = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect_err("these settings should be rejected");
+
+        // Assert
+        assert!(
+            err.starts_with("dips.port is no longer configurable")
+                && err.contains(&super::DIPS_GRPC_PORT.to_string()),
+            "the port problem should come first and name the port the payer dials, got: {err}"
+        );
+        for setting in [
+            "dips.recurring_collector",
+            "subgraphs.indexing_payments",
+            "dips.role_refresh_interval_secs",
+        ] {
+            assert!(err.contains(setting), "missing {setting} in: {err}");
+        }
+    }
+
+    /// The example config must give DIPs everything it needs.
+    #[test]
+    fn test_validate_dips_accepts_example_config() {
+        // Arrange
+        let config = maximal_config();
+
+        // Act
+        let result = config.validate_dips().expect("the example turns DIPs on");
 
         // Assert
         assert!(
@@ -1752,18 +1784,18 @@ mod tests {
         );
     }
 
-    /// Without the collector address DIPs cannot check who signed a proposal.
+    /// Without a `[dips]` section there is nothing for DIPs to check.
     #[test]
-    fn test_dips_validate_requires_recurring_collector() {
+    fn test_validate_dips_is_none_without_dips() {
         // Arrange
-        let dips = crate::DipsConfig::default();
+        let mut config = maximal_config();
+        config.dips = None;
 
         // Act
-        let result = dips.validate();
+        let result = config.validate_dips();
 
         // Assert
-        let err = result.expect_err("DIPs without a collector address should be rejected");
-        assert!(err.contains("dips.recurring_collector"), "got: {err}");
+        assert!(result.is_none());
     }
 
     /// Test that maximal config with DIPS section parses correctly.

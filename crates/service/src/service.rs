@@ -11,7 +11,9 @@ use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
 use clap::Parser;
 use graph_networks_registry::NetworksRegistry;
-use indexer_config::{Config, DipsConfig, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT};
+use indexer_config::{
+    Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
+};
 use indexer_dips::{
     database::PsqlRcaStore,
     ipfs::IpfsClient,
@@ -108,15 +110,6 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await;
 
-    // DIPs reads the agreement-manager role set from the indexing-payments subgraph; build
-    // its client before the router consumes graph_node. If it is missing, DIPs reports that.
-    let indexing_payments_subgraph = match (&config.dips, &config.subgraphs.indexing_payments) {
-        (Some(_), Some(subgraph_config)) => Some(
-            create_subgraph_client(http_client.clone(), &config.graph_node, subgraph_config).await,
-        ),
-        _ => None,
-    };
-
     // V2 escrow accounts are in the network subgraph, not a separate escrow_v2 subgraph
 
     // This binary runs no migrations: indexer-agent owns the schema, and migrations/ here is for
@@ -170,45 +163,59 @@ pub async fn run() -> anyhow::Result<()> {
     // Create a cancellation token for coordinated graceful shutdown
     let shutdown_token = CancellationToken::new();
 
-    // DIPS: RecurringCollectionAgreement validation and storage. An init
-    // failure here must not take down query serving: log it loudly and run
-    // without DIPs instead. /dips/info and the metric reflect the outcome.
-    let dips_info_state = match config.dips.as_ref() {
-        Some(dips) => match start_dips(
-            dips,
-            blockchain_chain_id,
-            indexing_payments_subgraph,
-            &ipfs_url,
-            database.clone(),
-            indexer_address,
-            &shutdown_token,
-        )
-        .await
-        {
-            Ok(()) => {
-                DIPS_ENABLED.set(1);
-                Some(DipsInfoState::Available {
-                    min_grt_per_30_days: dips
-                        .min_grt_per_30_days
-                        .iter()
-                        .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
-                        .collect(),
-                    min_grt_per_billion_entities_per_30_days: format_grt(
-                        dips.min_grt_per_billion_entities_per_30_days.wei(),
-                    ),
-                })
+    // DIPS: RecurringCollectionAgreement validation and storage. A settings problem or init
+    // failure must not take down query serving: log it loudly and run without DIPs instead.
+    // /dips/info and the metric reflect the outcome.
+    let dips_info_state = match (config.dips.as_ref(), config.validate_dips()) {
+        (Some(dips), Some(settings)) => {
+            let started = match settings {
+                Ok(settings) => {
+                    // Built only once the settings pass, so a DIPs that stays off watches nothing.
+                    let indexing_payments_subgraph = create_subgraph_client(
+                        http_client.clone(),
+                        &config.graph_node,
+                        settings.indexing_payments,
+                    )
+                    .await;
+                    start_dips(
+                        settings,
+                        blockchain_chain_id,
+                        indexing_payments_subgraph,
+                        &ipfs_url,
+                        database.clone(),
+                        indexer_address,
+                        &shutdown_token,
+                    )
+                    .await
+                }
+                Err(problems) => Err(anyhow!(problems)),
+            };
+            match started {
+                Ok(()) => {
+                    DIPS_ENABLED.set(1);
+                    Some(DipsInfoState::Available {
+                        min_grt_per_30_days: dips
+                            .min_grt_per_30_days
+                            .iter()
+                            .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
+                            .collect(),
+                        min_grt_per_billion_entities_per_30_days: format_grt(
+                            dips.min_grt_per_billion_entities_per_30_days.wei(),
+                        ),
+                    })
+                }
+                Err(err) => {
+                    DIPS_ENABLED.set(0);
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        "DIPs initialization failed; the service is running WITHOUT DIPs \
+                         and will not receive indexing agreement proposals until restarted"
+                    );
+                    Some(DipsInfoState::Failed)
+                }
             }
-            Err(err) => {
-                DIPS_ENABLED.set(0);
-                tracing::error!(
-                    error = format!("{err:#}"),
-                    "DIPs initialization failed; the service is running WITHOUT DIPs \
-                     and will not receive indexing agreement proposals until restarted"
-                );
-                Some(DipsInfoState::Failed)
-            }
-        },
-        None => None,
+        }
+        _ => None,
     };
 
     let router = ServiceRouter::builder()
@@ -250,19 +257,19 @@ pub async fn run() -> anyhow::Result<()> {
 /// which runs the service without DIPs rather than letting an optional
 /// subsystem take down query serving.
 async fn start_dips(
-    dips: &DipsConfig,
+    settings: DipsSettings<'_>,
     blockchain_chain_id: u64,
-    indexing_payments_subgraph: Option<&'static SubgraphClient>,
+    indexing_payments_subgraph: &'static SubgraphClient,
     ipfs_url: &Url,
     database: sqlx::PgPool,
     indexer_address: Address,
     shutdown_token: &CancellationToken,
 ) -> anyhow::Result<()> {
-    dips.validate().map_err(anyhow::Error::msg)?;
-    let indexing_payments_subgraph = indexing_payments_subgraph.ok_or_else(|| {
-        anyhow::anyhow!("subgraphs.indexing_payments must be set when DIPs is enabled")
-    })?;
-
+    let DipsSettings {
+        dips,
+        recurring_collector,
+        indexing_payments: _,
+    } = settings;
     let DipsConfig {
         host,
         port: _,
@@ -270,19 +277,13 @@ async fn start_dips(
         min_grt_per_30_days,
         min_grt_per_billion_entities_per_30_days,
         additional_networks,
-        recurring_collector,
+        recurring_collector: _,
         rpc_url,
         role_refresh_interval_secs,
         role_failopen_grace_secs,
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
     } = dips;
-
-    // The RecurringCollector address is the EIP-712 verifying contract used to
-    // recover RCA signers; without it DIPs cannot authenticate proposals.
-    let recurring_collector = (*recurring_collector).ok_or_else(|| {
-        anyhow::anyhow!("dips.recurring_collector must be set when DIPs is enabled")
-    })?;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
     // upgrades; without an RPC endpoint, fall back to built-in constants.
@@ -562,66 +563,6 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Calls `start_dips` with the given settings and returns its error, which the caller
-    /// turns into running without DIPs.
-    async fn start_dips_error(
-        dips: DipsConfig,
-        indexing_payments_subgraph: Option<&'static SubgraphClient>,
-    ) -> String {
-        let database = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused")
-            .unwrap();
-        let ipfs_url = Url::parse("http://localhost:5001").unwrap();
-        let result = start_dips(
-            &dips,
-            1337,
-            indexing_payments_subgraph,
-            &ipfs_url,
-            database,
-            Address::ZERO,
-            &CancellationToken::new(),
-        )
-        .await;
-        format!(
-            "{:#}",
-            result.expect_err("start_dips should refuse these settings")
-        )
-    }
-
-    #[tokio::test]
-    async fn test_start_dips_refuses_old_port_setting() {
-        // Arrange
-        let dips = DipsConfig {
-            port: Some("7601".to_string()),
-            recurring_collector: Some(Address::ZERO),
-            ..Default::default()
-        };
-
-        // Act
-        let err = start_dips_error(dips, None).await;
-
-        // Assert
-        assert!(
-            err.contains("dips.port is no longer configurable"),
-            "got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_start_dips_refuses_missing_indexing_payments_subgraph() {
-        // Arrange
-        let dips = DipsConfig {
-            recurring_collector: Some(Address::ZERO),
-            ..Default::default()
-        };
-
-        // Act
-        let err = start_dips_error(dips, None).await;
-
-        // Assert
-        assert!(err.contains("subgraphs.indexing_payments"), "got: {err}");
-    }
 
     #[test]
     fn test_format_grt_zero() {
