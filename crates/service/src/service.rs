@@ -329,9 +329,7 @@ async fn start_dips(
         "DIPs entity pricing"
     );
 
-    let addr: SocketAddr = format!("{host}:{DIPS_GRPC_PORT}")
-        .parse()
-        .with_context(|| format!("Invalid DIPS host '{host}'"))?;
+    let addr = dips_addr(host)?;
 
     // Warn rather than fail: a loopback bind is a legitimate choice when a reverse proxy
     // forwards the port to it, and the service cannot tell whether one is in front of it.
@@ -421,6 +419,15 @@ async fn start_dips(
     Ok(tokio::spawn(async move {
         start_dips_server(incoming, server, dips_shutdown_token.cancelled()).await
     }))
+}
+
+/// The address the DIPs gRPC server binds: `dips.host`, which may be IPv4 or IPv6, on the
+/// fixed DIPs port.
+fn dips_addr(host: &str) -> anyhow::Result<SocketAddr> {
+    let ip: IpAddr = host
+        .parse()
+        .with_context(|| format!("Invalid DIPS host '{host}'"))?;
+    Ok(SocketAddr::new(ip, DIPS_GRPC_PORT))
 }
 
 /// The running DIPs gRPC server, which ends when the server stops.
@@ -630,6 +637,18 @@ mod tests {
             result.expect_err("binding a taken port should fail")
         );
         assert!(err.contains("DIPs gRPC port"), "got: {err}");
+    }
+
+    #[test]
+    fn test_dips_addr_accepts_ipv6_host() {
+        // Arrange
+        let host = "::";
+
+        // Act
+        let addr = dips_addr(host).unwrap();
+
+        // Assert
+        assert_eq!(addr.to_string(), format!("[::]:{DIPS_GRPC_PORT}"));
     }
 
     #[tokio::test]
