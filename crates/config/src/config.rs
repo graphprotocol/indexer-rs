@@ -314,31 +314,8 @@ impl Config {
             );
         }
 
-        // Validate DIPs settings up front rather than partway through boot. A zero
-        // refresh interval panics the refresh task (tokio rejects a zero period); the
-        // collector address and indexing-payments subgraph are both needed to authorise.
-        if let Some(dips) = &self.dips {
-            if dips.role_refresh_interval_secs == 0 {
-                return Err("dips.role_refresh_interval_secs must be greater than 0".to_string());
-            }
-            if dips.recurring_collector.is_none() {
-                return Err("dips.recurring_collector must be set when DIPs is enabled".to_string());
-            }
-            if dips.port.is_some() {
-                return Err(format!(
-                    "dips.port is no longer configurable. The payer delivers agreement proposals \
-                     to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
-                     indexer unreachable, with no error on either side. Remove the line. If a \
-                     proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
-                     where you like with dips.host."
-                ));
-            }
-            if self.subgraphs.indexing_payments.is_none() {
-                return Err(
-                    "subgraphs.indexing_payments must be set when DIPs is enabled".to_string(),
-                );
-            }
-        }
+        // DIPs settings are checked by `DipsConfig::validate` when the service starts DIPs, so a
+        // DIPs problem turns DIPs off instead of also stopping tap-agent, which shares this.
 
         // Warn about auth tokens over cleartext HTTP (TRST-L-3)
         // This is a security risk as tokens can be intercepted
@@ -727,8 +704,8 @@ pub struct DipsConfig {
     /// Network interface the DIPs gRPC server binds to (e.g. `"0.0.0.0"` for all interfaces).
     pub host: String,
     /// Removed: the port is half of a wire contract, not a local choice, so it is now fixed
-    /// at [`DIPS_GRPC_PORT`]. Kept only so a config that still sets it fails with an
-    /// explanation instead of binding somewhere the payer never dials.
+    /// at [`DIPS_GRPC_PORT`]. Kept only so a config that still sets it turns DIPs off with
+    /// an explanation instead of binding somewhere the payer never dials.
     pub port: Option<String>,
     /// Networks this indexer explicitly supports. A network is accepted only when it
     /// appears here AND has a `min_grt_per_30_days` entry; listing it without a price
@@ -779,6 +756,30 @@ impl Default for DipsConfig {
             rpc_url: None,
             max_new_agreements_per_24h: None,
         }
+    }
+}
+
+impl DipsConfig {
+    /// Checks the settings DIPs needs. The service runs this when it starts DIPs and runs on
+    /// without DIPs if it fails; `Config::validate` leaves it out because tap-agent shares that.
+    pub fn validate(&self) -> Result<(), String> {
+        // A zero period panics the role refresh task, since tokio rejects it.
+        if self.role_refresh_interval_secs == 0 {
+            return Err("dips.role_refresh_interval_secs must be greater than 0".to_string());
+        }
+        if self.recurring_collector.is_none() {
+            return Err("dips.recurring_collector must be set when DIPs is enabled".to_string());
+        }
+        if self.port.is_some() {
+            return Err(format!(
+                "dips.port is no longer configurable. The payer delivers agreement proposals \
+                 to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
+                 indexer unreachable, with no error on either side. Remove the line. If a \
+                 proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
+                 where you like with dips.host."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1692,8 +1693,8 @@ mod tests {
         );
     }
 
-    /// A config that still sets the removed `dips.port` must fail loudly, rather than bind
-    /// somewhere the payer never dials and receive nothing.
+    /// A config that still sets the removed `dips.port` must keep DIPs off with an explanation,
+    /// rather than bind somewhere the payer never dials and receive nothing.
     #[test]
     fn test_dips_port_is_rejected() {
         // Arrange
@@ -1706,7 +1707,7 @@ mod tests {
         config.dips.as_mut().unwrap().port = Some("7601".to_string());
 
         // Act
-        let result = config.validate();
+        let result = config.dips.unwrap().validate();
 
         // Assert
         let err = result.expect_err("a config setting dips.port should be rejected");
@@ -1715,6 +1716,68 @@ mod tests {
                 && err.contains(&super::DIPS_GRPC_PORT.to_string()),
             "the error should name the removed field and the port the payer dials, got: {err}"
         );
+    }
+
+    /// A `[dips]` section written before `dips.port` was removed, and before the collector
+    /// and indexing-payments settings existed, must still load. Config loading is shared with
+    /// tap-agent, which does not use DIPs, so a DIPs problem here would stop fee collection.
+    #[test]
+    fn test_old_dips_section_still_loads() {
+        // Arrange
+        let mut config: Config = toml::from_str(
+            fs::read_to_string("maximal-config-example.toml")
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        let dips = config.dips.as_mut().unwrap();
+        dips.port = Some("7601".to_string());
+        dips.recurring_collector = None;
+        config.subgraphs.indexing_payments = None;
+
+        // Act
+        let result = config.validate();
+
+        // Assert
+        assert!(
+            result.is_ok(),
+            "an old [dips] section should not stop the config loading, got: {result:?}"
+        );
+    }
+
+    /// The example config's `[dips]` section must pass the checks DIPs runs at startup.
+    #[test]
+    fn test_dips_validate_accepts_example_config() {
+        // Arrange
+        let config: Config = toml::from_str(
+            fs::read_to_string("maximal-config-example.toml")
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+
+        // Act
+        let result = config.dips.unwrap().validate();
+
+        // Assert
+        assert!(
+            result.is_ok(),
+            "example [dips] should validate, got: {result:?}"
+        );
+    }
+
+    /// Without the collector address DIPs cannot check who signed a proposal.
+    #[test]
+    fn test_dips_validate_requires_recurring_collector() {
+        // Arrange
+        let dips = crate::DipsConfig::default();
+
+        // Act
+        let result = dips.validate();
+
+        // Assert
+        let err = result.expect_err("DIPs without a collector address should be rejected");
+        assert!(err.contains("dips.recurring_collector"), "got: {err}");
     }
 
     /// Test that maximal config with DIPS section parses correctly.
@@ -1738,7 +1801,7 @@ mod tests {
         assert_eq!(
             dips.port, None,
             "the example config must not set dips.port: it is fixed at the port the payer \
-             dials, and a config that sets it is rejected at startup"
+             dials, and a config that sets it runs without DIPs"
         );
     }
 }

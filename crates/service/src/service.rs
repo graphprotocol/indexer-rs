@@ -113,15 +113,13 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await;
 
-    // DIPs reads the agreement-manager role set from the indexing-payments
-    // subgraph; build its client before the router consumes graph_node.
-    let indexing_payments_subgraph = if config.dips.is_some() {
-        let subgraph_config = config.subgraphs.indexing_payments.as_ref().ok_or_else(|| {
-            anyhow!("subgraphs.indexing_payments must be set when DIPs is enabled")
-        })?;
-        Some(create_subgraph_client(http_client.clone(), &config.graph_node, subgraph_config).await)
-    } else {
-        None
+    // DIPs reads the agreement-manager role set from the indexing-payments subgraph; build
+    // its client before the router consumes graph_node. If it is missing, DIPs reports that.
+    let indexing_payments_subgraph = match (&config.dips, &config.subgraphs.indexing_payments) {
+        (Some(_), Some(subgraph_config)) => Some(
+            create_subgraph_client(http_client.clone(), &config.graph_node, subgraph_config).await,
+        ),
+        _ => None,
     };
 
     // V2 escrow accounts are in the network subgraph, not a separate escrow_v2 subgraph
@@ -192,8 +190,7 @@ pub async fn run() -> anyhow::Result<()> {
         Some(dips) => match start_dips(
             dips,
             blockchain_chain_id,
-            indexing_payments_subgraph
-                .expect("indexing_payments client is built whenever DIPs is enabled"),
+            indexing_payments_subgraph,
             &ipfs_url,
             database.clone(),
             indexer_address,
@@ -268,12 +265,17 @@ pub async fn run() -> anyhow::Result<()> {
 async fn start_dips(
     dips: &DipsConfig,
     blockchain_chain_id: u64,
-    indexing_payments_subgraph: &'static SubgraphClient,
+    indexing_payments_subgraph: Option<&'static SubgraphClient>,
     ipfs_url: &Url,
     database: sqlx::PgPool,
     indexer_address: Address,
     shutdown_token: &CancellationToken,
 ) -> anyhow::Result<()> {
+    dips.validate().map_err(anyhow::Error::msg)?;
+    let indexing_payments_subgraph = indexing_payments_subgraph.ok_or_else(|| {
+        anyhow::anyhow!("subgraphs.indexing_payments must be set when DIPs is enabled")
+    })?;
+
     let DipsConfig {
         host,
         port: _,
@@ -584,6 +586,66 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calls `start_dips` with the given settings and returns its error, which the caller
+    /// turns into running without DIPs.
+    async fn start_dips_error(
+        dips: DipsConfig,
+        indexing_payments_subgraph: Option<&'static SubgraphClient>,
+    ) -> String {
+        let database = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let ipfs_url = Url::parse("http://localhost:5001").unwrap();
+        let result = start_dips(
+            &dips,
+            1337,
+            indexing_payments_subgraph,
+            &ipfs_url,
+            database,
+            Address::ZERO,
+            &CancellationToken::new(),
+        )
+        .await;
+        format!(
+            "{:#}",
+            result.expect_err("start_dips should refuse these settings")
+        )
+    }
+
+    #[tokio::test]
+    async fn test_start_dips_refuses_old_port_setting() {
+        // Arrange
+        let dips = DipsConfig {
+            port: Some("7601".to_string()),
+            recurring_collector: Some(Address::ZERO),
+            ..Default::default()
+        };
+
+        // Act
+        let err = start_dips_error(dips, None).await;
+
+        // Assert
+        assert!(
+            err.contains("dips.port is no longer configurable"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_start_dips_refuses_missing_indexing_payments_subgraph() {
+        // Arrange
+        let dips = DipsConfig {
+            recurring_collector: Some(Address::ZERO),
+            ..Default::default()
+        };
+
+        // Act
+        let err = start_dips_error(dips, None).await;
+
+        // Assert
+        assert!(err.contains("subgraphs.indexing_payments"), "got: {err}");
+    }
 
     #[test]
     fn test_format_grt_zero() {
