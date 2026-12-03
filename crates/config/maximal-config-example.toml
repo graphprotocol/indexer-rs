@@ -223,6 +223,13 @@ supported_networks = []
 # Payment is metered per second (not per block), so a shorter agreement earns the
 # matching fraction of this 30-day figure.
 
+# Each agreement also sets the most the payer will pay per second. Every collection pays the
+# lower of your full price and that cap. The base rate always fits, since the contract refuses
+# a cap below it. The entity part only gets what is left above the base rate, so with a tight
+# cap or a large subgraph it is paid in part or not at all. The service does not check for this
+# when it accepts a proposal. The cap is needed because the indexer reports the entity count
+# itself when it collects.
+
 # For reference: analysis of subgraphs indexed by the upgrade indexer in Q1 2025 found
 # the average entity size to be ~0.759 KiB. At this size, 1 billion entities ≈ 0.707 TiB.
 # Your own observations may differ - adjust pricing accordingly.
