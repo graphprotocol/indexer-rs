@@ -56,13 +56,8 @@ use grpc_error_to_response::GrpcErrorToResponseLayer;
 pub use router::ServiceRouter;
 pub use tap_receipt_header::TapHeader;
 
-/// Format a wei value as a human-readable GRT string.
-///
-/// Converts wei (10^-18 GRT) to GRT with up to 18 decimal places,
-/// trimming trailing zeros. For example:
-/// - 1_000_000_000_000_000_000 wei -> "1"
-/// - 1_500_000_000_000_000_000 wei -> "1.5"
-/// - 500_000_000_000_000_000 wei -> "0.5"
+/// Format a wei value (10^-18 GRT) as GRT with up to 18 decimal places and no trailing
+/// zeros, so 1_500_000_000_000_000_000 wei becomes "1.5".
 fn format_grt(wei: u128) -> String {
     let whole = wei / 10u128.pow(18);
     let frac = wei % 10u128.pow(18);
@@ -124,17 +119,9 @@ pub async fn run() -> anyhow::Result<()> {
 
     // V2 escrow accounts are in the network subgraph, not a separate escrow_v2 subgraph
 
-    // Establish Database connection necessary for serving indexer management
-    // requests with defined schema.
-    //
-    // This binary does not run migrations. By convention, the indexer-agent
-    // (graphprotocol/indexer, TypeScript) owns schema migrations to avoid
-    // conflicting DDL from two processes sharing one database. The SQL files
-    // in indexer-rs/migrations/ exist for local development (`sqlx migrate
-    // run`) and tests only; they are not executed by any production binary.
-    //
-    // For new tables (e.g. pending_rca_proposals), a corresponding migration
-    // must be added to the agent before the feature ships to production.
+    // This binary runs no migrations: indexer-agent owns the schema, and migrations/ here is for
+    // local development and tests only. A new table (e.g. pending_rca_proposals) needs an agent
+    // migration before it ships.
     let database =
         database::connect(config.database.clone().get_formated_postgres_url().as_ref()).await;
 
@@ -443,28 +430,22 @@ const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 /// accommodate burst traffic from a single trusted dipper.
 const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
 
-/// Per-IP rate limit replenishment interval. 200ms per token gives a
-/// sustained 5 requests per second per source IP, which is comfortable
-/// headroom for a real dipper but quickly cuts off any single misbehaving
-/// caller.
+/// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
+/// source IP: room for a real dipper, while a misbehaving caller is cut off quickly.
 const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 
 /// Burst allowance for the per-IP limiter. Lets a caller send a brief
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
 
-/// Channel depth of the outer Buffer wrapper. The wrapper makes the layer
-/// chain Clone-able so tonic's `Server::layer` accepts it; the actual
-/// timeout/rate-limit/per-IP layers run inside the buffered task. Requests
-/// beyond this depth are rejected with `BufferError` until earlier ones
-/// drain. Sized comfortably above the global rate-limit-per-second so a
-/// healthy burst never bumps the channel.
+/// Channel depth of the outer Buffer, which makes the layer chain Clone so tonic accepts it.
+/// Requests past this depth get `BufferError` until earlier ones drain; sized well above the
+/// global rate limit so a healthy burst never reaches it.
 const DIPS_BUFFER_DEPTH: usize = 1024;
 
-/// Key extractor for tonic that reads the peer IP from `TcpConnectInfo`,
-/// which the tonic server adds to request extensions for non-TLS TCP
-/// connections. The `tower_governor` defaults look for axum's
-/// `ConnectInfo<SocketAddr>` extension instead, which tonic does not add.
+/// Reads the peer IP from `TcpConnectInfo`, which tonic adds for non-TLS TCP connections.
+/// The `tower_governor` defaults look for axum's `ConnectInfo<SocketAddr>`, which tonic
+/// does not add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TonicPeerIpKeyExtractor;
 
@@ -503,10 +484,8 @@ async fn start_dips_server(
         .timeout(DIPS_REQUEST_TIMEOUT)
         .layer(per_ip_layer)
         .rate_limit(DIPS_RATE_LIMIT_PER_SEC, Duration::from_secs(1))
-        // tonic's Routes returns Response<tonic::body::Body>, but tower_governor
-        // hardcodes Response<axum::body::Body>. Convert the inner body before
-        // the rate-limit layers see it. tonic's Server is happy to serve any
-        // http_body::Body for the response, so axum's body works end-to-end.
+        // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
+        // tonic's body, so convert it before the rate-limit layers. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
@@ -544,11 +523,8 @@ async fn create_subgraph_client(
     ))
 }
 
-/// Creates an HTTP client with the specified timeout configuration.
-///
-/// # Arguments
-/// * `timeout` - Maximum duration to wait for a response
-/// * `tcp_nodelay` - If true, disables Nagle's algorithm for lower latency
+/// Creates an HTTP client that waits at most `timeout` for a response. `tcp_nodelay` turns
+/// off Nagle's algorithm for lower latency.
 fn create_http_client(
     timeout: Duration,
     tcp_nodelay: bool,
