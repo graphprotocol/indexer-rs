@@ -11,10 +11,8 @@ use prometheus::{
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
 
-/// Metric registered in global registry for
-/// indexer query handler
-///
-/// Labels: "deployment", "allocation", "sender"
+/// Indexer query handler latency, in the global registry.
+/// Labels: "deployment", "allocation", "sender", "status_code"
 pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
         "indexer_query_handler_seconds",
@@ -24,9 +22,7 @@ pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Metric registered in global registry for
-/// Failed receipt checks
-///
+/// Failed receipt checks, in the global registry.
 /// Labels: "deployment", "allocation", "sender"
 pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
     register_counter_vec!(
