@@ -86,8 +86,8 @@ pub struct ServiceRouter {
     allocations: Option<AllocationWatcher>,
     dispute_manager: Option<DisputeManagerWatcher>,
 
-    // optional DIPS info for /dips/info endpoint
-    dips_info: Option<DipsInfoState>,
+    // optional DIPS info for /dips/info endpoint; changes to Failed if the DIPs server stops
+    dips_info: Option<tokio::sync::watch::Receiver<DipsInfoState>>,
 }
 
 impl ServiceRouter {
