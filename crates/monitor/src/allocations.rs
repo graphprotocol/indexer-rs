@@ -134,11 +134,11 @@ pub async fn indexer_allocations(
                     ));
                 }
                 None => {
-                    // Staleness check disabled or invalid timestamp
+                    // No usable timestamp (config cannot turn the staleness check off)
                     tracing::debug!(
                         block_number = ?response.block_number,
                         allocations = response.allocations.len(),
-                        "Network subgraph data accepted (staleness check disabled or no timestamp)"
+                        "Network subgraph data accepted (no usable timestamp to check its age)"
                     );
                 }
             }
