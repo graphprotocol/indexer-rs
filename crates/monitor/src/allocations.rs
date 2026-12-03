@@ -149,10 +149,8 @@ pub async fn indexer_allocations(
     .await
 }
 
-/// Fetches allocations from the network subgraph with metadata for freshness validation.
-///
-/// This function does NOT perform staleness validation - that is the caller's responsibility.
-/// Use `validate_freshness()` to check if the response is fresh enough.
+/// Fetches allocations from the network subgraph with metadata for freshness validation. It does
+/// not check staleness itself: callers use `validate_freshness()` for that.
 pub async fn get_allocations_with_metadata(
     network_subgraph: &'static SubgraphClient,
     indexer_address: Address,
