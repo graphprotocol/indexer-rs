@@ -421,10 +421,14 @@ async fn start_dips(
     }))
 }
 
-/// The address the DIPs gRPC server binds: `dips.host`, which may be IPv4 or IPv6, on the
-/// fixed DIPs port.
+/// The address the DIPs gRPC server binds: `dips.host`, which may be IPv4 or IPv6 (bare or in
+/// square brackets, as `[::]`), on the fixed DIPs port.
 fn dips_addr(host: &str) -> anyhow::Result<SocketAddr> {
-    let ip: IpAddr = host
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: IpAddr = bare
         .parse()
         .with_context(|| format!("Invalid DIPS host '{host}'"))?;
     Ok(SocketAddr::new(ip, DIPS_GRPC_PORT))
@@ -642,13 +646,18 @@ mod tests {
     #[test]
     fn test_dips_addr_accepts_ipv6_host() {
         // Arrange
-        let host = "::";
+        let hosts = ["::", "[::]"];
 
         // Act
-        let addr = dips_addr(host).unwrap();
+        let addrs: Vec<String> = hosts
+            .iter()
+            .map(|host| dips_addr(host).unwrap().to_string())
+            .collect();
 
         // Assert
-        assert_eq!(addr.to_string(), format!("[::]:{DIPS_GRPC_PORT}"));
+        for addr in addrs {
+            assert_eq!(addr, format!("[::]:{DIPS_GRPC_PORT}"));
+        }
     }
 
     #[tokio::test]
