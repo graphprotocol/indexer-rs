@@ -332,7 +332,6 @@ async fn start_dips(
     let addr: SocketAddr = format!("{host}:{DIPS_GRPC_PORT}")
         .parse()
         .with_context(|| format!("Invalid DIPS host '{host}'"))?;
-    let incoming = bind_dips_port(addr)?;
 
     // Warn rather than fail: a loopback bind is a legitimate choice when a reverse proxy
     // forwards the port to it, and the service cannot tell whether one is in front of it.
@@ -417,6 +416,7 @@ async fn start_dips(
         "Starting DIPS gRPC server (RecurringCollectionAgreement validation)"
     );
 
+    let incoming = bind_dips_port(addr)?;
     let dips_shutdown_token = shutdown_token.clone();
     Ok(tokio::spawn(async move {
         start_dips_server(incoming, server, dips_shutdown_token.cancelled()).await
@@ -426,8 +426,8 @@ async fn start_dips(
 /// The running DIPs gRPC server, which ends when the server stops.
 type DipsServerTask = JoinHandle<Result<(), tonic::transport::Error>>;
 
-/// Opens the DIPs port during startup, so a port already in use turns DIPs off there instead
-/// of leaving DIPs advertised with nothing listening.
+/// Opens the DIPs port at the end of startup, just before serving it: a port in use turns DIPs
+/// off instead of leaving it advertised, and no connection is accepted before it can be served.
 fn bind_dips_port(addr: SocketAddr) -> anyhow::Result<TcpIncoming> {
     let incoming = TcpIncoming::bind(addr)
         .with_context(|| format!("Failed to open the DIPs gRPC port at {addr}"))?;
