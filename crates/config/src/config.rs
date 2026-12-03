@@ -368,11 +368,8 @@ impl Config {
         Ok(())
     }
 
-    /// Warns if an authentication token is configured with a non-HTTPS URL.
-    ///
-    /// Sending bearer tokens over cleartext HTTP exposes them to interception
-    /// via man-in-the-middle attacks. This validation helps catch insecure
-    /// configurations before they cause credential leakage.
+    /// Warns if an authentication token is configured with a non-HTTPS URL, since a bearer
+    /// token sent over cleartext HTTP can be intercepted.
     fn warn_if_token_over_http(url: &Url, token: Option<&String>, config_path: &str) {
         if let Some(token) = token {
             if !token.is_empty() && url.scheme() != "https" {
@@ -410,14 +407,9 @@ pub struct IndexerConfig {
 }
 
 impl IndexerConfig {
-    /// Get all configured operator mnemonics.
-    ///
-    /// Returns mnemonics from both `operator_mnemonic` (singular) and
-    /// `operator_mnemonics` (plural) fields combined.
-    ///
-    /// Note: Config validation ensures at least one mnemonic is configured
-    /// before this method is called. Returns an empty Vec only if called
-    /// on an unvalidated config.
+    /// Get all configured operator mnemonics, from both `operator_mnemonic` and
+    /// `operator_mnemonics`. Empty only on a config that has not been validated, since
+    /// validation requires at least 1.
     pub fn get_operator_mnemonics(&self) -> Vec<Mnemonic> {
         let mut mnemonics = Vec::new();
 
@@ -671,15 +663,9 @@ pub struct TapConfig {
     #[serde(default)]
     pub trusted_senders: HashSet<Address>,
 
-    /// Interval in seconds for periodic allocation reconciliation.
-    ///
-    /// Allocation state is normally updated via watcher events from the network subgraph.
-    /// However, if connectivity to the subgraph is lost, allocation closure events may be
-    /// missed. This periodic reconciliation forces a re-check of all allocations against
-    /// the current subgraph state, ensuring stale allocations are detected and processed
-    /// even after connectivity failures.
-    ///
-    /// Default: 300 (5 minutes)
+    /// Seconds between full re-checks of allocations against the network subgraph, so that
+    /// closures missed while the subgraph was unreachable are still processed.
+    /// Default: 300 (5 minutes).
     #[serde(default = "default_allocation_reconciliation_interval_secs")]
     #[serde_as(as = "DurationSecondsWithFrac<f64>")]
     pub allocation_reconciliation_interval_secs: Duration,
