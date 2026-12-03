@@ -442,15 +442,14 @@ fn bind_dips_port(addr: SocketAddr) -> anyhow::Result<TcpIncoming> {
     Ok(incoming.with_nodelay(Some(true)))
 }
 
-/// Marks DIPs unavailable once its gRPC server stops, so the metric and /dips/info stop
-/// advertising a DIPs that cannot take proposals. Stopping during shutdown is not an error.
+/// Marks DIPs unavailable once its gRPC server stops, so /dips/info stops advertising it. The
+/// metric drops to 0 only outside shutdown, so a routine restart does not read as a failure.
 async fn watch_dips_server(
     server: DipsServerTask,
     state: watch::Sender<DipsInfoState>,
     shutdown_token: CancellationToken,
 ) {
     let outcome = server.await;
-    DIPS_ENABLED.set(0);
     state.send_replace(DipsInfoState::Failed);
     let failure = match outcome {
         Ok(Ok(())) => None,
@@ -466,6 +465,7 @@ async fn watch_dips_server(
         }
         return;
     }
+    DIPS_ENABLED.set(0);
     tracing::error!(
         reason = failure.as_deref().unwrap_or("it exited"),
         "DIPs gRPC server stopped; the service is running WITHOUT DIPs and will not receive \
