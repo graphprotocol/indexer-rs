@@ -435,26 +435,32 @@ fn bind_dips_port(addr: SocketAddr) -> anyhow::Result<TcpIncoming> {
     Ok(incoming.with_nodelay(Some(true)))
 }
 
-/// Marks DIPs unavailable if its gRPC server stops while the service keeps running, so the
-/// metric and /dips/info stop advertising a DIPs that cannot take proposals.
+/// Marks DIPs unavailable once its gRPC server stops, so the metric and /dips/info stop
+/// advertising a DIPs that cannot take proposals. Stopping during shutdown is not an error.
 async fn watch_dips_server(
     server: DipsServerTask,
     state: watch::Sender<DipsInfoState>,
     shutdown_token: CancellationToken,
 ) {
     let outcome = server.await;
-    if shutdown_token.is_cancelled() {
-        return;
-    }
     DIPS_ENABLED.set(0);
     state.send_replace(DipsInfoState::Failed);
-    let reason = match outcome {
-        Ok(Ok(())) => "it exited".to_string(),
-        Ok(Err(e)) => format!("{e:#}"),
-        Err(e) => format!("its task ended abnormally: {e}"),
+    let failure = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(e) => Some(format!("its task ended abnormally: {e}")),
     };
+    if shutdown_token.is_cancelled() {
+        if let Some(reason) = failure {
+            tracing::warn!(
+                reason,
+                "DIPs gRPC server failed while the service was shutting down"
+            );
+        }
+        return;
+    }
     tracing::error!(
-        reason,
+        reason = failure.as_deref().unwrap_or("it exited"),
         "DIPs gRPC server stopped; the service is running WITHOUT DIPs and will not receive \
          indexing agreement proposals until restarted"
     );
@@ -639,9 +645,9 @@ mod tests {
         assert!(matches!(*state_rx.borrow(), DipsInfoState::Failed));
     }
 
-    /// On a normal shutdown the server stops because it was told to, which is not a failure.
+    /// During shutdown DIPs can no longer take proposals, so it must stop being advertised.
     #[tokio::test]
-    async fn test_dips_left_available_when_the_service_shuts_down() {
+    async fn test_dips_marked_unavailable_when_the_service_shuts_down() {
         // Arrange
         let (state_tx, state_rx) = watch::channel(available());
         let shutdown_token = CancellationToken::new();
@@ -652,10 +658,7 @@ mod tests {
         watch_dips_server(server, state_tx, shutdown_token).await;
 
         // Assert
-        assert!(matches!(
-            *state_rx.borrow(),
-            DipsInfoState::Available { .. }
-        ));
+        assert!(matches!(*state_rx.borrow(), DipsInfoState::Failed));
     }
 
     #[test]
