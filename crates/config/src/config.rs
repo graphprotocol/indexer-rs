@@ -536,14 +536,16 @@ pub struct NetworkSubgraphConfig {
     pub max_signers_per_payer: Option<NonZeroUsize>,
 }
 
-// Older configs used 0 for "off", which is now rejected; say what to write instead.
+// Older configs used 0 to turn the staleness check off or to mean no signer limit. Both are
+// now rejected, so the errors say what to write instead.
 fn deserialize_max_data_staleness_mins<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<NonZeroU64, D::Error> {
     NonZeroU64::new(u64::deserialize(deserializer)?).ok_or_else(|| {
         serde::de::Error::custom(
             "max_data_staleness_mins = 0 no longer turns the staleness check off. Remove the \
-             line for the default of 30 minutes, or set a positive number of minutes",
+             setting (config line or environment variable) for the default of 30 minutes, or \
+             set a positive number of minutes. max_signers_per_payer no longer accepts 0 either",
         )
     })
 }
@@ -553,8 +555,9 @@ fn deserialize_max_signers_per_payer<'de, D: Deserializer<'de>>(
 ) -> Result<Option<NonZeroUsize>, D::Error> {
     match Option::<usize>::deserialize(deserializer)? {
         Some(0) => Err(serde::de::Error::custom(
-            "max_signers_per_payer = 0 no longer means no limit. Remove the line for no limit, \
-             or set a positive cap",
+            "max_signers_per_payer = 0 no longer means no limit. Remove the setting (config \
+             line or environment variable) for no limit, or set a positive cap. \
+             max_data_staleness_mins no longer accepts 0 either",
         )),
         other => Ok(other.and_then(NonZeroUsize::new)),
     }
@@ -1660,7 +1663,10 @@ mod tests {
         let err = result.expect_err("0 should be rejected");
         assert!(
             err.contains("max_signers_per_payer = 0 no longer means no limit")
-                && err.contains("Remove the line for no limit"),
+                && err.contains(
+                    "Remove the setting (config line or environment variable) for no limit"
+                )
+                && err.contains("max_data_staleness_mins no longer accepts 0 either"),
             "got: {err}"
         );
     }
@@ -1687,7 +1693,8 @@ mod tests {
         let err = result.expect_err("0 should be rejected");
         assert!(
             err.contains("max_data_staleness_mins = 0 no longer turns the staleness check off")
-                && err.contains("Remove the line"),
+                && err.contains("Remove the setting")
+                && err.contains("max_signers_per_payer no longer accepts 0 either"),
             "got: {err}"
         );
     }
