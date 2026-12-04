@@ -86,8 +86,8 @@ pub struct ServiceRouter {
     allocations: Option<AllocationWatcher>,
     dispute_manager: Option<DisputeManagerWatcher>,
 
-    // optional DIPS info for /dips/info endpoint
-    dips_info: Option<DipsInfoState>,
+    // optional DIPS info for /dips/info endpoint; changes to Failed if the DIPs server stops
+    dips_info: Option<tokio::sync::watch::Receiver<DipsInfoState>>,
 }
 
 impl ServiceRouter {
@@ -331,10 +331,9 @@ impl ServiceRouter {
             None => Router::new(),
         };
 
-        // The /info endpoint displays the operator's public key. When multiple operator
-        // mnemonics are configured (for supporting allocations created with different keys),
-        // only the first mnemonic's public key is displayed. This represents the "primary"
-        // operator identity. All mnemonics are still used internally for attestation signing.
+        // The /info endpoint shows only the first operator mnemonic's public key, the "primary"
+        // identity, when several are configured for allocations made with different keys. All
+        // of them are still used for attestation signing.
         let primary_mnemonic = operator_mnemonics.first().ok_or_else(|| {
             anyhow::anyhow!(
                 "No operator mnemonic configured. This should have been caught during config validation."
