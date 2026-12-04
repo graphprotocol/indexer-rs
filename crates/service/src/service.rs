@@ -194,6 +194,7 @@ pub async fn run() -> anyhow::Result<()> {
                 Ok(server) => {
                     DIPS_ENABLED.set(1);
                     let (state_tx, state_rx) = watch::channel(DipsInfoState::Available {
+                        supported_networks: dips.supported_networks.clone(),
                         min_grt_per_30_days: dips
                             .min_grt_per_30_days
                             .iter()
@@ -619,6 +620,7 @@ mod tests {
 
     fn available() -> DipsInfoState {
         DipsInfoState::Available {
+            supported_networks: Default::default(),
             min_grt_per_30_days: Default::default(),
             min_grt_per_billion_entities_per_30_days: "0".to_string(),
         }
