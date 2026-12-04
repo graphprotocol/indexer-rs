@@ -9,10 +9,11 @@ use axum::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
+use tokio::sync::watch;
 
-/// State for the /dips/info endpoint. `Failed` deliberately carries no error
-/// detail: init errors can reference the operator's RPC endpoint (which may
-/// embed credentials), so the cause stays in logs and metrics only.
+/// State for the /dips/info endpoint. `Failed` covers a DIPs that failed to start or whose
+/// server stopped later, and carries no detail: the cause can include the operator's RPC
+/// endpoint (which may embed credentials), so it stays in logs and metrics only.
 #[derive(Clone, Debug)]
 pub enum DipsInfoState {
     Available {
@@ -41,7 +42,8 @@ pub struct DipsInfoUnavailable {
     pub error: &'static str,
 }
 
-pub async fn dips_info(State(state): State<DipsInfoState>) -> Response {
+pub async fn dips_info(State(state): State<watch::Receiver<DipsInfoState>>) -> Response {
+    let state = state.borrow().clone();
     match state {
         DipsInfoState::Available {
             supported_networks,
@@ -67,7 +69,7 @@ pub async fn dips_info(State(state): State<DipsInfoState>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(DipsInfoUnavailable {
                 status: "unavailable",
-                error: "DIPs initialization failed; check the indexer-service logs",
+                error: "DIPs is not running; check the indexer-service logs",
             }),
         )
             .into_response(),
@@ -88,7 +90,7 @@ mod tests {
         };
 
         // Act
-        let response = dips_info(State(state)).await;
+        let response = dips_info(State(watch::channel(state).1)).await;
 
         // Assert
         assert_eq!(response.status(), StatusCode::OK);
@@ -103,7 +105,7 @@ mod tests {
                 .collect(),
             min_grt_per_billion_entities_per_30_days: "200".into(),
         };
-        let response = dips_info(State(state)).await;
+        let response = dips_info(State(watch::channel(state).1)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -147,7 +149,25 @@ mod tests {
         let state = DipsInfoState::Failed;
 
         // Act
-        let response = dips_info(State(state)).await;
+        let response = dips_info(State(watch::channel(state).1)).await;
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A DIPs server that stops after starting must stop being advertised as available.
+    #[tokio::test]
+    async fn test_dips_info_reports_unavailable_once_dips_stops() {
+        // Arrange
+        let (state_tx, state_rx) = watch::channel(DipsInfoState::Available {
+            supported_networks: HashSet::from(["mainnet".to_string()]),
+            min_grt_per_30_days: BTreeMap::from([("mainnet".to_string(), "450".to_string())]),
+            min_grt_per_billion_entities_per_30_days: "200".to_string(),
+        });
+
+        // Act
+        state_tx.send_replace(DipsInfoState::Failed);
+        let response = dips_info(State(state_rx)).await;
 
         // Assert
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

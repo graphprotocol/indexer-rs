@@ -187,7 +187,7 @@ max_receipts_per_request = 10000
 
 [tap.sender_aggregator_endpoints]
 # Key-Value of all senders and their aggregator endpoints
-0xDDE4cfFd3D9052A9cb618fC05a1Cd02be1f2F467 = "https://tap-aggregator.network.thegraph.com"
+0x6AA2Ace7Ec77C06C1DAb1b0aFaC9d56d9C9D0e50 = "https://tap-aggregator.network.thegraph.com"
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"
 
 # DIPs (Direct Indexing Payments). Each proposal's recovered EIP-712 signer is checked against
@@ -222,6 +222,14 @@ supported_networks = []
 
 # Payment is metered per second (not per block), so a shorter agreement earns the
 # matching fraction of this 30-day figure.
+
+# The entity part of your price is not guaranteed. Each agreement has a payment cap, set by the
+# payer. You are never paid more than the cap.
+# The cap is always at least the base rate, so any shortfall comes out of the entity part.
+# Example, per 30 days: a 100 GRT base plus a 400 GRT entity part comes to 500 GRT. With a
+# 300 GRT cap you are paid 300 GRT: the full base, but only half the entity part.
+# The service accepts proposals without checking the cap. The cap exists because you report
+# your own entity count, so without it nothing would limit what a payer owes.
 
 # For reference: analysis of subgraphs indexed by the upgrade indexer in Q1 2025 found
 # the average entity size to be ~0.759 KiB. At this size, 1 billion entities ≈ 0.707 TiB.

@@ -39,12 +39,12 @@ Only 1 of these 4 carries the `indexer_` prefix, so a dashboard or alert selecto
 
 | Metric Name                                          | Description                                                                                 | Labels          |
 |------------------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
-| `indexer_dips_enabled`                               | The outcome of DIPs startup: 1 when initialization succeeded and the gRPC server was started, 0 when it failed. | -               |
+| `indexer_dips_enabled`                               | Whether DIPs can take proposals: 1 while its gRPC server is listening, 0 when it failed to start or has stopped. | -               |
 | `dips_proposal_outcomes_total`                       | Incoming DIPs agreement proposals by outcome.                                               | outcome         |
 | `dips_agreement_manager_role_holders`                | Agreement-manager role holders in the last successful subgraph fetch.                       | -               |
 | `dips_agreement_manager_role_last_refresh_timestamp` | Unix time of the last successful agreement-manager role fetch.                              | -               |
 
-`indexer_dips_enabled` reports how startup went, not whether DIPs is still running. It is set once, to 1 when initialization succeeded and the gRPC server was started or to 0 when DIPs is configured but initialization failed, and never updated afterwards. A listener that later fails to bind or exits therefore leaves the gauge sitting at 1, and the `DIPs gRPC server error` log line is what catches that. When `[dips]` is absent the metric is not exported at all.
+`indexer_dips_enabled` goes to 1 once DIPs has started and its gRPC server holds its port. It is 0 when `[dips]` is configured but DIPs failed to start, which includes the port already being in use. If the server stops later while the service keeps running, the gauge drops to 0 and the `DIPs gRPC server stopped` log line gives the reason. When `[dips]` is absent the metric is not exported at all.
 
 The `outcome` label on `dips_proposal_outcomes_total` takes 4 values: `accepted`; `untrusted`, meaning the signer does not hold the agreement-manager role; `transient`, meaning the role list could not be read or the database write failed, so the sender should retry; and `rejected` for any other validation failure. Counting starts after the gRPC argument checks, so a proposal with the wrong envelope version, an empty payload or a payload over 10,000 bytes never appears here.
 

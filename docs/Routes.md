@@ -2,9 +2,9 @@
 
 This section lists the routes currently exposed by the Subgraph Service. Each route includes a brief description of its purpose and any requirements (e.g., tokens) for access.
 
-Two listeners sit outside the HTTP routes below. Prometheus metrics are served on the `[metrics]` port (default 7300) at `/metrics`. When the `[dips]` section is configured, the service also starts a separate gRPC server on its own host and port (default `0.0.0.0:7601`), which is where the dipper, the service that offers indexing agreements, sends its proposals. That gRPC server only starts if DIPs initialisation succeeds; if it fails, the service carries on serving queries without DIPs.
+2 listeners sit outside the HTTP routes below. Prometheus metrics are served on the `[metrics]` port (default 7300) at `/metrics`. When the `[dips]` section is configured, the service also starts a separate gRPC server on port 7602 (host `dips.host`, default `0.0.0.0`), which is where the dipper, the service that offers indexing agreements, sends its proposals. That gRPC server only starts if DIPs starts cleanly, including opening its port; if not, the service carries on serving queries without DIPs.
 
-`/dips/info` is how you tell which of those happened. It answers 200 with the pricing body when DIPs started, 503 with `{"status": "unavailable"}` when `[dips]` is configured but initialisation failed, and is not registered at all when `[dips]` is absent.
+`/dips/info` is how you tell which of those happened. It answers 200 with the pricing body while DIPs is running, 503 with `{"status": "unavailable"}` when `[dips]` is configured but DIPs failed to start or its server has stopped, and is not registered at all when `[dips]` is absent.
 
 ## Public Routes
 

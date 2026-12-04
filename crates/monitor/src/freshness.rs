@@ -73,10 +73,8 @@ pub struct FreshnessTracker {
 }
 
 impl FreshnessTracker {
-    /// Creates a new tracker with the given staleness threshold.
-    ///
-    /// # Arguments
-    /// * `max_staleness_mins` - Maximum allowed age of data in minutes. Set to 0 to disable checks.
+    /// Creates a tracker that rejects data older than `max_staleness_mins`. 0 turns the check off,
+    /// which only tests do, since the `max_data_staleness_mins` setting must be positive.
     pub fn new(max_staleness_mins: u64) -> Self {
         Self {
             best_timestamp: AtomicI64::new(0),
