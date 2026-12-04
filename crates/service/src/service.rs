@@ -11,7 +11,9 @@ use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
 use clap::Parser;
 use graph_networks_registry::NetworksRegistry;
-use indexer_config::{Config, DipsConfig, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT};
+use indexer_config::{
+    Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
+};
 use indexer_dips::{
     database::PsqlRcaStore,
     ipfs::IpfsClient,
@@ -56,13 +58,8 @@ use grpc_error_to_response::GrpcErrorToResponseLayer;
 pub use router::ServiceRouter;
 pub use tap_receipt_header::TapHeader;
 
-/// Format a wei value as a human-readable GRT string.
-///
-/// Converts wei (10^-18 GRT) to GRT with up to 18 decimal places,
-/// trimming trailing zeros. For example:
-/// - 1_000_000_000_000_000_000 wei -> "1"
-/// - 1_500_000_000_000_000_000 wei -> "1.5"
-/// - 500_000_000_000_000_000 wei -> "0.5"
+/// Format a wei value (10^-18 GRT) as GRT with up to 18 decimal places and no trailing
+/// zeros, so 1_500_000_000_000_000_000 wei becomes "1.5".
 fn format_grt(wei: u128) -> String {
     let whole = wei / 10u128.pow(18);
     let frac = wei % 10u128.pow(18);
@@ -113,30 +110,11 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await;
 
-    // DIPs reads the agreement-manager role set from the indexing-payments
-    // subgraph; build its client before the router consumes graph_node.
-    let indexing_payments_subgraph = if config.dips.is_some() {
-        let subgraph_config = config.subgraphs.indexing_payments.as_ref().ok_or_else(|| {
-            anyhow!("subgraphs.indexing_payments must be set when DIPs is enabled")
-        })?;
-        Some(create_subgraph_client(http_client.clone(), &config.graph_node, subgraph_config).await)
-    } else {
-        None
-    };
-
     // V2 escrow accounts are in the network subgraph, not a separate escrow_v2 subgraph
 
-    // Establish Database connection necessary for serving indexer management
-    // requests with defined schema.
-    //
-    // This binary does not run migrations. By convention, the indexer-agent
-    // (graphprotocol/indexer, TypeScript) owns schema migrations to avoid
-    // conflicting DDL from two processes sharing one database. The SQL files
-    // in indexer-rs/migrations/ exist for local development (`sqlx migrate
-    // run`) and tests only; they are not executed by any production binary.
-    //
-    // For new tables (e.g. pending_rca_proposals), a corresponding migration
-    // must be added to the agent before the feature ships to production.
+    // This binary runs no migrations: indexer-agent owns the schema, and migrations/ here is for
+    // local development and tests only. A new table (e.g. pending_rca_proposals) needs an agent
+    // migration before it ships.
     let database =
         database::connect(config.database.clone().get_formated_postgres_url().as_ref()).await;
 
@@ -185,46 +163,59 @@ pub async fn run() -> anyhow::Result<()> {
     // Create a cancellation token for coordinated graceful shutdown
     let shutdown_token = CancellationToken::new();
 
-    // DIPS: RecurringCollectionAgreement validation and storage. An init
-    // failure here must not take down query serving: log it loudly and run
-    // without DIPs instead. /dips/info and the metric reflect the outcome.
-    let dips_info_state = match config.dips.as_ref() {
-        Some(dips) => match start_dips(
-            dips,
-            blockchain_chain_id,
-            indexing_payments_subgraph
-                .expect("indexing_payments client is built whenever DIPs is enabled"),
-            &ipfs_url,
-            database.clone(),
-            indexer_address,
-            &shutdown_token,
-        )
-        .await
-        {
-            Ok(()) => {
-                DIPS_ENABLED.set(1);
-                Some(DipsInfoState::Available {
-                    min_grt_per_30_days: dips
-                        .min_grt_per_30_days
-                        .iter()
-                        .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
-                        .collect(),
-                    min_grt_per_billion_entities_per_30_days: format_grt(
-                        dips.min_grt_per_billion_entities_per_30_days.wei(),
-                    ),
-                })
+    // DIPS: RecurringCollectionAgreement validation and storage. A settings problem or init
+    // failure must not take down query serving: log it loudly and run without DIPs instead.
+    // /dips/info and the metric reflect the outcome.
+    let dips_info_state = match (config.dips.as_ref(), config.validate_dips()) {
+        (Some(dips), Some(settings)) => {
+            let started = match settings {
+                Ok(settings) => {
+                    // Built only once the settings pass, so a DIPs that stays off watches nothing.
+                    let indexing_payments_subgraph = create_subgraph_client(
+                        http_client.clone(),
+                        &config.graph_node,
+                        settings.indexing_payments,
+                    )
+                    .await;
+                    start_dips(
+                        settings,
+                        blockchain_chain_id,
+                        indexing_payments_subgraph,
+                        &ipfs_url,
+                        database.clone(),
+                        indexer_address,
+                        &shutdown_token,
+                    )
+                    .await
+                }
+                Err(problems) => Err(anyhow!(problems)),
+            };
+            match started {
+                Ok(()) => {
+                    DIPS_ENABLED.set(1);
+                    Some(DipsInfoState::Available {
+                        min_grt_per_30_days: dips
+                            .min_grt_per_30_days
+                            .iter()
+                            .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
+                            .collect(),
+                        min_grt_per_billion_entities_per_30_days: format_grt(
+                            dips.min_grt_per_billion_entities_per_30_days.wei(),
+                        ),
+                    })
+                }
+                Err(err) => {
+                    DIPS_ENABLED.set(0);
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        "DIPs initialization failed; the service is running WITHOUT DIPs \
+                         and will not receive indexing agreement proposals until restarted"
+                    );
+                    Some(DipsInfoState::Failed)
+                }
             }
-            Err(err) => {
-                DIPS_ENABLED.set(0);
-                tracing::error!(
-                    error = format!("{err:#}"),
-                    "DIPs initialization failed; the service is running WITHOUT DIPs \
-                     and will not receive indexing agreement proposals until restarted"
-                );
-                Some(DipsInfoState::Failed)
-            }
-        },
-        None => None,
+        }
+        _ => None,
     };
 
     let router = ServiceRouter::builder()
@@ -266,7 +257,7 @@ pub async fn run() -> anyhow::Result<()> {
 /// which runs the service without DIPs rather than letting an optional
 /// subsystem take down query serving.
 async fn start_dips(
-    dips: &DipsConfig,
+    settings: DipsSettings<'_>,
     blockchain_chain_id: u64,
     indexing_payments_subgraph: &'static SubgraphClient,
     ipfs_url: &Url,
@@ -274,6 +265,11 @@ async fn start_dips(
     indexer_address: Address,
     shutdown_token: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let DipsSettings {
+        dips,
+        recurring_collector,
+        indexing_payments: _,
+    } = settings;
     let DipsConfig {
         host,
         port: _,
@@ -281,19 +277,13 @@ async fn start_dips(
         min_grt_per_30_days,
         min_grt_per_billion_entities_per_30_days,
         additional_networks,
-        recurring_collector,
+        recurring_collector: _,
         rpc_url,
         role_refresh_interval_secs,
         role_failopen_grace_secs,
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
     } = dips;
-
-    // The RecurringCollector address is the EIP-712 verifying contract used to
-    // recover RCA signers; without it DIPs cannot authenticate proposals.
-    let recurring_collector = (*recurring_collector).ok_or_else(|| {
-        anyhow::anyhow!("dips.recurring_collector must be set when DIPs is enabled")
-    })?;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
     // upgrades; without an RPC endpoint, fall back to built-in constants.
@@ -441,28 +431,22 @@ const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 /// accommodate burst traffic from a single trusted dipper.
 const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
 
-/// Per-IP rate limit replenishment interval. 200ms per token gives a
-/// sustained 5 requests per second per source IP, which is comfortable
-/// headroom for a real dipper but quickly cuts off any single misbehaving
-/// caller.
+/// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
+/// source IP: room for a real dipper, while a misbehaving caller is cut off quickly.
 const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 
 /// Burst allowance for the per-IP limiter. Lets a caller send a brief
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
 
-/// Channel depth of the outer Buffer wrapper. The wrapper makes the layer
-/// chain Clone-able so tonic's `Server::layer` accepts it; the actual
-/// timeout/rate-limit/per-IP layers run inside the buffered task. Requests
-/// beyond this depth are rejected with `BufferError` until earlier ones
-/// drain. Sized comfortably above the global rate-limit-per-second so a
-/// healthy burst never bumps the channel.
+/// Channel depth of the outer Buffer, which makes the layer chain Clone so tonic accepts it.
+/// Requests past this depth get `BufferError` until earlier ones drain; sized well above the
+/// global rate limit so a healthy burst never reaches it.
 const DIPS_BUFFER_DEPTH: usize = 1024;
 
-/// Key extractor for tonic that reads the peer IP from `TcpConnectInfo`,
-/// which the tonic server adds to request extensions for non-TLS TCP
-/// connections. The `tower_governor` defaults look for axum's
-/// `ConnectInfo<SocketAddr>` extension instead, which tonic does not add.
+/// Reads the peer IP from `TcpConnectInfo`, which tonic adds for non-TLS TCP connections.
+/// The `tower_governor` defaults look for axum's `ConnectInfo<SocketAddr>`, which tonic
+/// does not add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TonicPeerIpKeyExtractor;
 
@@ -501,10 +485,8 @@ async fn start_dips_server(
         .timeout(DIPS_REQUEST_TIMEOUT)
         .layer(per_ip_layer)
         .rate_limit(DIPS_RATE_LIMIT_PER_SEC, Duration::from_secs(1))
-        // tonic's Routes returns Response<tonic::body::Body>, but tower_governor
-        // hardcodes Response<axum::body::Body>. Convert the inner body before
-        // the rate-limit layers see it. tonic's Server is happy to serve any
-        // http_body::Body for the response, so axum's body works end-to-end.
+        // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
+        // tonic's body, so convert it before the rate-limit layers. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
@@ -542,11 +524,8 @@ async fn create_subgraph_client(
     ))
 }
 
-/// Creates an HTTP client with the specified timeout configuration.
-///
-/// # Arguments
-/// * `timeout` - Maximum duration to wait for a response
-/// * `tcp_nodelay` - If true, disables Nagle's algorithm for lower latency
+/// Creates an HTTP client that waits at most `timeout` for a response. `tcp_nodelay` turns
+/// off Nagle's algorithm for lower latency.
 fn create_http_client(
     timeout: Duration,
     tcp_nodelay: bool,

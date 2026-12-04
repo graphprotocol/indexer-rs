@@ -314,31 +314,8 @@ impl Config {
             );
         }
 
-        // Validate DIPs settings up front rather than partway through boot. A zero
-        // refresh interval panics the refresh task (tokio rejects a zero period); the
-        // collector address and indexing-payments subgraph are both needed to authorise.
-        if let Some(dips) = &self.dips {
-            if dips.role_refresh_interval_secs == 0 {
-                return Err("dips.role_refresh_interval_secs must be greater than 0".to_string());
-            }
-            if dips.recurring_collector.is_none() {
-                return Err("dips.recurring_collector must be set when DIPs is enabled".to_string());
-            }
-            if dips.port.is_some() {
-                return Err(format!(
-                    "dips.port is no longer configurable. The payer delivers agreement proposals \
-                     to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
-                     indexer unreachable, with no error on either side. Remove the line. If a \
-                     proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
-                     where you like with dips.host."
-                ));
-            }
-            if self.subgraphs.indexing_payments.is_none() {
-                return Err(
-                    "subgraphs.indexing_payments must be set when DIPs is enabled".to_string(),
-                );
-            }
-        }
+        // `validate_dips` checks the DIPs settings when the service starts DIPs, so a DIPs
+        // problem turns DIPs off instead of also stopping tap-agent, which shares this.
 
         // Warn about auth tokens over cleartext HTTP (TRST-L-3)
         // This is a security risk as tokens can be intercepted
@@ -391,11 +368,8 @@ impl Config {
         Ok(())
     }
 
-    /// Warns if an authentication token is configured with a non-HTTPS URL.
-    ///
-    /// Sending bearer tokens over cleartext HTTP exposes them to interception
-    /// via man-in-the-middle attacks. This validation helps catch insecure
-    /// configurations before they cause credential leakage.
+    /// Warns if an authentication token is configured with a non-HTTPS URL, since a bearer
+    /// token sent over cleartext HTTP can be intercepted.
     fn warn_if_token_over_http(url: &Url, token: Option<&String>, config_path: &str) {
         if let Some(token) = token {
             if !token.is_empty() && url.scheme() != "https" {
@@ -433,14 +407,9 @@ pub struct IndexerConfig {
 }
 
 impl IndexerConfig {
-    /// Get all configured operator mnemonics.
-    ///
-    /// Returns mnemonics from both `operator_mnemonic` (singular) and
-    /// `operator_mnemonics` (plural) fields combined.
-    ///
-    /// Note: Config validation ensures at least one mnemonic is configured
-    /// before this method is called. Returns an empty Vec only if called
-    /// on an unvalidated config.
+    /// Get all configured operator mnemonics, from both `operator_mnemonic` and
+    /// `operator_mnemonics`. Empty only on a config that has not been validated, since
+    /// validation requires at least 1.
     pub fn get_operator_mnemonics(&self) -> Vec<Mnemonic> {
         let mut mnemonics = Vec::new();
 
@@ -694,15 +663,9 @@ pub struct TapConfig {
     #[serde(default)]
     pub trusted_senders: HashSet<Address>,
 
-    /// Interval in seconds for periodic allocation reconciliation.
-    ///
-    /// Allocation state is normally updated via watcher events from the network subgraph.
-    /// However, if connectivity to the subgraph is lost, allocation closure events may be
-    /// missed. This periodic reconciliation forces a re-check of all allocations against
-    /// the current subgraph state, ensuring stale allocations are detected and processed
-    /// even after connectivity failures.
-    ///
-    /// Default: 300 (5 minutes)
+    /// Seconds between full re-checks of allocations against the network subgraph, so that
+    /// closures missed while the subgraph was unreachable are still processed.
+    /// Default: 300 (5 minutes).
     #[serde(default = "default_allocation_reconciliation_interval_secs")]
     #[serde_as(as = "DurationSecondsWithFrac<f64>")]
     pub allocation_reconciliation_interval_secs: Duration,
@@ -727,8 +690,8 @@ pub struct DipsConfig {
     /// Network interface the DIPs gRPC server binds to (e.g. `"0.0.0.0"` for all interfaces).
     pub host: String,
     /// Removed: the port is half of a wire contract, not a local choice, so it is now fixed
-    /// at [`DIPS_GRPC_PORT`]. Kept only so a config that still sets it fails with an
-    /// explanation instead of binding somewhere the payer never dials.
+    /// at [`DIPS_GRPC_PORT`]. Kept only so a config that still sets it turns DIPs off with
+    /// an explanation instead of binding somewhere the payer never dials.
     pub port: Option<String>,
     /// Networks this indexer explicitly supports. A network is accepted only when it
     /// appears here AND has a `min_grt_per_30_days` entry; listing it without a price
@@ -779,6 +742,55 @@ impl Default for DipsConfig {
             rpc_url: None,
             max_new_agreements_per_24h: None,
         }
+    }
+}
+
+/// The DIPs settings once [`Config::validate_dips`] has found everything DIPs needs.
+#[derive(Debug)]
+pub struct DipsSettings<'a> {
+    pub dips: &'a DipsConfig,
+    pub recurring_collector: Address,
+    pub indexing_payments: &'a SubgraphConfig,
+}
+
+impl Config {
+    /// Checks the settings DIPs needs and reports every problem at once; `None` when DIPs is
+    /// off. The service runs this before starting DIPs and runs without DIPs if it fails.
+    pub fn validate_dips(&self) -> Option<Result<DipsSettings<'_>, String>> {
+        let dips = self.dips.as_ref()?;
+        let mut problems = Vec::new();
+        if dips.port.is_some() {
+            problems.push(format!(
+                "dips.port is no longer configurable. The payer delivers agreement proposals \
+                     to port {DIPS_GRPC_PORT}, so setting a different one here only makes this \
+                     indexer unreachable, with no error on either side. Remove the line. If a \
+                     proxy fronts this service, forward port {DIPS_GRPC_PORT} to it and bind \
+                     where you like with dips.host."
+            ));
+        }
+        if dips.recurring_collector.is_none() {
+            problems.push("dips.recurring_collector must be set when DIPs is enabled.".to_string());
+        }
+        if self.subgraphs.indexing_payments.is_none() {
+            problems
+                .push("subgraphs.indexing_payments must be set when DIPs is enabled.".to_string());
+        }
+        // A zero period panics the role refresh task, since tokio rejects it.
+        if dips.role_refresh_interval_secs == 0 {
+            problems.push("dips.role_refresh_interval_secs must be greater than 0.".to_string());
+        }
+        Some(
+            match (dips.recurring_collector, &self.subgraphs.indexing_payments) {
+                (Some(recurring_collector), Some(indexing_payments)) if problems.is_empty() => {
+                    Ok(DipsSettings {
+                        dips,
+                        recurring_collector,
+                        indexing_payments,
+                    })
+                }
+                _ => Err(problems.join(" ")),
+            },
+        )
     }
 }
 
@@ -1692,29 +1704,98 @@ mod tests {
         );
     }
 
-    /// A config that still sets the removed `dips.port` must fail loudly, rather than bind
-    /// somewhere the payer never dials and receive nothing.
-    #[test]
-    fn test_dips_port_is_rejected() {
-        // Arrange
-        let mut config: Config = toml::from_str(
+    fn maximal_config() -> Config {
+        toml::from_str(
             fs::read_to_string("maximal-config-example.toml")
                 .unwrap()
                 .as_str(),
         )
-        .unwrap();
-        config.dips.as_mut().unwrap().port = Some("7601".to_string());
+        .unwrap()
+    }
+
+    /// A `[dips]` section written before `dips.port` was removed, and before the collector
+    /// and indexing-payments settings existed, must still load. Config loading is shared with
+    /// tap-agent, which does not use DIPs, so a DIPs problem here would stop fee collection.
+    #[test]
+    fn test_old_dips_section_still_loads() {
+        // Arrange
+        let mut config = maximal_config();
+        let dips = config.dips.as_mut().unwrap();
+        dips.port = Some("7601".to_string());
+        dips.recurring_collector = None;
+        config.subgraphs.indexing_payments = None;
 
         // Act
         let result = config.validate();
 
         // Assert
-        let err = result.expect_err("a config setting dips.port should be rejected");
         assert!(
-            err.contains("dips.port is no longer configurable")
-                && err.contains(&super::DIPS_GRPC_PORT.to_string()),
-            "the error should name the removed field and the port the payer dials, got: {err}"
+            result.is_ok(),
+            "an old [dips] section should not stop the config loading, got: {result:?}"
         );
+    }
+
+    /// An old `[dips]` section gets every problem in 1 message, the port first, so the operator
+    /// can fix them all before the next restart instead of 1 per restart.
+    #[test]
+    fn test_validate_dips_reports_every_problem_at_once() {
+        // Arrange
+        let mut config = maximal_config();
+        let dips = config.dips.as_mut().unwrap();
+        dips.port = Some("7601".to_string());
+        dips.recurring_collector = None;
+        dips.role_refresh_interval_secs = 0;
+        config.subgraphs.indexing_payments = None;
+
+        // Act
+        let err = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect_err("these settings should be rejected");
+
+        // Assert
+        assert!(
+            err.starts_with("dips.port is no longer configurable")
+                && err.contains(&super::DIPS_GRPC_PORT.to_string()),
+            "the port problem should come first and name the port the payer dials, got: {err}"
+        );
+        for setting in [
+            "dips.recurring_collector",
+            "subgraphs.indexing_payments",
+            "dips.role_refresh_interval_secs",
+        ] {
+            assert!(err.contains(setting), "missing {setting} in: {err}");
+        }
+    }
+
+    /// The example config must give DIPs everything it needs.
+    #[test]
+    fn test_validate_dips_accepts_example_config() {
+        // Arrange
+        let config = maximal_config();
+
+        // Act
+        let result = config.validate_dips().expect("the example turns DIPs on");
+
+        // Assert
+        assert!(
+            result.is_ok(),
+            "example [dips] should validate, got: {result:?}"
+        );
+    }
+
+    /// Without a `[dips]` section there is nothing for DIPs to check.
+    #[test]
+    fn test_validate_dips_is_none_without_dips() {
+        // Arrange
+        let mut config = maximal_config();
+        config.dips = None;
+
+        // Act
+        let result = config.validate_dips();
+
+        // Assert
+        assert!(result.is_none());
     }
 
     /// Test that maximal config with DIPS section parses correctly.
@@ -1738,7 +1819,7 @@ mod tests {
         assert_eq!(
             dips.port, None,
             "the example config must not set dips.port: it is fixed at the port the payer \
-             dials, and a config that sets it is rejected at startup"
+             dials, and a config that sets it runs without DIPs"
         );
     }
 }
