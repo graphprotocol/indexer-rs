@@ -17,7 +17,7 @@ use figment::{
     Figment,
 };
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_repr::Deserialize_repr;
 use serde_with::{serde_as, DurationSecondsWithFrac};
 use thegraph_core::{
@@ -518,7 +518,10 @@ pub struct NetworkSubgraphConfig {
     /// Maximum allowed age of network subgraph data in minutes; responses older than
     /// this are rejected so stale data can't replace fresh data or hide an indexer
     /// that is significantly behind. Must be positive. Default: 30 (minutes).
-    #[serde(default = "default_max_data_staleness_mins")]
+    #[serde(
+        default = "default_max_data_staleness_mins",
+        deserialize_with = "deserialize_max_data_staleness_mins"
+    )]
     pub max_data_staleness_mins: NonZeroU64,
 
     /// Minimum escrow balance (GRT wei) for the V2 escrow query. Filters dust
@@ -529,8 +532,35 @@ pub struct NetworkSubgraphConfig {
     /// Maximum signers to fetch per payer. Leave unset for no limit (recommended);
     /// a positive cap lets attackers crowd out legitimate signers, orphaning
     /// receipts and enabling free queries.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_max_signers_per_payer")]
     pub max_signers_per_payer: Option<NonZeroUsize>,
+}
+
+// Older configs used 0 to turn the staleness check off or to mean no signer limit. Both are
+// now rejected, so the errors say what to write instead.
+fn deserialize_max_data_staleness_mins<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    NonZeroU64::new(u64::deserialize(deserializer)?).ok_or_else(|| {
+        serde::de::Error::custom(
+            "max_data_staleness_mins = 0 no longer turns the staleness check off. Remove the \
+             setting (config line or environment variable) for the default of 30 minutes, or \
+             set a positive number of minutes. max_signers_per_payer no longer accepts 0 either",
+        )
+    })
+}
+
+fn deserialize_max_signers_per_payer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NonZeroUsize>, D::Error> {
+    match Option::<usize>::deserialize(deserializer)? {
+        Some(0) => Err(serde::de::Error::custom(
+            "max_signers_per_payer = 0 no longer means no limit. Remove the setting (config \
+             line or environment variable) for no limit, or set a positive cap. \
+             max_data_staleness_mins no longer accepts 0 either",
+        )),
+        other => Ok(other.and_then(NonZeroUsize::new)),
+    }
 }
 
 fn default_max_data_staleness_mins() -> NonZeroU64 {
@@ -1594,6 +1624,79 @@ mod tests {
         assert!(result
             .unwrap_err()
             .contains("No operator mnemonic configured"));
+    }
+
+    fn parse_with_network_setting(key: &str, value: i64) -> Result<Config, String> {
+        let mut minimal_config: toml::Value = toml::from_str(
+            fs::read_to_string("minimal-config-example.toml")
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        minimal_config
+            .get_mut("subgraphs")
+            .unwrap()
+            .get_mut("network")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .insert(key.to_string(), toml::Value::Integer(value));
+        let temp_config_path = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            temp_config_path.path(),
+            toml::to_string(&minimal_config).unwrap(),
+        )
+        .unwrap();
+        Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from(temp_config_path.path())).as_ref(),
+        )
+    }
+
+    /// Older example configs set 0 for no limit; the error must say how to get that now.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_max_signers_per_payer_zero_says_to_remove_the_line() {
+        // Arrange & Act
+        let result = parse_with_network_setting("max_signers_per_payer", 0);
+
+        // Assert
+        let err = result.expect_err("0 should be rejected");
+        assert!(
+            err.contains("max_signers_per_payer = 0 no longer means no limit")
+                && err.contains(
+                    "Remove the setting (config line or environment variable) for no limit"
+                )
+                && err.contains("max_data_staleness_mins no longer accepts 0 either"),
+            "got: {err}"
+        );
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_max_signers_per_payer_positive_is_a_cap() {
+        // Arrange & Act
+        let config = parse_with_network_setting("max_signers_per_payer", 5).unwrap();
+
+        // Assert
+        assert_eq!(
+            config.subgraphs.network.max_signers_per_payer,
+            std::num::NonZeroUsize::new(5)
+        );
+    }
+
+    /// Older configs set 0 to turn the staleness check off, which is no longer possible.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_max_data_staleness_mins_zero_says_to_remove_the_line() {
+        // Arrange & Act
+        let result = parse_with_network_setting("max_data_staleness_mins", 0);
+
+        // Assert
+        let err = result.expect_err("0 should be rejected");
+        assert!(
+            err.contains("max_data_staleness_mins = 0 no longer turns the staleness check off")
+                && err.contains("Remove the setting")
+                && err.contains("max_signers_per_payer no longer accepts 0 either"),
+            "got: {err}"
+        );
     }
 
     /// Test that config validation rejects a non-numeric escrow dust floor.
