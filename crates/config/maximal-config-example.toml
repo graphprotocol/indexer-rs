@@ -223,6 +223,14 @@ supported_networks = []
 # Payment is metered per second (not per block), so a shorter agreement earns the
 # matching fraction of this 30-day figure.
 
+# The entity part of your price is not guaranteed. Each agreement has a payment cap, set by the
+# payer. You are never paid more than the cap.
+# The cap is always at least the base rate, so any shortfall comes out of the entity part.
+# Example, per 30 days: a 100 GRT base plus a 400 GRT entity part comes to 500 GRT. With a
+# 300 GRT cap you are paid 300 GRT: the full base, but only half the entity part.
+# The service accepts proposals without checking the cap. The cap exists because you report
+# your own entity count, so without it nothing would limit what a payer owes.
+
 # For reference: analysis of subgraphs indexed by the upgrade indexer in Q1 2025 found
 # the average entity size to be ~0.759 KiB. At this size, 1 billion entities ≈ 0.707 TiB.
 # Your own observations may differ - adjust pricing accordingly.
