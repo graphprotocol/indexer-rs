@@ -17,6 +17,12 @@
 | `indexer_receipt_failed_total`              | Total number of receipts that failed TAP validation.                                         | deployment, allocation, sender              |
 | `indexer_tap_invalid_total`                 | Total number of malformed TAP receipts detected in headers.                                 | -                                           |
 | `indexer_receipt_store_retries_total`       | Total number of failed receipt writes that were retried.                                    | -                                           |
+| `indexer_receipt_store_seconds_bucket`      | Histogram buckets for the time a paid query waits for its receipt to be stored, in seconds. | outcome                                     |
+| `indexer_receipt_store_seconds_count`       | Total number of receipt stores; `outcome="timeout"` counts queries failed at the deadline.  | outcome                                     |
+| `indexer_receipt_store_seconds_sum`         | Total time paid queries waited for their receipts to be stored, in seconds.                 | outcome                                     |
+| `indexer_receipt_store_queue_depth`         | Number of receipts queued for the writer.                                                   | -                                           |
+| `indexer_receipt_insert_seconds`            | Histogram of the duration of each receipt INSERT attempt, in seconds.                       | -                                           |
+| `indexer_receipt_insert_batch_size`         | Histogram of the number of receipts in each INSERT attempt.                                 | -                                           |
 
 ### Cost model
 

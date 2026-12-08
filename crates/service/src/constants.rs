@@ -137,10 +137,10 @@ pub const TAP_RECEIPT_MAX_QUEUE_SIZE: usize = 1000;
 
 /// How long a paid query waits for its receipt to be stored before it fails.
 ///
-/// Failed writes are retried until then. Storing a receipt normally takes well
-/// under a second, so 5 seconds is generous, and it leaves most of the gateway's
-/// 20-second per-indexer timeout for the query itself. A query that times out
-/// fails, so the gateway retries it with another indexer.
+/// Storing a receipt normally takes milliseconds. Failed writes are retried until
+/// this deadline, so it is the time the service rides out a database interruption
+/// before failing paid queries. The wait counts against the gateway's 20-second
+/// per-indexer timeout.
 pub const TAP_RECEIPT_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// First delay before retrying a failed receipt write; it doubles on each retry.
