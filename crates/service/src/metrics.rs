@@ -5,7 +5,8 @@ use std::{net::SocketAddr, sync::LazyLock};
 
 use axum::{routing::get, serve, Router};
 use prometheus::{
-    register_counter_vec, register_histogram_vec, CounterVec, HistogramVec, TextEncoder,
+    register_counter_vec, register_histogram, register_histogram_vec, register_int_counter,
+    register_int_gauge, CounterVec, Histogram, HistogramVec, IntCounter, IntGauge, TextEncoder,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
@@ -32,6 +33,62 @@ pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
         "indexer_receipt_failed_total",
         "Failed receipt checks",
         &["deployment", "allocation", "sender"]
+    )
+    .unwrap()
+});
+
+/// Buckets from 1 ms to the 5-second receipt store bound
+const RECEIPT_STORE_BUCKETS: [f64; 12] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
+
+/// Time a paid query waits for its receipt to be stored
+///
+/// Labels: "outcome" (ok, timeout or error)
+pub static RECEIPT_STORE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "indexer_receipt_store_seconds",
+        "Time a paid query waits for its receipt to be stored",
+        &["outcome"],
+        RECEIPT_STORE_BUCKETS.to_vec()
+    )
+    .unwrap()
+});
+
+/// Receipts queued for the writer
+pub static RECEIPT_STORE_QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "indexer_receipt_store_queue_depth",
+        "Receipts queued for the writer"
+    )
+    .unwrap()
+});
+
+/// Duration of each receipt INSERT attempt
+pub static RECEIPT_INSERT_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram!(
+        "indexer_receipt_insert_seconds",
+        "Duration of each receipt INSERT attempt",
+        RECEIPT_STORE_BUCKETS.to_vec()
+    )
+    .unwrap()
+});
+
+/// Receipts in each INSERT attempt
+pub static RECEIPT_INSERT_BATCH_SIZE: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram!(
+        "indexer_receipt_insert_batch_size",
+        "Receipts in each INSERT attempt",
+        vec![1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
+    )
+    .unwrap()
+});
+
+/// Failed receipt writes that are retried
+pub static RECEIPT_STORE_RETRIES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "indexer_receipt_store_retries_total",
+        "Failed receipt writes that are retried"
     )
     .unwrap()
 });

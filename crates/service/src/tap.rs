@@ -52,7 +52,7 @@ use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
 
 use indexer_allocation::Allocation;
 use indexer_monitor::EscrowAccounts;
-use receipt_store::{DatabaseReceipt, InnerContext};
+use receipt_store::{InnerContext, PendingReceipt};
 use sqlx::PgPool;
 use tap_core::receipt::{checks::ReceiptCheck, state::Checking, ReceiptWithState};
 use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
@@ -97,10 +97,7 @@ pub struct TapChecksConfig {
 #[derive(Clone)]
 pub struct IndexerTapContext {
     domain_separator_v2: Arc<Eip712Domain>,
-    receipt_producer: Sender<(
-        DatabaseReceipt,
-        tokio::sync::oneshot::Sender<Result<(), AdapterError>>,
-    )>,
+    receipt_producer: Sender<PendingReceipt>,
     cancelation_token: CancellationToken,
 }
 
@@ -117,6 +114,9 @@ pub enum AdapterError {
 
     #[error("Failed to receive storage result")]
     ChannelRecv(#[source] tokio::sync::oneshot::error::RecvError),
+
+    #[error("Timed out storing the receipt")]
+    StoreTimeout,
 }
 
 impl IndexerTapContext {

@@ -135,6 +135,20 @@ pub const TAP_RECEIPT_GRACE_PERIOD: Duration = Duration::from_secs(60);
 /// - Batch write efficiency (writes happen in batches)
 pub const TAP_RECEIPT_MAX_QUEUE_SIZE: usize = 1000;
 
+/// How long a paid query waits for its receipt to be stored before it fails.
+///
+/// Storing a receipt normally takes milliseconds. Failed writes are retried until
+/// this deadline, so it is the time the service rides out a database interruption
+/// before failing paid queries. The wait counts against the gateway's 20-second
+/// per-indexer timeout.
+pub const TAP_RECEIPT_STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// First delay before retrying a failed receipt write; it doubles on each retry.
+pub const TAP_RECEIPT_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+
+/// Longest delay between retries of a failed receipt write.
+pub const TAP_RECEIPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
 /// Batch size for receipt database inserts.
 ///
 /// Receipts are accumulated into batches of this size before
