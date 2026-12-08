@@ -81,6 +81,7 @@ sqlx = { version = "0.8.2", features = [
     "postgres",
     "runtime-tokio",
     "rust_decimal",
+    "tls-rustls-ring-native-roots",
     "uuid",
 ], default-features = false }
 stdext = "0.3.3"
