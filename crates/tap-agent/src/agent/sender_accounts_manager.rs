@@ -741,8 +741,29 @@ impl State {
     }
 }
 
+/// Pause after a failed replay, and the longest wait for a notification while one is pending.
+const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Receipts inserted after an id, in the payload format of the receipt insert trigger.
+const RECEIPTS_AFTER_ID: &str = r#"
+    SELECT json_build_object(
+        'id', id,
+        'collection_id', collection_id,
+        'signer_address', signer_address,
+        'timestamp_ns', timestamp_ns,
+        'value', value
+    )::TEXT
+    FROM tap_horizon_receipts
+    WHERE id > $1
+    ORDER BY id
+"#;
+
 /// Continuously listens for new receipt notifications from Postgres and forwards them to the
 /// corresponding SenderAccount.
+///
+/// Notifications sent while the connection is down are lost, so after reconnecting it replays
+/// the receipts inserted since the last one it saw. It stops, killing the manager, when the
+/// pool is closed or a payload cannot be parsed.
 #[bon::builder]
 async fn new_receipts_watcher(
     actor_cell: ActorCell,
@@ -757,21 +778,69 @@ async fn new_receipts_watcher(
             "should be able to subscribe to Postgres Notify events on the channel \
             'tap_horizon_receipt_notification'",
         );
+    let mut last_id: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM tap_horizon_receipts")
+            .fetch_one(&mut pglistener)
+            .await
+            .expect("should be able to read the latest receipt id");
+    // Set once the connection is lost: receipts after this id may have lost their notifications.
+    let mut replay_from = None;
 
     tracing::info!(
         "New receipts watcher started and listening for Horizon notifications, prefix: {:?}",
         prefix
     );
 
-    loop {
-        tracing::debug!("Waiting for notification from pglistener...");
+    'watch: loop {
+        if let Some(from) = replay_from {
+            match sqlx::query_scalar::<_, String>(RECEIPTS_AFTER_ID)
+                .bind(from)
+                .fetch_all(&mut pglistener)
+                .await
+            {
+                Ok(payloads) => {
+                    replay_from = None;
+                    for payload in payloads {
+                        let Some(id) =
+                            forward_notification(&payload, &escrow_accounts_rx, prefix.as_deref())
+                                .await
+                        else {
+                            break 'watch;
+                        };
+                        last_id = last_id.max(id);
+                    }
+                }
+                Err(sqlx::Error::PoolClosed) => break,
+                Err(error) => {
+                    tracing::error!(%error, "Failed to replay receipts; retrying");
+                    tokio::time::sleep(LISTENER_RETRY_INTERVAL).await;
+                }
+            }
+        }
 
-        let Ok(pg_notification) = pglistener.recv().await else {
-            tracing::error!(
-                "should be able to receive Postgres Notify events on the channel \
-                'scalar_tap_receipt_notification'/'tap_horizon_receipt_notification'"
-            );
-            break;
+        tracing::debug!("Waiting for notification from pglistener...");
+        // While a replay is pending, wait at most the retry interval. Meanwhile `try_recv`
+        // drops a dead connection or reconnects, which a query through the listener does not.
+        let received = match replay_from {
+            Some(_) => tokio::time::timeout(LISTENER_RETRY_INTERVAL, pglistener.try_recv())
+                .await
+                .unwrap_or(Ok(None)),
+            None => pglistener.try_recv().await,
+        };
+        let pg_notification = match received {
+            Ok(Some(pg_notification)) => pg_notification,
+            Err(sqlx::Error::PoolClosed) => break,
+            // The connection was lost (`Ok(None)`) or could not be re-established.
+            lost => {
+                if replay_from.is_none() {
+                    tracing::warn!(
+                        error = ?lost.err(),
+                        "Lost the Postgres notification connection; reconnecting"
+                    );
+                }
+                replay_from.get_or_insert(last_id);
+                continue;
+            }
         };
 
         tracing::info!(
@@ -779,35 +848,16 @@ async fn new_receipts_watcher(
             payload = pg_notification.payload(),
             "Received notification from database"
         );
-        let new_receipt_notification =
-            match serde_json::from_str::<NewReceiptNotification>(pg_notification.payload()) {
-                Ok(v2_notif) => v2_notif,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        payload = pg_notification.payload(),
-                        "Failed to deserialize V2 notification payload",
-                    );
-                    break;
-                }
-            };
-        match handle_notification(
-            new_receipt_notification,
-            escrow_accounts_rx.clone(),
+        let Some(id) = forward_notification(
+            pg_notification.payload(),
+            &escrow_accounts_rx,
             prefix.as_deref(),
         )
         .await
-        {
-            Ok(()) => {
-                tracing::debug!(
-                    event = "notification_handled",
-                    "Successfully handled notification"
-                );
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "Error handling notification");
-            }
-        }
+        else {
+            break;
+        };
+        last_id = last_id.max(id);
     }
     // shutdown the whole system
     actor_cell
@@ -815,6 +865,35 @@ async fn new_receipts_watcher(
         .await
         .expect("Failed to kill manager.");
     tracing::error!("Manager killed");
+}
+
+/// Forwards a receipt notification payload and returns its receipt id, or `None` if the
+/// payload cannot be parsed.
+async fn forward_notification(
+    payload: &str,
+    escrow_accounts_rx: &Receiver<EscrowAccounts>,
+    prefix: Option<&str>,
+) -> Option<i64> {
+    let new_receipt_notification = match serde_json::from_str::<NewReceiptNotification>(payload) {
+        Ok(v2_notif) => v2_notif,
+        Err(e) => {
+            tracing::error!(error = %e, payload, "Failed to deserialize V2 notification payload");
+            return None;
+        }
+    };
+    let id = new_receipt_notification.id() as i64;
+    match handle_notification(new_receipt_notification, escrow_accounts_rx.clone(), prefix).await {
+        Ok(()) => {
+            tracing::debug!(
+                event = "notification_handled",
+                "Successfully handled notification"
+            );
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Error handling notification");
+        }
+    }
+    Some(id)
 }
 
 /// Handles a new detected [NewReceiptNotification] and routes to proper
@@ -967,15 +1046,23 @@ pub fn init_metrics() {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::{
+        collections::{HashMap, HashSet},
+        str::FromStr,
+        time::Duration,
+    };
 
     use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
     use ractor::{Actor, ActorRef, ActorStatus};
     use reqwest::Url;
     use ruint::aliases::U256;
-    use sqlx::{postgres::PgListener, PgPool, Row};
+    use sqlx::{
+        postgres::{PgConnectOptions, PgListener, PgPoolOptions},
+        Connection, PgConnection, PgPool, Row,
+    };
     use test_assets::{
-        assert_while_retry, flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER,
+        assert_while_retry, flush_messages, TestDatabase, TAP_SENDER as SENDER,
+        TAP_SIGNER as SIGNER,
     };
     use thegraph_core::{
         alloy::{hex::ToHexExt, primitives::Address},
@@ -1263,6 +1350,132 @@ mod tests {
         assert_eq!(receipts.try_recv().unwrap_err(), TryRecvError::Empty);
 
         new_receipts_watcher_handle.abort();
+    }
+
+    /// Spawns a receipts watcher whose connection is named `receipts-watcher-test`, and returns
+    /// the receipts its allocation is sent and the manager it kills when it stops.
+    async fn spawn_named_watcher(
+        test_db: &TestDatabase,
+    ) -> (mpsc::Receiver<NewReceiptNotification>, ActorRef<()>) {
+        let prefix = generate_random_prefix();
+        let (mock_sender_allocation, receipts) = MockSenderAllocation::new_with_receipts();
+        let name = format!("{prefix}:{}:{ALLOCATION_ID_0}", SENDER.1);
+        Actor::spawn(Some(name), mock_sender_allocation, ())
+            .await
+            .unwrap();
+
+        let options = PgConnectOptions::from_str(&test_db.url)
+            .unwrap()
+            .application_name("receipts-watcher-test");
+        let listener_pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_with(options)
+            .await
+            .unwrap();
+        let pglistener = PgListener::connect_with(&listener_pool).await.unwrap();
+        let escrow_accounts_rx = watch::channel(EscrowAccounts::new(
+            HashMap::from([(SENDER.1, U256::from(1000))]),
+            HashMap::from([(SENDER.1, vec![SIGNER.1])]),
+        ))
+        .1;
+        let manager = DummyActor::spawn().await;
+        tokio::spawn(
+            new_receipts_watcher()
+                .actor_cell(manager.get_cell())
+                .pglistener(pglistener)
+                .escrow_accounts_rx(escrow_accounts_rx)
+                .prefix(prefix)
+                .call(),
+        );
+        // Let the watcher subscribe.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        (receipts, manager)
+    }
+
+    async fn drop_watcher_connection(admin: &mut PgConnection) {
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = 'receipts-watcher-test'",
+        )
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+
+    async fn store_and_await_receipt(
+        pgpool: &PgPool,
+        receipts: &mut mpsc::Receiver<NewReceiptNotification>,
+        nonce: u64,
+    ) -> u64 {
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, nonce, nonce, 1);
+        store_receipt(pgpool, &receipt.signed_receipt().0)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(20), receipts.recv()).await;
+        received
+            .expect("the receipt should reach its allocation")
+            .unwrap()
+            .id()
+    }
+
+    #[tokio::test]
+    async fn test_receive_notifications_across_a_database_outage() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (mut receipts, manager) = spawn_named_watcher(&test_db).await;
+
+        // Outage: the database refuses new connections and drops the listener's.
+        let (server, database) = test_db.url.rsplit_once('/').unwrap();
+        let mut admin = PgConnection::connect(&format!("{server}/postgres"))
+            .await
+            .unwrap();
+        let allow_connections =
+            |allow: bool| format!("ALTER DATABASE {database} ALLOW_CONNECTIONS {allow}");
+        sqlx::query(&allow_connections(false))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        drop_watcher_connection(&mut admin).await;
+        // Stored over an open connection while the listener is down, so its notification is
+        // lost and only the replay delivers it. The wait outlasts the listener's acquire
+        // timeout, so its reconnect fails.
+        let pgpool = test_db.pool.clone();
+        let receipts_after_outage = tokio::spawn(async move {
+            let id = store_and_await_receipt(&pgpool, &mut receipts, 1).await;
+            (id, store_and_await_receipt(&pgpool, &mut receipts, 2).await)
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        sqlx::query(&allow_connections(true))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+
+        assert_eq!(receipts_after_outage.await.unwrap(), (1, 2));
+        assert_eq!(manager.get_status(), ActorStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn test_receive_notifications_when_the_connection_dies_after_reconnecting() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (mut receipts, manager) = spawn_named_watcher(&test_db).await;
+        let mut admin = PgConnection::connect(&test_db.url).await.unwrap();
+
+        // The lock holds the replay that follows the reconnect, so the new connection dies
+        // under it.
+        let mut lock = test_db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE tap_horizon_receipts")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        drop_watcher_connection(&mut admin).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop_watcher_connection(&mut admin).await;
+        lock.commit().await.unwrap();
+
+        assert_eq!(
+            store_and_await_receipt(&test_db.pool, &mut receipts, 1).await,
+            1
+        );
+        assert_eq!(manager.get_status(), ActorStatus::Running);
     }
 
     #[tokio::test]
