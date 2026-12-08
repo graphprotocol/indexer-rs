@@ -5,7 +5,8 @@ use std::{net::SocketAddr, sync::LazyLock};
 
 use axum::{routing::get, serve, Router};
 use prometheus::{
-    register_counter_vec, register_histogram_vec, CounterVec, HistogramVec, TextEncoder,
+    register_counter_vec, register_histogram_vec, register_int_counter, CounterVec, HistogramVec,
+    IntCounter, TextEncoder,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
@@ -32,6 +33,15 @@ pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
         "indexer_receipt_failed_total",
         "Failed receipt checks",
         &["deployment", "allocation", "sender"]
+    )
+    .unwrap()
+});
+
+/// Failed receipt writes that are retried
+pub static RECEIPT_STORE_RETRIES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "indexer_receipt_store_retries_total",
+        "Failed receipt writes that are retried"
     )
     .unwrap()
 });

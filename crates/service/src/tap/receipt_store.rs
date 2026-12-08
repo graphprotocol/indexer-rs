@@ -12,78 +12,61 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{AdapterError, CheckingReceipt, IndexerTapContext, TapReceipt};
-use crate::constants::TAP_RECEIPT_STORAGE_BATCH_SIZE;
+use crate::{
+    constants::{
+        TAP_RECEIPT_RETRY_MAX_DELAY, TAP_RECEIPT_RETRY_MIN_DELAY, TAP_RECEIPT_STORAGE_BATCH_SIZE,
+        TAP_RECEIPT_STORE_TIMEOUT,
+    },
+    metrics::RECEIPT_STORE_RETRIES,
+};
 
 #[derive(Clone)]
 pub struct InnerContext {
     pub pgpool: PgPool,
 }
 
-#[derive(thiserror::Error, Debug)]
-enum ProcessReceiptError {
-    #[error("Failed to store v2 receipts")]
-    V2(#[source] AdapterError),
-}
-
-/// Indicates which versions of Receipts where processed
-/// It's intended to be used for migration tests
-#[derive(Debug, PartialEq, Eq)]
-pub enum ProcessedReceipt {
-    V2,
-    None,
-}
-
 impl InnerContext {
-    async fn process_db_receipts(
-        &self,
-        buffer: Vec<(DatabaseReceipt, OneShotSender<Result<(), AdapterError>>)>,
-    ) -> Result<ProcessedReceipt, ProcessReceiptError> {
-        let (v2_receipts, v2_senders): (Vec<_>, Vec<_>) =
-            buffer.into_iter().map(|(r, s)| (r.0, s)).unzip();
-
-        let insert_v2 = self.store_receipts_v2(v2_receipts).await;
-
-        // send back the result of storing receipts to callers
-        Self::notify_senders(v2_senders, &insert_v2, "V2");
-
-        match insert_v2 {
-            Err(e2) => Err(ProcessReceiptError::V2(e2)),
-            Ok(None) => Ok(ProcessedReceipt::None),
-            Ok(Some(_)) => Ok(ProcessedReceipt::V2),
-        }
-    }
-
-    fn notify_senders(
-        senders: Vec<OneShotSender<Result<(), AdapterError>>>,
-        result: &Result<Option<u64>, AdapterError>,
-        version: &str,
-    ) {
-        match result {
-            Ok(_) => {
-                for sender in senders {
-                    let _ = sender.send(Ok(()));
-                }
+    /// Stores a batch and tells each waiting request once its receipt is stored. A failed
+    /// write is retried with capped backoff while any request still waits; a request that
+    /// stopped waiting has failed its query, so its receipt is dropped from the batch.
+    async fn process_db_receipts(&self, mut buffer: Vec<(DatabaseReceipt, OneShotSender<()>)>) {
+        let mut delay = TAP_RECEIPT_RETRY_MIN_DELAY;
+        let mut retry = false;
+        loop {
+            buffer.retain(|(_, sender)| !sender.is_closed());
+            if buffer.is_empty() {
+                return;
             }
-            Err(e) => {
-                tracing::error!(error = %e, version = %version, "Failed to store receipts");
-                // Note: We send Ok(()) here because the error is already logged and
-                // propagated via ProcessReceiptError. Individual senders don't need
-                // the error - they just need to know the batch completed.
-                // The actual error handling happens at the process_db_receipts level.
-                for sender in senders {
-                    let _ = sender.send(Ok(()));
+            let receipts = buffer.iter().map(|(receipt, _)| &receipt.0);
+            match self.store_receipts_v2(receipts, retry).await {
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        receipts = buffer.len(),
+                        retry_in = ?delay,
+                        "Failed to store receipts; retrying"
+                    );
+                    RECEIPT_STORE_RETRIES.inc();
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(TAP_RECEIPT_RETRY_MAX_DELAY);
+                    retry = true;
                 }
             }
         }
+        for (_, sender) in buffer {
+            let _ = sender.send(());
+        }
     }
 
-    async fn store_receipts_v2(
+    /// Inserts `receipts` and returns how many rows were inserted. A retry skips receipts
+    /// that a failed attempt stored anyway (its commit succeeded but the reply was lost).
+    /// It cannot see an attempt still running on the server; only a unique key can.
+    async fn store_receipts_v2<'a>(
         &self,
-        receipts: Vec<DbReceiptV2>,
-    ) -> Result<Option<u64>, AdapterError> {
-        if receipts.is_empty() {
-            return Ok(None);
-        }
+        receipts: impl ExactSizeIterator<Item = &'a DbReceiptV2>,
+        retry: bool,
+    ) -> Result<u64, sqlx::Error> {
         let receipts_len = receipts.len();
         let mut signers = Vec::with_capacity(receipts_len);
         let mut signatures = Vec::with_capacity(receipts_len);
@@ -96,17 +79,23 @@ impl InnerContext {
         let mut values = Vec::with_capacity(receipts_len);
 
         for receipt in receipts {
-            signers.push(receipt.signer_address);
-            signatures.push(receipt.signature);
-            collection_ids.push(receipt.collection_id);
-            payers.push(receipt.payer);
-            data_services.push(receipt.data_service);
-            service_providers.push(receipt.service_provider);
-            timestamps.push(receipt.timestamp_ns);
-            nonces.push(receipt.nonce);
-            values.push(receipt.value);
+            signers.push(receipt.signer_address.as_str());
+            signatures.push(receipt.signature.as_slice());
+            collection_ids.push(receipt.collection_id.as_str());
+            payers.push(receipt.payer.as_str());
+            data_services.push(receipt.data_service.as_str());
+            service_providers.push(receipt.service_provider.as_str());
+            timestamps.push(&receipt.timestamp_ns);
+            nonces.push(&receipt.nonce);
+            values.push(&receipt.value);
         }
-        let query_res = sqlx::query(
+        let skip_stored = if retry {
+            "WHERE NOT EXISTS (SELECT 1 FROM tap_horizon_receipts t \
+             WHERE t.collection_id = r.collection_id AND t.signature = r.signature)"
+        } else {
+            ""
+        };
+        let query_res = sqlx::query(&format!(
             r#"INSERT INTO tap_horizon_receipts (
                 signer_address,
                 signature,
@@ -127,8 +116,10 @@ impl InnerContext {
                 $7::NUMERIC(20)[],
                 $8::NUMERIC(20)[],
                 $9::NUMERIC(40)[]
-            )"#,
-        )
+            ) AS r (signer_address, signature, collection_id, payer, data_service,
+                    service_provider, timestamp_ns, nonce, value)
+            {skip_stored}"#,
+        ))
         .bind(&signers)
         .bind(&signatures)
         .bind(&collection_ids)
@@ -139,20 +130,16 @@ impl InnerContext {
         .bind(&nonces)
         .bind(&values)
         .execute(&self.pgpool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to store V2 receipt");
-            AdapterError::Database(e)
-        })?;
+        .await?;
 
-        Ok(Some(query_res.rows_affected()))
+        Ok(query_res.rows_affected())
     }
 }
 
 impl IndexerTapContext {
     pub fn spawn_store_receipt_task(
         inner_context: InnerContext,
-        mut receiver: Receiver<(DatabaseReceipt, OneShotSender<Result<(), AdapterError>>)>,
+        mut receiver: Receiver<(DatabaseReceipt, OneShotSender<()>)>,
         cancelation_token: CancellationToken,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
@@ -161,9 +148,7 @@ impl IndexerTapContext {
                 tokio::select! {
                     biased;
                     _ = receiver.recv_many(&mut buffer, TAP_RECEIPT_STORAGE_BATCH_SIZE) => {
-                        if let Err(e) = inner_context.process_db_receipts(buffer).await {
-                            tracing::error!(error = %e, "Failed to process buffered receipts");
-                        }
+                        inner_context.process_db_receipts(buffer).await;
                     }
                     _ = cancelation_token.cancelled() => { break },
                 }
@@ -180,18 +165,22 @@ impl ReceiptStore<TapReceipt> for IndexerTapContext {
         let separator = &self.domain_separator_v2;
         let db_receipt = DatabaseReceipt::from_receipt(receipt, separator)?;
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        self.receipt_producer
-            .send((db_receipt, result_tx))
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to queue receipt for storage");
-                AdapterError::ChannelSend
-            })?;
-
-        let res = result_rx.await.map_err(AdapterError::ChannelRecv)?;
+        // Fail the query unless its receipt is stored in time; the writer then drops it.
+        tokio::time::timeout(TAP_RECEIPT_STORE_TIMEOUT, async {
+            self.receipt_producer
+                .send((db_receipt, result_tx))
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to queue receipt for storage");
+                    AdapterError::ChannelSend
+                })?;
+            result_rx.await.map_err(AdapterError::ChannelRecv)
+        })
+        .await
+        .map_err(|_| AdapterError::StoreTimeout)??;
 
         // We don't need receipt_ids
-        res.map(|_| 0)
+        Ok(0)
     }
 }
 
@@ -261,63 +250,121 @@ impl DbReceiptV2 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, time::Duration};
 
-    use futures::future::BoxFuture;
-    use sqlx::migrate::{MigrationSource, Migrator};
+    use futures::future::{join_all, BoxFuture};
+    use sqlx::{
+        migrate::{MigrationSource, Migrator},
+        types::BigDecimal,
+        PgPool,
+    };
+    use tap_core::{manager::adapters::ReceiptStore, receipt::ReceiptWithState};
     use test_assets::{create_signed_receipt_v2, TAP_EIP712_DOMAIN_V2};
 
-    use crate::tap::{
-        receipt_store::{
-            DatabaseReceipt, DbReceiptV2, InnerContext, ProcessReceiptError, ProcessedReceipt,
+    use crate::{
+        metrics::RECEIPT_STORE_RETRIES,
+        tap::{
+            receipt_store::{DbReceiptV2, InnerContext},
+            AdapterError, CheckingReceipt, IndexerTapContext, TapReceipt,
         },
-        AdapterError,
     };
 
-    async fn create_v2() -> DatabaseReceipt {
+    async fn create_v2() -> DbReceiptV2 {
         let v2 = create_signed_receipt_v2().call().await;
-        DatabaseReceipt(DbReceiptV2::from_receipt(&v2, &TAP_EIP712_DOMAIN_V2).unwrap())
+        DbReceiptV2::from_receipt(&v2, &TAP_EIP712_DOMAIN_V2).unwrap()
     }
 
-    pub type VecReceiptTx = Vec<(
-        DatabaseReceipt,
-        tokio::sync::oneshot::Sender<Result<(), AdapterError>>,
-    )>;
-    pub type VecRx = Vec<tokio::sync::oneshot::Receiver<Result<(), AdapterError>>>;
+    async fn checking_receipt(nonce: u64) -> CheckingReceipt {
+        let receipt = create_signed_receipt_v2().nonce(nonce).call().await;
+        ReceiptWithState::new(TapReceipt(receipt))
+    }
 
-    pub fn attach_oneshot_channels(receipts: Vec<DatabaseReceipt>) -> (VecReceiptTx, VecRx) {
-        let mut txs = Vec::with_capacity(receipts.len());
-        let mut rxs = Vec::with_capacity(receipts.len());
-        for r in receipts.into_iter() {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            txs.push((r, tx));
-            rxs.push(rx);
-        }
-        (txs, rxs)
+    /// Makes receipt writes fail (`false`) or succeed again (`true`).
+    async fn accept_writes(pool: &PgPool, accept: bool) {
+        let (from, to) = if accept {
+            ("receipts_away", "tap_horizon_receipts")
+        } else {
+            ("tap_horizon_receipts", "receipts_away")
+        };
+        sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn stored_nonces(pool: &PgPool) -> Vec<BigDecimal> {
+        sqlx::query_scalar("SELECT nonce FROM tap_horizon_receipts ORDER BY nonce")
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
     mod when_all_migrations_are_run {
         use super::*;
 
-        #[rstest::rstest]
-        #[case(ProcessedReceipt::None, async { vec![] })]
-        #[case(ProcessedReceipt::V2, async { vec![create_v2().await] })]
         #[tokio::test]
-        async fn receipts_are_processed_successfully(
-            #[case] expected: ProcessedReceipt,
-            #[future(awt)]
-            #[case]
-            receipts: Vec<DatabaseReceipt>,
-        ) {
-            let test_db = test_assets::setup_shared_test_db().await;
+        async fn receipts_are_stored_once_the_database_accepts_writes() {
+            let pool = test_assets::setup_shared_test_db().await.pool;
+            let context = IndexerTapContext::new(pool.clone(), TAP_EIP712_DOMAIN_V2.clone()).await;
+            let retries = RECEIPT_STORE_RETRIES.get();
+            accept_writes(&pool, false).await;
+
+            let receipts = join_all((1..=3).map(checking_receipt)).await;
+            let (stored, ()) = tokio::join!(
+                join_all(receipts.into_iter().map(|r| context.store_receipt(r))),
+                async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    accept_writes(&pool, true).await;
+                }
+            );
+
+            assert!(stored.iter().all(Result::is_ok), "{stored:?}");
+            assert!(RECEIPT_STORE_RETRIES.get() > retries);
+            assert_eq!(stored_nonces(&pool).await, [1, 2, 3].map(BigDecimal::from));
+        }
+
+        #[tokio::test]
+        async fn queries_fail_when_their_receipt_is_not_stored_in_time() {
+            let pool = test_assets::setup_shared_test_db().await.pool;
+            let context = IndexerTapContext::new(pool.clone(), TAP_EIP712_DOMAIN_V2.clone()).await;
+            accept_writes(&pool, false).await;
+
+            let result = context.store_receipt(checking_receipt(1).await).await;
+            assert!(
+                matches!(result, Err(AdapterError::StoreTimeout)),
+                "{result:?}"
+            );
+
+            // The writer drops the receipt of a failed query instead of storing it later.
+            accept_writes(&pool, true).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(stored_nonces(&pool).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn retries_skip_receipts_already_stored() {
+            let pool = test_assets::setup_shared_test_db().await.pool;
             let context = InnerContext {
-                pgpool: test_db.pool,
+                pgpool: pool.clone(),
             };
-            let (receipts, _rxs) = attach_oneshot_channels(receipts);
+            let receipts = [create_v2().await];
 
-            let res = context.process_db_receipts(receipts).await.unwrap();
-
-            assert_eq!(res, expected);
+            assert_eq!(
+                context
+                    .store_receipts_v2(receipts.iter(), false)
+                    .await
+                    .unwrap(),
+                1
+            );
+            // The first attempt committed but its reply was lost.
+            assert_eq!(
+                context
+                    .store_receipts_v2(receipts.iter(), true)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(stored_nonces(&pool).await.len(), 1);
         }
     }
 
@@ -325,26 +372,7 @@ mod tests {
         use super::*;
 
         #[tokio::test]
-        async fn test_empty_receipts_are_processed_successfully() {
-            let migrator = create_migrator();
-            let test_db = test_assets::setup_test_db_with_migrator(migrator).await;
-            let context = InnerContext {
-                pgpool: test_db.pool,
-            };
-
-            let res = context.process_db_receipts(vec![]).await.unwrap();
-
-            assert_eq!(res, ProcessedReceipt::None);
-        }
-
-        #[rstest::rstest]
-        #[case(async { vec![create_v2().await] })]
-        #[tokio::test]
-        async fn test_cases_with_v2_receipts_fails_to_process(
-            #[future(awt)]
-            #[case]
-            receipts: Vec<DatabaseReceipt>,
-        ) {
+        async fn test_cases_with_v2_receipts_fails_to_process() {
             // Create a database without horizon migrations by running a custom migrator
             // that excludes horizon-related migrations
             let migrator = create_migrator();
@@ -354,14 +382,10 @@ mod tests {
                 pgpool: test_db.pool,
             };
 
-            let (receipts, _rxs) = attach_oneshot_channels(receipts);
-            let error = context.process_db_receipts(receipts).await.unwrap_err();
-
-            let ProcessReceiptError::V2(adapter_error) = error;
-
-            let AdapterError::Database(db_error) = adapter_error else {
-                panic!("Expected AdapterError::Database, got {:?}", adapter_error)
-            };
+            let db_error = context
+                .store_receipts_v2([create_v2().await].iter(), false)
+                .await
+                .unwrap_err();
 
             assert!(
                 db_error.to_string().contains("tap_horizon_receipts"),

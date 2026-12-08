@@ -97,10 +97,7 @@ pub struct TapChecksConfig {
 #[derive(Clone)]
 pub struct IndexerTapContext {
     domain_separator_v2: Arc<Eip712Domain>,
-    receipt_producer: Sender<(
-        DatabaseReceipt,
-        tokio::sync::oneshot::Sender<Result<(), AdapterError>>,
-    )>,
+    receipt_producer: Sender<(DatabaseReceipt, tokio::sync::oneshot::Sender<()>)>,
     cancelation_token: CancellationToken,
 }
 
@@ -117,6 +114,9 @@ pub enum AdapterError {
 
     #[error("Failed to receive storage result")]
     ChannelRecv(#[source] tokio::sync::oneshot::error::RecvError),
+
+    #[error("Timed out storing the receipt")]
+    StoreTimeout,
 }
 
 impl IndexerTapContext {

@@ -73,6 +73,10 @@ where
                     .await
                     .inspect_err(|err| {
                         tracing::debug!(error = %err, receipt_version = version, "TAP receipt validation failed");
+                        // A failure to store the receipt is the indexer's, not the sender's.
+                        if matches!(err, tap_core::Error::AdapterError { .. }) {
+                            return;
+                        }
                         if let Some(labels) = &labels {
                             failed_receipt_metric
                                 .with_label_values(&labels.get_labels())

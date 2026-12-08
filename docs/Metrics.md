@@ -16,6 +16,7 @@
 |---------------------------------------------|---------------------------------------------------------------------------------------------|---------------------------------------------|
 | `indexer_receipt_failed_total`              | Total number of receipts that failed TAP validation.                                         | deployment, allocation, sender              |
 | `indexer_tap_invalid_total`                 | Total number of malformed TAP receipts detected in headers.                                 | -                                           |
+| `indexer_receipt_store_retries_total`       | Total number of failed receipt writes that were retried.                                    | -                                           |
 
 ### Cost model
 
