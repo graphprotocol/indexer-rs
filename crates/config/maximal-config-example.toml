@@ -198,9 +198,9 @@ max_receipts_per_request = 10000
 # syncing_interval_secs), and at least one supported_networks entry with a matching price under
 # [dips.min_grt_per_30_days]. Everything else here has a default.
 
-# Failure modes: an empty role set, or a subgraph outage past role_failopen_grace_secs, rejects
-# all proposals; if DIPs init fails the service keeps serving queries but runs WITHOUT DIPs
-# (check the /dips/info endpoint and the indexer_dips_enabled metric). Per-field consequences below.
+# Failure modes: an empty role set, or a subgraph outage longer than role_refresh_interval_secs
+# plus role_failopen_grace_secs (65 minutes by default), rejects all proposals. If DIPs init fails,
+# the service runs WITHOUT DIPs but keeps serving queries (see /dips/info, indexer_dips_enabled).
 
 [dips]
 # Interface the DIPs gRPC server binds to. The port is fixed at 7602 and not configurable:
@@ -243,11 +243,11 @@ recurring_collector = "0xcccccccccccccccccccccccccccccccccccccccc"
 
 # How often (seconds) to re-read the indexing-payments subgraph for which addresses may send you
 # agreements. New senders are picked up within seconds anyway; this mainly sets how fast a REVOKED
-# sender stops being accepted, so lower it to apply revocations sooner. Must be > 0. Default 86400.
-role_refresh_interval_secs = 86400
-# What happens during a subgraph outage. If re-reads keep failing, senders already on the last
-# good list stay accepted for this many extra seconds (brand-new senders never are); once it
-# elapses, every proposal is rejected until the subgraph recovers. Default 3600 (1 hour).
+# sender stops being accepted. Each re-read is 1 small query. Must be > 0. Default 300 (5 minutes).
+role_refresh_interval_secs = 300
+# Subgraph outage: senders on the last good list stay accepted until role_refresh_interval_secs
+# plus this many seconds after the last good read (65 minutes by default; brand-new senders never
+# are). After that, every proposal is rejected until the subgraph recovers. Default 3600 (1 hour).
 role_failopen_grace_secs = 3600
 # Safety check on subgraph freshness: if the subgraph has fallen more than this many seconds
 # behind the chain, its sender list is treated as untrustworthy and proposals are rejected as
