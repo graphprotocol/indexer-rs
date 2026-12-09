@@ -16,7 +16,9 @@ use std::{
 use axum::http::{Request, Response};
 use pin_project::pin_project;
 use tonic::Status;
-use tower::{BoxError, Layer, Service};
+use tower::{load_shed::error::Overloaded, BoxError, Layer, Service};
+
+use crate::metrics::DIPS_REQUESTS_REFUSED;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GrpcErrorToResponseLayer;
@@ -93,11 +95,17 @@ where
             Poll::Ready(Err(e)) => {
                 let boxed: BoxError = e.into();
                 let status = classify(&*boxed);
-                tracing::warn!(
-                    error = %boxed,
-                    code = ?status.code(),
-                    "DIPs middleware mapped inner error to gRPC status"
-                );
+                if caused_by::<Overloaded>(&*boxed) {
+                    // Expected under load, so counted rather than logged as a warning.
+                    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).inc();
+                    tracing::debug!("DIPs request refused at the global request limit");
+                } else {
+                    tracing::warn!(
+                        error = %boxed,
+                        code = ?status.code(),
+                        "DIPs middleware mapped inner error to gRPC status"
+                    );
+                }
                 Poll::Ready(Ok(status.into_http()))
             }
         }
@@ -121,10 +129,7 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         {
             return Status::resource_exhausted("per-IP rate limit exceeded");
         }
-        if err
-            .downcast_ref::<tower::load_shed::error::Overloaded>()
-            .is_some()
-        {
+        if err.downcast_ref::<Overloaded>().is_some() {
             return Status::resource_exhausted(
                 "DIPs server is at its overall request limit, retry shortly",
             );
@@ -135,4 +140,9 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         current = err.source();
     }
     Status::internal("DIPs handler internal error")
+}
+
+/// Whether an error of type `T` is anywhere in the error's chain of causes.
+fn caused_by<T: std::error::Error + 'static>(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |err| err.source()).any(|err| err.is::<T>())
 }

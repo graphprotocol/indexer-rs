@@ -631,6 +631,7 @@ mod tests {
     use tonic::{transport::Channel, Code};
 
     use super::*;
+    use crate::metrics::DIPS_REQUESTS_REFUSED;
 
     /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
     struct AcceptAll;
@@ -685,6 +686,7 @@ mod tests {
     async fn test_dips_refuses_requests_over_the_global_limit() {
         // Arrange: 3 a second, below the per-IP burst of 10, so the global limit is hit first.
         let client = serve_accept_all(3).await;
+        let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get();
 
         // Act
         let codes = send_proposals(&client, 10).await;
@@ -700,6 +702,8 @@ mod tests {
             accepted <= 6,
             "{accepted} of 10 got through a limit of 3 a second: {codes:?}"
         );
+        let counted = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get() - counted_before;
+        assert_eq!(counted, refused as u64, "every refusal should be counted");
     }
 
     fn available() -> DipsInfoState {
