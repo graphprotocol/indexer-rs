@@ -1,19 +1,9 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Catches errors from inner tower layers and turns them into gRPC
-//! error responses.
-//!
-//! Tonic's `Server::add_service` requires its routed service to declare
-//! `Error = Infallible` — a promise that the service never fails. Tower
-//! layers like `RateLimit`, `Timeout`, the per-IP `GovernorLayer`, and
-//! `Buffer` all return real errors, so wrapping them around tonic's
-//! `Routes` would break that promise.
-//!
-//! This wrapper sits outside the inner stack, intercepts any inner
-//! error, and emits a successful HTTP response carrying an appropriate
-//! gRPC status code. The wrapper's own error type is `Infallible`,
-//! restoring tonic's expected bound.
+//! Turns errors from the DIPs middleware (load shedding, the timeout, the buffer) into gRPC
+//! error responses. Tonic needs its routed service never to fail (`Error = Infallible`), so this
+//! wrapper sits outside those layers and answers each error with a status instead.
 
 use std::{
     convert::Infallible,
@@ -58,11 +48,9 @@ where
         match self.inner.poll_ready(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            // The inner stack's `poll_ready` should not error in practice
-            // — buffer/timeout/rate-limit/governor surface errors through
-            // the response future, not through readiness. If it does, log
-            // and report ready; the next `call` will return an error that
-            // we then map to a status.
+            // The inner layers report errors through the response future, not readiness. If
+            // readiness does fail, log it and report ready: the next `call` returns an error,
+            // which is then mapped to a status.
             Poll::Ready(Err(e)) => {
                 let boxed: BoxError = e.into();
                 tracing::error!(
@@ -116,10 +104,8 @@ where
     }
 }
 
-/// Walk the error chain looking for known inner-stack failures and
-/// map each to the closest matching gRPC status code. Falls back to
-/// `Internal` when nothing matches, which mirrors tonic's default for
-/// unhandled service failures.
+/// Walks the error chain for known middleware failures and maps each to the closest gRPC status
+/// code. Anything else becomes `Internal`, as tonic does for unhandled service failures.
 fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = current {
@@ -134,6 +120,14 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
             .is_some()
         {
             return Status::resource_exhausted("per-IP rate limit exceeded");
+        }
+        if err
+            .downcast_ref::<tower::load_shed::error::Overloaded>()
+            .is_some()
+        {
+            return Status::resource_exhausted(
+                "DIPs server is at its overall request limit, retry shortly",
+            );
         }
         if err.downcast_ref::<tower::buffer::error::Closed>().is_some() {
             return Status::unavailable("DIPs handler queue closed");

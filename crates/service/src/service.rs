@@ -416,7 +416,13 @@ async fn start_dips(
     let incoming = bind_dips_port(addr)?;
     let dips_shutdown_token = shutdown_token.clone();
     Ok(tokio::spawn(async move {
-        start_dips_server(incoming, server, dips_shutdown_token.cancelled()).await
+        start_dips_server(
+            incoming,
+            server,
+            dips_shutdown_token.cancelled(),
+            DIPS_RATE_LIMIT_PER_SEC,
+        )
+        .await
     }))
 }
 
@@ -476,14 +482,14 @@ async fn watch_dips_server(
     );
 }
 
-/// Per-request timeout across the whole gRPC handler. Long enough to cover
-/// the worst-case IPFS retry budget (190s) with headroom; short enough that
-/// a hung handler doesn't pin a worker indefinitely.
+/// Per-request timeout, counted from when a request joins the queue until the handler answers.
+/// Long enough to cover the worst-case IPFS retry budget (190s) with headroom; short enough
+/// that a hung handler doesn't pin a worker indefinitely.
 const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
-/// Global token-bucket rate limit shared across all callers. Bounds the
-/// total proposal throughput regardless of per-IP behaviour. Sized to
-/// accommodate burst traffic from a single trusted dipper.
+/// Global token-bucket rate limit shared across all callers, sized for burst traffic from a
+/// single trusted dipper. A request past it is refused at once with `RESOURCE_EXHAUSTED`
+/// rather than held for the next second.
 const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
 
 /// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
@@ -494,9 +500,9 @@ const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
 
-/// Channel depth of the outer Buffer, which makes the layer chain Clone so tonic accepts it.
-/// Requests past this depth get `BufferError` until earlier ones drain; sized well above the
-/// global rate limit so a healthy burst never reaches it.
+/// Channel depth of the Buffer, which makes the layer chain Clone so tonic accepts it and gives
+/// every connection the same global rate limit. Requests over that limit are refused rather than
+/// held, so the queue only holds requests on their way to the handler.
 const DIPS_BUFFER_DEPTH: usize = 1024;
 
 /// Reads the peer IP from `TcpConnectInfo`, which tonic adds for non-TLS TCP connections.
@@ -521,15 +527,20 @@ async fn start_dips_server(
     incoming: TcpIncoming,
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
+    global_limit_per_sec: u64,
 ) -> Result<(), tonic::transport::Error> {
     let per_ip_layer = dips_per_ip_layer();
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
-        .buffer(DIPS_BUFFER_DEPTH)
+        // Outside the buffer, so time spent queued counts towards the timeout.
         .timeout(DIPS_REQUEST_TIMEOUT)
+        .buffer(DIPS_BUFFER_DEPTH)
         .layer(per_ip_layer)
-        .rate_limit(DIPS_RATE_LIMIT_PER_SEC, Duration::from_secs(1))
+        // Refuses a request at once when the global limit has nothing left, so requests over
+        // it never queue up behind each other.
+        .load_shed()
+        .rate_limit(global_limit_per_sec, Duration::from_secs(1))
         // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
         // tonic's body, so convert it before the rate-limit layers. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
@@ -613,7 +624,83 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
+    use indexer_dips::proto::indexer::graphprotocol::indexer::dips::{
+        indexer_dips_service_client::IndexerDipsServiceClient, SubmitAgreementProposalRequest,
+        SubmitAgreementProposalResponse,
+    };
+    use tonic::{transport::Channel, Code};
+
     use super::*;
+
+    /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
+    struct AcceptAll;
+
+    #[tonic::async_trait]
+    impl IndexerDipsService for AcceptAll {
+        async fn submit_agreement_proposal(
+            &self,
+            _request: tonic::Request<SubmitAgreementProposalRequest>,
+        ) -> Result<tonic::Response<SubmitAgreementProposalResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                SubmitAgreementProposalResponse::default(),
+            ))
+        }
+    }
+
+    /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
+    async fn serve_accept_all(global_limit_per_sec: u64) -> IndexerDipsServiceClient<Channel> {
+        let incoming = bind_dips_port(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = incoming.local_addr().unwrap();
+        tokio::spawn(start_dips_server(
+            incoming,
+            AcceptAll,
+            std::future::pending(),
+            global_limit_per_sec,
+        ));
+        IndexerDipsServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+    }
+
+    /// Sends `count` proposals at once and returns the status code each one got back.
+    async fn send_proposals(client: &IndexerDipsServiceClient<Channel>, count: usize) -> Vec<Code> {
+        let calls = (0..count).map(|_| {
+            let mut client = client.clone();
+            async move {
+                match client
+                    .submit_agreement_proposal(SubmitAgreementProposalRequest::default())
+                    .await
+                {
+                    Ok(_) => Code::Ok,
+                    Err(status) => status.code(),
+                }
+            }
+        });
+        futures::future::join_all(calls).await
+    }
+
+    /// Past the global limit a request must be refused at once, not held for the next second.
+    /// Held requests pile up, and enough callers can then delay every proposal past its deadline.
+    #[tokio::test]
+    async fn test_dips_refuses_requests_over_the_global_limit() {
+        // Arrange: 3 a second, below the per-IP burst of 10, so the global limit is hit first.
+        let client = serve_accept_all(3).await;
+
+        // Act
+        let codes = send_proposals(&client, 10).await;
+
+        // Assert: even if the requests straddle a second, at most 2 rounds of 3 get through.
+        let accepted = codes.iter().filter(|code| **code == Code::Ok).count();
+        let refused = codes
+            .iter()
+            .filter(|code| **code == Code::ResourceExhausted)
+            .count();
+        assert_eq!(accepted + refused, 10, "unexpected codes: {codes:?}");
+        assert!(
+            accepted <= 6,
+            "{accepted} of 10 got through a limit of 3 a second: {codes:?}"
+        );
+    }
 
     fn available() -> DipsInfoState {
         DipsInfoState::Available {
