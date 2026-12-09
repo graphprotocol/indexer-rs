@@ -505,8 +505,8 @@ mod tests {
         println!("Main function result: 0x{:x}", main_result.address());
 
         // Main function should use primary if it works, otherwise fallback
-        if v1_result.is_ok() {
-            assert_eq!(v1_result.unwrap().address(), main_result.address());
+        if let Ok(v1) = &v1_result {
+            assert_eq!(v1.address(), main_result.address());
             println!("✓ Main function correctly used primary derivation for this deployment");
         } else {
             assert_eq!(v2_result.address(), main_result.address());
