@@ -37,7 +37,7 @@ use tonic::transport::server::{TcpConnectInfo, TcpIncoming};
 use tower::ServiceBuilder;
 use tower_governor::{
     errors::GovernorError,
-    governor::{GovernorConfig, GovernorConfigBuilder, SharedRateLimiter},
+    governor::{GovernorConfigBuilder, SharedRateLimiter},
     key_extractor::KeyExtractor,
     GovernorLayer,
 };
@@ -531,11 +531,7 @@ async fn start_dips_server(
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    let per_ip_config = Arc::new(dips_per_ip_config());
-    let forget_idle = forget_idle_ips(per_ip_config.limiter().clone(), DIPS_PER_IP_PRUNE_INTERVAL);
-    let per_ip_layer = GovernorLayer {
-        config: per_ip_config,
-    };
+    let (per_ip_layer, forget_idle) = dips_per_ip_limit(DIPS_PER_IP_PRUNE_INTERVAL);
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
@@ -559,17 +555,28 @@ async fn start_dips_server(
     }
 }
 
-fn dips_per_ip_config() -> GovernorConfig<TonicPeerIpKeyExtractor, NoOpMiddleware> {
-    GovernorConfigBuilder::default()
-        .per_millisecond(DIPS_PER_IP_REPLENISH_MS)
-        .burst_size(DIPS_PER_IP_BURST)
-        .key_extractor(TonicPeerIpKeyExtractor)
-        .finish()
-        .expect("per-IP governor config invariants")
+/// The per-IP limit layer and the cleanup that stops its record of IPs growing. Both come from
+/// 1 config, so the cleanup always prunes the limiter the layer checks.
+fn dips_per_ip_limit(
+    prune_every: Duration,
+) -> (
+    GovernorLayer<TonicPeerIpKeyExtractor, NoOpMiddleware>,
+    impl std::future::Future<Output = Infallible>,
+) {
+    let config = Arc::new(
+        GovernorConfigBuilder::default()
+            .per_millisecond(DIPS_PER_IP_REPLENISH_MS)
+            .burst_size(DIPS_PER_IP_BURST)
+            .key_extractor(TonicPeerIpKeyExtractor)
+            .finish()
+            .expect("per-IP governor config invariants"),
+    );
+    let forget_idle = forget_idle_ips(config.limiter().clone(), prune_every);
+    (GovernorLayer { config }, forget_idle)
 }
 
-/// Every `every`, drop the IPs whose allowance has fully refilled, about 2 s after they stop
-/// sending, and free the memory a flood of new IPs left behind. Runs until dropped.
+/// Every `every`, drop the record of each IP whose allowance has fully refilled, which takes
+/// at most about 2 s after its last request. Memory goes back once a pass removes half or more.
 async fn forget_idle_ips(
     limiter: SharedRateLimiter<IpAddr, NoOpMiddleware>,
     every: Duration,
@@ -578,8 +585,17 @@ async fn forget_idle_ips(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        let before = limiter.len();
         limiter.retain_recent();
-        limiter.shrink_to_fit();
+        let after = limiter.len();
+        if after <= before / 2 && after < before {
+            limiter.shrink_to_fit();
+        }
+        tracing::debug!(
+            before,
+            after,
+            "forgot idle IPs in the DIPs per-IP rate limiter"
+        );
     }
 }
 
@@ -658,7 +674,8 @@ mod tests {
     #[tokio::test]
     async fn test_dips_per_ip_limiter_forgets_idle_ips() {
         // Arrange
-        let limiter = dips_per_ip_config().limiter().clone();
+        let (layer, forget_idle) = dips_per_ip_limit(Duration::from_millis(50));
+        let limiter = layer.config.limiter().clone();
         for last in 1..=3u8 {
             assert!(limiter.check_key(&IpAddr::from([10, 0, 0, last])).is_ok());
         }
@@ -667,7 +684,7 @@ mod tests {
         // Act: the limiter keeps its own clock, so this waits in real time.
         let emptied = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
-                never = forget_idle_ips(limiter.clone(), Duration::from_millis(50)) => match never {},
+                never = forget_idle => match never {},
                 () = async {
                     while !limiter.is_empty() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
