@@ -42,7 +42,7 @@ use crate::{
     cli::Cli,
     constants::HTTP_CLIENT_TIMEOUT,
     database,
-    metrics::{serve_metrics, DIPS_ENABLED},
+    metrics::{serve_metrics, DIPS_ENABLED, DIPS_REQUESTS_REFUSED},
     routes::DipsInfoState,
 };
 
@@ -529,6 +529,8 @@ async fn start_dips_server(
     shutdown: impl std::future::Future<Output = ()>,
     global_limit_per_sec: u64,
 ) -> Result<(), tonic::transport::Error> {
+    // Shows the refusal count as 0 from the start, so a rate over it also counts the first flood.
+    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]);
     let per_ip_layer = dips_per_ip_layer();
 
     let layer = ServiceBuilder::new()
@@ -631,7 +633,6 @@ mod tests {
     use tonic::{transport::Channel, Code};
 
     use super::*;
-    use crate::metrics::DIPS_REQUESTS_REFUSED;
 
     /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
     struct AcceptAll;
