@@ -27,7 +27,6 @@ axum.workspace = true
 bigdecimal.workspace = true
 sqlx.workspace = true
 thegraph-core.workspace = true
-thegraph-graphql-http.workspace = true
 graphql_client.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 clap = { workspace = true, features = ["derive"] }

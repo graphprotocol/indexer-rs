@@ -7,4 +7,3 @@ edition = "2021"
 graphql_client.workspace = true
 thegraph-core.workspace = true
 serde.workspace = true
-anyhow.workspace = true
