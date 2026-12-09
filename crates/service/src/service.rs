@@ -487,9 +487,8 @@ async fn watch_dips_server(
 /// that a hung handler doesn't pin a worker indefinitely.
 const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
-/// Global token-bucket rate limit shared across all callers, sized for burst traffic from a
-/// single trusted dipper. A request past it is refused at once with `RESOURCE_EXHAUSTED`
-/// rather than held for the next second.
+/// Requests a second across all callers, counted in fixed 1-second windows. A request past it is
+/// refused at once with `RESOURCE_EXHAUSTED` rather than held for the next window.
 const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
 
 /// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
