@@ -16,7 +16,7 @@ use figment::{
     providers::{Env, Format, Toml},
     Figment,
 };
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_repr::Deserialize_repr;
@@ -886,7 +886,19 @@ fn parse_trusted_proxy(entry: &str) -> Result<IpNet, String> {
             proxy = net.addr(),
         ));
     }
-    Ok(net)
+    Ok(ipv4_form(net))
+}
+
+/// A peer on a dual-stack socket is compared in its IPv4 form, so an IPv4-mapped entry
+/// (`::ffff:10.0.0.5`) is turned into IPv4 too, or it would never match.
+fn ipv4_form(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.addr().to_ipv4_mapped() {
+            Some(v4) => Ipv4Net::new(v4, v6.prefix_len() - 96).map_or(net, IpNet::V4),
+            None => net,
+        },
+        _ => net,
+    }
 }
 
 impl TapConfig {
@@ -2029,6 +2041,30 @@ mod tests {
             err.contains("\"10.0.0.5\"") && err.contains("\"10.0.0.0/24\""),
             "got: {err}"
         );
+    }
+
+    /// A peer on a dual-stack socket is compared in IPv4 form, so an entry written the way such a
+    /// peer is displayed, ::ffff:10.0.0.5, must be read as IPv4 or it would never match.
+    #[test]
+    fn test_validate_dips_reads_ipv4_mapped_trusted_proxies_as_ipv4() {
+        // Arrange
+        let mut config = maximal_config();
+        config.dips.as_mut().unwrap().trusted_proxies = ["::ffff:10.0.0.5", "::ffff:10.1.0.0/112"]
+            .map(String::from)
+            .to_vec();
+
+        // Act
+        let settings = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect("these settings should be accepted");
+
+        // Assert
+        let expected: Vec<ipnet::IpNet> = ["10.0.0.5/32", "10.1.0.0/16"]
+            .iter()
+            .map(|net| net.parse().unwrap())
+            .collect();
+        assert_eq!(settings.trusted_proxies, expected);
     }
 
     /// Without a `[dips]` section there is nothing for DIPs to check.
