@@ -251,6 +251,12 @@ impl Config {
             return Err("tap.rav_request.request_timeout_secs must be greater than 0".to_string());
         }
 
+        if self.tap.rav_request.max_concurrent_requests == 0 {
+            return Err(
+                "tap.rav_request.max_concurrent_requests must be greater than 0".to_string(),
+            );
+        }
+
         // Validate sender_timeout_secs is not zero
         if self.tap.sender_timeout_secs == Duration::ZERO {
             return Err("tap.sender_timeout_secs must be greater than 0".to_string());
@@ -739,6 +745,8 @@ pub struct RavRequestConfig {
     pub request_timeout_secs: Duration,
     /// how many receipts are sent in a single rav requests
     pub max_receipts_per_request: u64,
+    /// most rav requests in flight at once per sender
+    pub max_concurrent_requests: usize,
 }
 
 /// Configuration for Horizon support.

@@ -50,6 +50,10 @@
 | `tap_rav_response_time_seconds_count`       | Total number of RAV requests processed.                                                    | sender          |
 | `tap_rav_response_time_seconds_sum`         | Total response time for all RAV requests, in seconds.                                       | sender          |
 | `tap_closed_sender_allocation_total`        | Total number of allocations closed for a sender.                                            | sender          |
+| `tap_rav_aggregation_failures_total`        | RAV requests the aggregator failed, by gRPC code (`unavailable`, `deadline_exceeded`, ...), or `client_timeout` when tap-agent's own deadline (`request_timeout_secs`) expired first; `origin` is `aggregator` for a gRPC status the aggregator or a proxy sent and `transport` for a connection or HTTP failure. | sender, code, origin |
+| `tap_rav_overload_backoff_until_seconds`    | Unix time until which the sender's RAV requests are held back because its aggregator was overloaded or out of reach. The backoff is active while this is above `time()`. | sender          |
+| `tap_rav_requests_in_flight`                | RAV requests the sender has in flight.                                                      | sender          |
+| `tap_rav_request_concurrency_limit`         | RAV requests the sender may have in flight now, between 1 and `tap.rav_request.max_concurrent_requests`. | sender          |
 
 ### Metrics related to specific allocations for a sender
 

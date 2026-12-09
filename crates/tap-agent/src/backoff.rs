@@ -14,6 +14,8 @@
 
 use std::time::{Duration, Instant};
 
+use rand::Rng;
+
 /// Backoff information based on [Instant]
 #[derive(Debug, Clone)]
 pub struct BackoffInfo {
@@ -42,10 +44,49 @@ impl BackoffInfo {
         self.failed_count = self.failed_count.saturating_add(1);
     }
 
+    /// Callback representing a failed request whose retries should not line up with other
+    /// clients' retries
+    ///
+    /// Outside a backoff, this starts one of a uniformly random time in
+    /// `[0, min(base * 2 ^ retries, cap)]` ("full jitter"), and of at least `at_least`.
+    /// During a backoff, the failure belongs to the same episode: it neither shortens the
+    /// backoff nor counts as another retry, and only extends it to `at_least`.
+    /// Returns the time left in the backoff.
+    pub fn fail_jittered(
+        &mut self,
+        base: Duration,
+        cap: Duration,
+        at_least: Option<Duration>,
+    ) -> Duration {
+        let now = Instant::now();
+        let at_least = at_least.unwrap_or_default();
+        if now < self.failed_backoff_time {
+            self.failed_backoff_time = self.failed_backoff_time.max(now + at_least);
+        } else {
+            let delay = exponential(base, self.failed_count, cap)
+                .mul_f64(rand::rng().random::<f64>())
+                .max(at_least);
+            self.failed_backoff_time = now + delay;
+            self.failed_count = self.failed_count.saturating_add(1);
+        }
+        self.failed_backoff_time - now
+    }
+
+    /// Callback representing a successful request that also ends a running backoff
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Returns if backoff is in process
     pub fn in_backoff(&self) -> bool {
         let now = Instant::now();
         now < self.failed_backoff_time
+    }
+
+    /// Returns the time left in the backoff
+    pub fn remaining(&self) -> Duration {
+        self.failed_backoff_time
+            .saturating_duration_since(Instant::now())
     }
 }
 
@@ -81,5 +122,83 @@ mod tests {
         let remaining = backoff.failed_backoff_time - Instant::now();
         assert!(remaining > Duration::from_secs(59), "{remaining:?}");
         assert!(remaining <= Duration::from_secs(60), "{remaining:?}");
+    }
+
+    /// Ends the running backoff, as if its time had passed.
+    fn expire(backoff: &mut BackoffInfo) {
+        backoff.failed_backoff_time = Instant::now();
+    }
+
+    const BASE: Duration = Duration::from_secs(1);
+    const CAP: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn jittered_backoff_stays_within_its_ceiling() {
+        let mut backoff = BackoffInfo::default();
+        for episodes in 0..40u32 {
+            let delay = backoff.fail_jittered(BASE, CAP, None);
+            let ceiling = BASE.saturating_mul(2u32.saturating_pow(episodes)).min(CAP);
+            assert!(delay <= ceiling, "{episodes}: {delay:?} > {ceiling:?}");
+            expire(&mut backoff);
+        }
+    }
+
+    #[test]
+    fn jittered_backoff_spreads_retries() {
+        let mut delays: Vec<_> = (0..100)
+            .map(|_| {
+                let mut backoff = BackoffInfo::default();
+                for _ in 0..10 {
+                    backoff.fail_jittered(BASE, CAP, None);
+                    expire(&mut backoff);
+                }
+                backoff.fail_jittered(BASE, CAP, None)
+            })
+            .collect();
+        delays.sort();
+        delays.dedup();
+        assert!(delays.len() > 90, "{} distinct delays", delays.len());
+    }
+
+    /// A failure during a backoff does not replace it: the server's minimum stays.
+    #[test]
+    fn a_later_failure_keeps_the_running_backoff() {
+        for _ in 0..200 {
+            let mut backoff = BackoffInfo::default();
+            backoff.fail_jittered(BASE, CAP, Some(Duration::from_secs(5)));
+            let left = backoff.fail_jittered(BASE, CAP, None);
+            assert!(left > Duration::from_millis(4900), "{left:?}");
+            assert!(backoff.remaining() > Duration::from_millis(4900));
+        }
+    }
+
+    /// Failures of several requests in flight during one backoff count as one retry.
+    #[test]
+    fn simultaneous_failures_escalate_once() {
+        for _ in 0..200 {
+            let mut backoff = BackoffInfo::default();
+            backoff.fail_jittered(BASE, CAP, Some(Duration::from_millis(100)));
+            for _ in 0..3 {
+                backoff.fail_jittered(BASE, CAP, None);
+            }
+            assert_eq!(backoff.failed_count, 1);
+            expire(&mut backoff);
+            let next = backoff.fail_jittered(BASE, CAP, None);
+            assert!(next <= 2 * BASE, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn jittered_backoff_honours_the_minimum_and_resets() {
+        let mut backoff = BackoffInfo::default();
+        let delay = backoff.fail_jittered(BASE, CAP, Some(Duration::from_secs(45)));
+        assert!(delay >= Duration::from_secs(45), "{delay:?}");
+        assert!(backoff.in_backoff());
+
+        backoff.reset();
+        assert!(!backoff.in_backoff());
+        assert_eq!(backoff.remaining(), Duration::ZERO);
+        let first = backoff.fail_jittered(BASE, CAP, None);
+        assert!(first <= BASE, "{first:?}");
     }
 }

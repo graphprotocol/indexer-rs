@@ -104,6 +104,7 @@ pub async fn start_agent(
         trigger_value: 150,
         rav_request_timeout: Duration::from_secs(60),
         rav_request_receipt_limit: 10,
+        max_concurrent_rav_requests: 4,
         indexer_address: INDEXER_ADDRESS,
         escrow_polling_interval: Duration::from_secs(10),
         tap_sender_timeout: Duration::from_secs(30),

@@ -28,10 +28,15 @@ use tap_core::{
 use thegraph_core::alloy::{hex::ToHexExt, primitives::Address, sol_types::Eip712Domain};
 use thiserror::Error;
 use tokio::sync::watch::Receiver;
+use tonic::{Code, Status};
 
 use super::sender_account::SenderAccountConfig;
 use crate::{
     agent::{
+        overload_backoff::{
+            self, is_client_timeout, is_logged_aggregation_failure, is_timeout,
+            is_transport_failure, AggregationFailure, OverloadBackoff,
+        },
         sender_account::{RavInformation, ReceiptFees, SenderAccountMessage},
         sender_accounts_manager::NewReceiptNotification,
         unaggregated_receipts::UnaggregatedReceipts,
@@ -121,6 +126,10 @@ pub enum RavError {
 type TapManager<T> = tap_core::manager::Manager<TapAgentContext<T>, TapReceipt>;
 
 const TAP_VERSION: &str = "v2";
+/// Smallest batch an allocation shrinks to after timeouts: about 0.1 s of verification on a
+/// busy aggregator (0.15-0.5 ms per receipt), so what is left of a timeout is waiting, which
+/// smaller batches would not shorten.
+const MIN_RECEIPTS_PER_REQUEST: u64 = 250;
 
 /// Manages unaggregated fees and the TAP lifecycle for a specific (allocation, sender) pair.
 ///
@@ -166,6 +175,16 @@ pub struct SenderAllocationState<T: NetworkVersion> {
     timestamp_buffer_ns: u64,
     /// Limit of receipts sent in a Rav Request
     rav_request_receipt_limit: u64,
+    /// Most receipts in the next Rav Request: halved after a request timed out, doubled back up
+    /// to `rav_request_receipt_limit` after a success
+    batch_limit: u64,
+    /// Receipts in the last successful Rav Request: a batch this size fits the deadline, so a
+    /// timeout at or below it was spent waiting, which a smaller batch would not shorten
+    fitting_batch: u64,
+    /// Deadline of a Rav Request
+    rav_request_timeout: Duration,
+    /// Backoff shared by all allocations of the sender while its aggregator is overloaded
+    overload_backoff: OverloadBackoff,
     /// Data service address for Horizon mode from config
     data_service: Option<Address>,
 }
@@ -177,6 +196,8 @@ pub struct AllocationConfig {
     pub timestamp_buffer_ns: u64,
     /// Limit of receipts sent in a Rav Request
     pub rav_request_receipt_limit: u64,
+    /// Deadline of a Rav Request
+    pub rav_request_timeout: Duration,
     /// Current indexer address
     pub indexer_address: Address,
     /// Polling interval for escrow subgraph
@@ -191,6 +212,7 @@ impl AllocationConfig {
         Self {
             timestamp_buffer_ns: config.rav_request_buffer.as_nanos() as u64,
             rav_request_receipt_limit: config.rav_request_receipt_limit,
+            rav_request_timeout: config.rav_request_timeout,
             indexer_address: config.indexer_address,
             escrow_polling_interval: config.escrow_polling_interval,
             subgraph_service_address: config.subgraph_service_address,
@@ -222,6 +244,8 @@ pub struct SenderAllocationArgs<T: NetworkVersion> {
     pub sender_account_ref: ActorRef<SenderAccountMessage>,
     /// Aggregator client for Horizon receipts.
     pub sender_aggregator: T::AggregatorClient,
+    /// Backoff shared by all allocations of the sender while its aggregator is overloaded
+    pub overload_backoff: OverloadBackoff,
 
     /// General configuration from config.toml
     pub config: AllocationConfig,
@@ -332,13 +356,17 @@ where
                 }
             }
         }
-        // Request a RAV and mark the allocation as final.
+        // Request a RAV and mark the allocation as final. Like the sender's other RAV requests,
+        // it waits while the aggregator is overloaded.
         while state.unaggregated_fees.value > 0 {
+            tokio::time::sleep(state.overload_backoff.remaining()).await;
             if let Err(err) = state.request_rav().await {
-                tracing::error!(
-                    error = %err,
-                    "Error requesting RAV; retrying in 30s",
-                );
+                if !is_logged_aggregation_failure(&err) {
+                    tracing::error!(
+                        error = %err,
+                        "Error requesting RAV; retrying in 30s",
+                    );
+                }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }
@@ -465,6 +493,7 @@ where
             domain_separator,
             sender_account_ref,
             sender_aggregator,
+            overload_backoff,
             config,
         }: SenderAllocationArgs<T>,
     ) -> anyhow::Result<Self> {
@@ -519,6 +548,10 @@ where
             latest_rav,
             sender_aggregator,
             rav_request_receipt_limit: config.rav_request_receipt_limit,
+            batch_limit: config.rav_request_receipt_limit,
+            fitting_batch: 0,
+            rav_request_timeout: config.rav_request_timeout,
+            overload_backoff,
             timestamp_buffer_ns: config.timestamp_buffer_ns,
             data_service,
         })
@@ -563,6 +596,79 @@ where
         }
     }
 
+    /// Reacts to an aggregator failure: an overload holds back all RAV requests of the sender,
+    /// a rejected request only this allocation's (through the sender's fee tracker), and a
+    /// timeout of a batch larger than the last one that succeeded halves this allocation's next
+    /// batch, though not below that one. Logs it once, at warn for an overload
+    /// and at error for a rejection, and says which side gave up when the request timed out.
+    fn aggregation_failed(&mut self, status: &Status, receipt_count: usize, elapsed: Duration) {
+        overload_backoff::count_failure(self.sender, status);
+        let receipt_count_u64 = receipt_count as u64;
+        if is_timeout(status) && receipt_count_u64 > self.fitting_batch {
+            self.batch_limit = (receipt_count_u64 / 2)
+                .max(self.fitting_batch)
+                .max(MIN_RECEIPTS_PER_REQUEST.min(self.rav_request_receipt_limit));
+        }
+        let timeout = self.rav_request_timeout;
+        let next_batch = self.batch_limit;
+        match AggregationFailure::from_status(status) {
+            AggregationFailure::Overload { retry_after } => {
+                let backoff = self.overload_backoff.overloaded(retry_after);
+                if is_client_timeout(status) {
+                    tracing::warn!(
+                        sender = %self.sender,
+                        allocation_id = %self.allocation_id,
+                        code = "client_timeout",
+                        receipt_count,
+                        next_batch,
+                        ?timeout,
+                        ?backoff,
+                        "RAV request timed out on this side: the aggregator did not answer within \
+                        request_timeout_secs. Holding back the sender's RAV requests and sending \
+                        this allocation's receipts in smaller batches",
+                    );
+                } else if status.code() == Code::DeadlineExceeded {
+                    tracing::warn!(
+                        sender = %self.sender,
+                        allocation_id = %self.allocation_id,
+                        code = ?status.code(),
+                        receipt_count,
+                        next_batch,
+                        ?elapsed,
+                        ?timeout,
+                        ?backoff,
+                        status_message = status.message(),
+                        "RAV request timed out on the server side: the aggregator, or a proxy in \
+                        front of it, ended it with DEADLINE_EXCEEDED (this side's deadline, sent \
+                        as grpc-timeout, is `timeout`). Holding back the sender's RAV requests \
+                        and sending this allocation's receipts in smaller batches",
+                    );
+                } else {
+                    tracing::warn!(
+                        sender = %self.sender,
+                        allocation_id = %self.allocation_id,
+                        receipt_count,
+                        code = ?status.code(),
+                        status_message = status.message(),
+                        ?retry_after,
+                        ?backoff,
+                        transport = is_transport_failure(status),
+                        "Aggregator overloaded or out of reach. Holding back the sender's RAV \
+                        requests",
+                    );
+                }
+            }
+            AggregationFailure::Rejected => tracing::error!(
+                sender = %self.sender,
+                allocation_id = %self.allocation_id,
+                receipt_count,
+                code = ?status.code(),
+                status_message = status.message(),
+                "Aggregator rejected the RAV request. Only this allocation backs off",
+            ),
+        }
+    }
+
     /// Request a RAV from the sender's TAP aggregator. One actor handles one message at a time, so
     /// an allocation runs a single request at once, though different allocations run in parallel.
     async fn rav_requester_single(&mut self) -> Result<Eip712SignedMessage<T::Rav>, RavError> {
@@ -577,7 +683,7 @@ where
             .create_rav_request(
                 &Context::new(),
                 self.timestamp_buffer_ns,
-                Some(self.rav_request_receipt_limit),
+                Some(self.batch_limit),
             )
             .await?;
         match (
@@ -646,9 +752,36 @@ where
                 );
 
                 let rav_response_time_start = Instant::now();
+                let ticket = self.overload_backoff.ticket();
 
-                let signed_rav =
-                    T::aggregate(&mut self.sender_aggregator, valid_receipts, previous_rav).await?;
+                let signed_rav = match T::aggregate(
+                    &mut self.sender_aggregator,
+                    valid_receipts,
+                    previous_rav,
+                    self.rav_request_timeout,
+                )
+                .await
+                {
+                    Ok(signed_rav) => {
+                        self.overload_backoff.succeeded(ticket);
+                        self.fitting_batch = receipt_count as u64;
+                        self.batch_limit = self
+                            .batch_limit
+                            .saturating_mul(2)
+                            .min(self.rav_request_receipt_limit);
+                        signed_rav
+                    }
+                    Err(err) => {
+                        if let RavError::Grpc(status) = &err {
+                            self.aggregation_failed(
+                                status,
+                                receipt_count,
+                                rav_response_time_start.elapsed(),
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
 
                 let rav_response_time = rav_response_time_start.elapsed();
                 RAV_RESPONSE_TIME_BY_VERSION
@@ -1224,8 +1357,9 @@ mod tests {
     use crate::tap::CheckingReceipt;
     use crate::test::actors::create_mock_sender_account;
     use crate::test::{
-        create_rav_v2, create_received_receipt_v2, get_grpc_url, store_rav_v2, store_receipt,
-        ALLOCATION_ID_0, ESCROW_VALUE, TAP_EIP712_DOMAIN_SEPARATOR_V2,
+        create_rav_v2, create_received_receipt_v2, create_stub_aggregator, get_grpc_url,
+        store_rav_v2, store_receipt, StubReply, ALLOCATION_ID_0, ESCROW_VALUE,
+        TAP_EIP712_DOMAIN_SEPARATOR_V2,
     };
 
     async fn setup_network_subgraph(redeemed: bool) -> MockServer {
@@ -1256,6 +1390,8 @@ mod tests {
         pgpool: PgPool,
         network_subgraph: &'static SubgraphClient,
         sender_account_ref: ActorRef<SenderAccountMessage>,
+        aggregator_url: Option<String>,
+        overload_backoff: OverloadBackoff,
     ) -> SenderAllocationArgs<Horizon> {
         let (escrow_accounts_tx, escrow_accounts_rx) = watch::channel(EscrowAccounts::default());
         escrow_accounts_tx
@@ -1265,7 +1401,10 @@ mod tests {
             ))
             .unwrap();
 
-        let aggregator_url = get_grpc_url().await;
+        let aggregator_url = match aggregator_url {
+            Some(url) => url,
+            None => get_grpc_url().await,
+        };
         let sender_aggregator = TapAggregatorClient::connect(aggregator_url)
             .await
             .expect("Failed to connect to test aggregator");
@@ -1280,6 +1419,7 @@ mod tests {
             .domain_separator(TAP_EIP712_DOMAIN_SEPARATOR_V2.clone())
             .sender_account_ref(sender_account_ref)
             .sender_aggregator(sender_aggregator)
+            .overload_backoff(overload_backoff)
             .config(AllocationConfig::from_sender_config(
                 crate::test::get_sender_account_config(),
             ))
@@ -1291,7 +1431,14 @@ mod tests {
         network_subgraph: &'static SubgraphClient,
     ) -> SenderAllocationState<Horizon> {
         let (_receiver, sender_account_ref) = create_mock_sender_account().await;
-        let args = build_sender_allocation_args(pgpool, network_subgraph, sender_account_ref).await;
+        let args = build_sender_allocation_args(
+            pgpool,
+            network_subgraph,
+            sender_account_ref,
+            None,
+            OverloadBackoff::new(SENDER.1),
+        )
+        .await;
         SenderAllocationState::new(args).await.unwrap()
     }
 
@@ -1302,8 +1449,33 @@ mod tests {
         ActorRef<SenderAllocationMessage>,
         tokio::sync::mpsc::Receiver<SenderAccountMessage>,
     ) {
+        spawn_sender_allocation_with(
+            pgpool,
+            network_subgraph,
+            None,
+            OverloadBackoff::new(SENDER.1),
+        )
+        .await
+    }
+
+    async fn spawn_sender_allocation_with(
+        pgpool: PgPool,
+        network_subgraph: &'static SubgraphClient,
+        aggregator_url: Option<String>,
+        overload_backoff: OverloadBackoff,
+    ) -> (
+        ActorRef<SenderAllocationMessage>,
+        tokio::sync::mpsc::Receiver<SenderAccountMessage>,
+    ) {
         let (mut receiver, sender_account_ref) = create_mock_sender_account().await;
-        let args = build_sender_allocation_args(pgpool, network_subgraph, sender_account_ref).await;
+        let args = build_sender_allocation_args(
+            pgpool,
+            network_subgraph,
+            sender_account_ref,
+            aggregator_url,
+            overload_backoff,
+        )
+        .await;
         let (sender_allocation, _) =
             SenderAllocation::<Horizon>::spawn(None, SenderAllocation::default(), args)
                 .await
@@ -1777,5 +1949,187 @@ mod tests {
             .unwrap();
         let remaining_count: i64 = remaining.try_get("count").unwrap();
         assert_eq!(remaining_count, 0);
+    }
+
+    /// Stores ten valid receipts for [ALLOCATION_ID_0], worth 45 in all.
+    async fn store_valid_receipts(pgpool: &PgPool) {
+        store_valid_receipts_n(pgpool, 10).await
+    }
+
+    async fn store_valid_receipts_n(pgpool: &PgPool, count: u64) {
+        for i in 0..count {
+            let receipt =
+                create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i + 1, i.into());
+            store_receipt(pgpool, &receipt.signed_receipt().0)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn network_subgraph() -> &'static SubgraphClient {
+        let network_mock = setup_network_subgraph(false).await;
+        let url = network_mock.uri();
+        // The mock server stops when dropped; keep it for the rest of the test process.
+        Box::leak(Box::new(network_mock));
+        Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(&url).unwrap(),
+            )
+            .await,
+        ))
+    }
+
+    /// An overloaded aggregator holds back the whole sender; a rejected request does not.
+    #[rstest::rstest]
+    #[case::unavailable(tonic::Code::Unavailable, true)]
+    #[case::resource_exhausted(tonic::Code::ResourceExhausted, true)]
+    #[case::deadline_exceeded(tonic::Code::DeadlineExceeded, true)]
+    #[case::invalid_argument(tonic::Code::InvalidArgument, false)]
+    #[case::failed_precondition(tonic::Code::FailedPrecondition, false)]
+    #[tokio::test]
+    async fn test_aggregator_failure_backs_off_the_sender_only_on_overload(
+        #[case] code: tonic::Code,
+        #[case] backs_off: bool,
+    ) {
+        let test_db = test_assets::setup_shared_test_db().await;
+        store_valid_receipts(&test_db.pool).await;
+        let (url, _) = create_stub_aggregator(StubReply::Fail(code, None)).await;
+        let backoff = OverloadBackoff::new(SENDER.1);
+        let (sender_allocation, mut receiver) = spawn_sender_allocation_with(
+            test_db.pool.clone(),
+            network_subgraph().await,
+            Some(url),
+            backoff.clone(),
+        )
+        .await;
+
+        sender_allocation
+            .cast(SenderAllocationMessage::TriggerRavRequest)
+            .unwrap();
+        let response = receiver.recv().await.unwrap();
+        assert!(
+            matches!(
+                response,
+                SenderAccountMessage::UpdateReceiptFees(
+                    _,
+                    ReceiptFees::RavRequestResponse(_, Err(_))
+                )
+            ),
+            "{response:?}"
+        );
+        assert_eq!(backoff.in_backoff(), backs_off);
+    }
+
+    /// An answer from the aggregator ends the sender's backoff.
+    #[tokio::test]
+    async fn test_successful_rav_request_ends_the_overload_backoff() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        store_valid_receipts(&test_db.pool).await;
+        let backoff = OverloadBackoff::new(SENDER.1);
+        backoff.overloaded(Some(Duration::from_secs(30)));
+        let (sender_allocation, mut receiver) = spawn_sender_allocation_with(
+            test_db.pool.clone(),
+            network_subgraph().await,
+            None,
+            backoff.clone(),
+        )
+        .await;
+
+        sender_allocation
+            .cast(SenderAllocationMessage::TriggerRavRequest)
+            .unwrap();
+        let response = receiver.recv().await.unwrap();
+        assert!(
+            matches!(
+                response,
+                SenderAccountMessage::UpdateReceiptFees(
+                    _,
+                    ReceiptFees::RavRequestResponse(_, Ok(Some(_)))
+                )
+            ),
+            "{response:?}"
+        );
+        assert!(!backoff.in_backoff());
+    }
+
+    /// A closing allocation waits for the sender's overload backoff before its last RAV request.
+    #[tokio::test]
+    async fn test_close_allocation_waits_for_the_overload_backoff() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        store_valid_receipts(&test_db.pool).await;
+        let backoff = OverloadBackoff::new(SENDER.1);
+        let (sender_allocation, _receiver) = spawn_sender_allocation_with(
+            test_db.pool.clone(),
+            network_subgraph().await,
+            None,
+            backoff.clone(),
+        )
+        .await;
+
+        let started = Instant::now();
+        let delay = backoff.overloaded(Some(Duration::from_secs(1)));
+        sender_allocation.stop_and_wait(None, None).await.unwrap();
+        assert!(
+            started.elapsed() >= delay,
+            "{:?} < {delay:?}",
+            started.elapsed()
+        );
+
+        let res = sqlx::query("SELECT COUNT(*) AS count FROM tap_horizon_ravs WHERE last = true")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        let count: i64 = res.try_get("count").unwrap();
+        assert_eq!(count, 1);
+        assert!(!backoff.in_backoff());
+    }
+
+    /// After a timeout an allocation sends half the receipts, down to the floor, but not below
+    /// the last batch that succeeded; each success doubles the batch back, up to
+    /// `max_receipts_per_request`.
+    #[tokio::test]
+    async fn test_batch_shrinks_after_a_timeout_and_grows_back() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        store_valid_receipts_n(&test_db.pool, 1000).await;
+        let (hang_url, _) = create_stub_aggregator(StubReply::Hang).await;
+        let hang = || async {
+            TapAggregatorClient::connect(hang_url.clone())
+                .await
+                .unwrap()
+        };
+        let (_receiver, sender_account_ref) = create_mock_sender_account().await;
+        let mut args = build_sender_allocation_args(
+            test_db.pool.clone(),
+            network_subgraph().await,
+            sender_account_ref,
+            Some(hang_url.clone()),
+            OverloadBackoff::new(SENDER.1),
+        )
+        .await;
+        args.config.rav_request_timeout = Duration::from_millis(200);
+        let mut state = SenderAllocationState::new(args).await.unwrap();
+        assert_eq!(state.batch_limit, 1000);
+
+        // 1,000 receipts time out, then 500, then 250, the floor.
+        for expected in [500, 250, 250] {
+            state.request_rav().await.unwrap_err();
+            assert_eq!(state.batch_limit, expected);
+        }
+
+        // 250 receipts are aggregated; the next batch may be twice as large.
+        state.sender_aggregator = TapAggregatorClient::connect(get_grpc_url().await)
+            .await
+            .unwrap();
+        state.request_rav().await.unwrap();
+        assert_eq!(state.batch_limit, 500);
+
+        // 500 receipts time out: back to the 250 that fit, and no lower while 250 time out.
+        state.sender_aggregator = hang().await;
+        for _ in 0..2 {
+            state.request_rav().await.unwrap_err();
+            assert_eq!(state.batch_limit, 250);
+        }
     }
 }

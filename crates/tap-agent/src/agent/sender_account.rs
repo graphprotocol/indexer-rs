@@ -35,6 +35,7 @@ use tonic::transport::{Channel, Endpoint};
 use tracing::Level;
 
 use super::{
+    overload_backoff::{is_logged_aggregation_failure, OverloadBackoff},
     sender_accounts_manager::AllocationId,
     sender_allocation::{
         AllocationConfig, SenderAllocation, SenderAllocationArgs, SenderAllocationMessage,
@@ -116,7 +117,33 @@ pub(crate) static ALLOCATION_RECONCILIATION_RUNS: LazyLock<IntCounterVec> = Lazy
     .unwrap()
 });
 
+pub(crate) static RAV_REQUESTS_IN_FLIGHT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "tap_rav_requests_in_flight",
+        "RAV requests the sender has in flight",
+        &["sender"]
+    )
+    .unwrap()
+});
+pub(crate) static RAV_REQUEST_CONCURRENCY_LIMIT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "tap_rav_request_concurrency_limit",
+        "RAV requests the sender may have in flight now, between 1 and \
+         tap.rav_request.max_concurrent_requests",
+        &["sender"]
+    )
+    .unwrap()
+});
+
 const INITIAL_RAV_REQUEST_CONCURRENT: usize = 1;
+/// Longest wait for a connection to the aggregator. A request that cannot connect fails with
+/// UNAVAILABLE, which backs off the sender.
+const AGGREGATOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// While RAV requests are in flight, the connection to the aggregator is pinged this often, so
+/// that a connection that died silently (e.g. behind a proxy) is replaced instead of failing
+/// every request until TCP gives up.
+const AGGREGATOR_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const AGGREGATOR_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const TAP_V2: &str = "v2";
 
 type RavMap = HashMap<Address, u128>;
@@ -244,6 +271,18 @@ pub enum SenderAccountMessage {
         ractor::RpcReplyPort<bool>,
     ),
     #[cfg(test)]
+    /// Returns the sender-wide overload backoff, used for tests
+    GetOverloadBackoff(
+        #[educe(PartialEq(ignore), Clone(method(crate::test::actors::clone_rpc_reply)))]
+        ractor::RpcReplyPort<OverloadBackoff>,
+    ),
+    #[cfg(test)]
+    /// Returns the most RAV requests the sender may have in flight, used for tests
+    GetMaxConcurrentRavRequests(
+        #[educe(PartialEq(ignore), Clone(method(crate::test::actors::clone_rpc_reply)))]
+        ractor::RpcReplyPort<usize>,
+    ),
+    #[cfg(test)]
     /// Returns if the scheduler is enabled, used for tests
     IsSchedulerEnabled(
         #[educe(PartialEq(ignore), Clone(method(crate::test::actors::clone_rpc_reply)))]
@@ -368,6 +407,10 @@ pub struct State {
     // reset in case of a successful response
     backoff_info: BackoffInfo,
 
+    /// Holds back every RAV request of the sender while its aggregator is overloaded or out of
+    /// reach. Shared with the [SenderAllocation]s, which record the aggregator's answers.
+    overload_backoff: OverloadBackoff,
+
     /// Allows the sender to go over escrow balance
     /// limited to `max_amount_willing_to_lose_grt`
     trusted_sender: bool,
@@ -396,6 +439,8 @@ pub struct SenderAccountConfig {
     pub rav_request_timeout: Duration,
     /// Limit of receipts sent in a Rav Request
     pub rav_request_receipt_limit: u64,
+    /// Most RAV requests in flight at once for this sender
+    pub max_concurrent_rav_requests: usize,
     /// Current indexer address
     pub indexer_address: Address,
     /// Polling interval for escrow accounts
@@ -422,6 +467,7 @@ impl SenderAccountConfig {
         Self {
             rav_request_buffer: config.tap.rav_request.timestamp_buffer_secs,
             rav_request_receipt_limit: config.tap.rav_request.max_receipts_per_request,
+            max_concurrent_rav_requests: config.tap.rav_request.max_concurrent_requests,
             indexer_address: config.indexer.indexer_address,
             escrow_polling_interval: config.subgraphs.network.config.syncing_interval_secs,
             max_amount_willing_to_lose_grt: config.tap.max_amount_willing_to_lose_grt.wei(),
@@ -435,6 +481,23 @@ impl SenderAccountConfig {
             allocation_reconciliation_interval: config.tap.allocation_reconciliation_interval_secs,
         }
     }
+}
+
+/// The gRPC client for a sender's aggregator: one HTTP/2 connection that multiplexes the RAV
+/// requests of all of the sender's allocations. It connects on the first request, so an
+/// aggregator that is out of reach does not keep the [SenderAccount] from starting.
+fn aggregator_client(
+    endpoint: &Url,
+    request_timeout: Duration,
+) -> anyhow::Result<AggregatorV2<Channel>> {
+    let endpoint = Endpoint::new(endpoint.to_string())
+        .context("Failed to create an endpoint for the sender aggregator")?
+        // `aggregate` also sends the deadline as `grpc-timeout`; this applies it to any call.
+        .timeout(request_timeout)
+        .connect_timeout(AGGREGATOR_CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(AGGREGATOR_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(AGGREGATOR_KEEP_ALIVE_TIMEOUT);
+    Ok(AggregatorV2::new(endpoint.connect_lazy()))
 }
 
 impl State {
@@ -476,6 +539,7 @@ impl State {
             .domain_separator(self.domain_separator_v2.clone())
             .sender_account_ref(sender_account_ref.clone())
             .sender_aggregator(self.aggregator_v2.clone())
+            .overload_backoff(self.overload_backoff.clone())
             .config(AllocationConfig::from_sender_config(self.config))
             .build();
 
@@ -536,6 +600,7 @@ impl State {
                 )
             })?;
         self.adaptive_limiter.acquire();
+        self.publish_rav_request_slots();
         self.sender_fee_tracker.start_rav_request(allocation_id);
 
         Ok(())
@@ -562,15 +627,37 @@ impl State {
             Err(err) => {
                 self.sender_fee_tracker.failed_rav_backoff(allocation_id);
                 self.adaptive_limiter.on_failure();
-                tracing::error!(
-                    "Error while requesting RAV for sender {} and allocation {}: {}",
-                    self.sender,
-                    allocation_id,
-                    err
-                );
+                // The allocation already logged an aggregator failure, at warn for an overload
+                // and at error for a rejected request.
+                if is_logged_aggregation_failure(&err) {
+                    tracing::debug!(
+                        sender = %self.sender,
+                        %allocation_id,
+                        error = %err,
+                        "RAV request failed",
+                    );
+                } else {
+                    tracing::error!(
+                        "Error while requesting RAV for sender {} and allocation {}: {}",
+                        self.sender,
+                        allocation_id,
+                        err
+                    );
+                }
             }
         };
+        self.publish_rav_request_slots();
         self.update_sender_fee(allocation_id, fees);
+    }
+
+    fn publish_rav_request_slots(&self) {
+        let sender = self.sender.to_string();
+        RAV_REQUESTS_IN_FLIGHT
+            .with_label_values(&[&sender])
+            .set(self.adaptive_limiter.in_flight() as i64);
+        RAV_REQUEST_CONCURRENCY_LIMIT
+            .with_label_values(&[&sender])
+            .set(self.adaptive_limiter.limit() as i64);
     }
 
     fn update_rav(&mut self, allocation_id: Address, rav_value: u128) {
@@ -600,6 +687,16 @@ impl State {
                 version,
             ])
             .set(unaggregated_fees.value as f64);
+    }
+
+    /// Whether the fees at risk reached half of `max_amount_willing_to_lose_grt`, the part of the
+    /// deny condition that RAVs bring down.
+    fn close_to_denial(&self) -> bool {
+        let at_risk = self
+            .sender_fee_tracker
+            .get_total_fee()
+            .saturating_add(self.invalid_receipts_tracker.get_total_fee());
+        at_risk >= self.config.max_amount_willing_to_lose_grt / 2
     }
 
     /// Determines whether the sender should be denied/blocked based on current fees and balance.
@@ -946,18 +1043,8 @@ impl Actor for SenderAccount {
             .with_label_values(&[&sender_id.to_string()])
             .set(config.trigger_value as f64);
 
-        let endpoint = Endpoint::new(sender_aggregator_endpoint.to_string())
-            .context("Failed to create an endpoint for the sender aggregator")?
-            .timeout(config.rav_request_timeout);
-
-        let aggregator_v2 = AggregatorV2::connect(endpoint.clone())
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to connect to the TapAggregator endpoint '{}'",
-                    endpoint.uri()
-                )
-            })?;
+        let aggregator_v2 =
+            aggregator_client(&sender_aggregator_endpoint, config.rav_request_timeout)?;
         // wiremock_grpc used for tests doesn't support Zstd compression
         #[cfg(not(test))]
         let aggregator_v2 = aggregator_v2.send_compressed(tonic::codec::CompressionEncoding::Zstd);
@@ -997,7 +1084,10 @@ impl Actor for SenderAccount {
             denied,
             sender_balance,
             retry_interval,
-            adaptive_limiter: AdaptiveLimiter::new(INITIAL_RAV_REQUEST_CONCURRENT, 1..50),
+            adaptive_limiter: AdaptiveLimiter::new(
+                INITIAL_RAV_REQUEST_CONCURRENT,
+                1..=config.max_concurrent_rav_requests,
+            ),
             escrow_accounts,
             escrow_accounts_strict,
             network_subgraph,
@@ -1005,6 +1095,7 @@ impl Actor for SenderAccount {
             pgpool,
             aggregator_v2,
             backoff_info: BackoffInfo::default(),
+            overload_backoff: OverloadBackoff::new(sender_id),
             trusted_sender: config.trusted_senders.contains(&sender_id),
             config,
             indexer_allocations: indexer_allocations_for_state,
@@ -1170,7 +1261,15 @@ impl Actor for SenderAccount {
                     state.add_to_denylist().await;
                 }
 
-                let has_available_slots_for_requests = state.adaptive_limiter.has_limit();
+                // An overloaded aggregator holds back both triggers below: a request for another
+                // allocation would fail the same way. Not a sender close to denial, though:
+                // denial stops the indexer serving the sender's queries, which costs more than
+                // the requests the backoff saves.
+                let held_back_by_overload = state.adaptive_limiter.has_limit()
+                    && state.overload_backoff.in_backoff()
+                    && !state.close_to_denial();
+                let has_available_slots_for_requests =
+                    state.adaptive_limiter.has_limit() && !held_back_by_overload;
                 if has_available_slots_for_requests {
                     let total_fee_outside_buffer = state.sender_fee_tracker.get_ravable_total_fee();
                     let total_counter_for_allocation = state
@@ -1237,27 +1336,33 @@ impl Actor for SenderAccount {
                 // Retry logic: Check if the deny condition is still met after RAV processing
                 // This is crucial for stopping retries when RAV requests successfully resolve
                 // the underlying issue (e.g., clearing unaggregated fees).
-                match (state.denied, state.deny_condition_reached()) {
+                let mut retry_after = match (state.denied, state.deny_condition_reached()) {
                     // Case: Sender was denied BUT deny condition no longer met
                     // This happens when a successful RAV request clears unaggregated fees,
                     // reducing total_potential_fees below the balance threshold.
                     // Action: Remove from denylist and stop retrying.
-                    (true, false) => state.remove_from_denylist().await,
+                    (true, false) => {
+                        state.remove_from_denylist().await;
+                        None
+                    }
 
                     // Case: Sender still denied AND deny condition still met
                     // This happens when RAV requests fail or don't sufficiently reduce fees.
                     // Action: Schedule another retry to attempt RAV creation again.
-                    (true, true) => {
-                        // retry in a moment
-                        state.scheduled_rav_request =
-                            Some(myself.send_after(state.retry_interval, move || {
-                                SenderAccountMessage::UpdateReceiptFees(
-                                    allocation_id,
-                                    ReceiptFees::Retry,
-                                )
-                            }));
-                    }
-                    _ => {}
+                    (true, true) => Some(state.retry_interval),
+                    _ => None,
+                };
+                // A request held back by the overload backoff is re-tried as soon as the backoff
+                // ends, rather than at the next receipt or denied-sender retry: a denied sender
+                // receives no receipts, and each retry it waits for is more refused queries.
+                if held_back_by_overload {
+                    let backoff_left = state.overload_backoff.remaining();
+                    retry_after = Some(retry_after.map_or(backoff_left, |r| r.min(backoff_left)));
+                }
+                if let Some(retry_after) = retry_after {
+                    state.scheduled_rav_request = Some(myself.send_after(retry_after, move || {
+                        SenderAccountMessage::UpdateReceiptFees(allocation_id, ReceiptFees::Retry)
+                    }));
                 }
             }
             SenderAccountMessage::UpdateAllocationIds(allocation_ids) => {
@@ -1396,6 +1501,18 @@ impl Actor for SenderAccount {
             SenderAccountMessage::GetSenderFeeTracker(reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(state.sender_fee_tracker.clone());
+                }
+            }
+            #[cfg(test)]
+            SenderAccountMessage::GetOverloadBackoff(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(state.overload_backoff.clone());
+                }
+            }
+            #[cfg(test)]
+            SenderAccountMessage::GetMaxConcurrentRavRequests(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(state.adaptive_limiter.max_limit());
                 }
             }
             #[cfg(test)]
@@ -1575,6 +1692,9 @@ impl Actor for SenderAccount {
         // Clean up sender-level metrics to avoid stale gauge values
         let _ = SENDER_DENIED.remove_label_values(&[&sender_label]);
         let _ = ESCROW_BALANCE.remove_label_values(&[&sender_label]);
+        state.overload_backoff.remove_metrics();
+        let _ = RAV_REQUESTS_IN_FLIGHT.remove_label_values(&[&sender_label]);
+        let _ = RAV_REQUEST_CONCURRENCY_LIMIT.remove_label_values(&[&sender_label]);
         let _ = SENDER_FEE_TRACKER.remove_label_values(&[&sender_label]);
         let _ = MAX_FEE_PER_SENDER.remove_label_values(&[&sender_label]);
         let _ = RAV_REQUEST_TRIGGER_VALUE.remove_label_values(&[&sender_label]);
@@ -1621,6 +1741,8 @@ pub fn init_metrics() {
     let _ = &*MAX_FEE_PER_SENDER;
     let _ = &*RAV_REQUEST_TRIGGER_VALUE;
     let _ = &*ALLOCATION_RECONCILIATION_RUNS;
+    let _ = &*RAV_REQUESTS_IN_FLIGHT;
+    let _ = &*RAV_REQUEST_CONCURRENCY_LIMIT;
 }
 
 #[cfg(test)]
@@ -1659,15 +1781,19 @@ pub mod tests {
     };
     use crate::{
         agent::{
-            sender_account::ReceiptFees, sender_accounts_manager::AllocationId,
-            sender_allocation::SenderAllocationMessage,
+            overload_backoff::{is_client_timeout, AggregationFailure},
+            sender_account::ReceiptFees,
+            sender_accounts_manager::AllocationId,
+            sender_allocation::{RavError, SenderAllocationMessage},
             unaggregated_receipts::UnaggregatedReceipts,
         },
         assert_not_triggered, assert_triggered,
+        tap::context::{Horizon, NetworkVersion},
         test::{
             actors::{create_mock_sender_allocation, MockSenderAllocation},
-            create_rav_v2, create_sender_account, store_rav_v2_with_options, ESCROW_VALUE,
-            TRIGGER_VALUE,
+            create_rav_v2, create_received_receipt_v2, create_sender_account,
+            create_stub_aggregator, store_rav_v2_with_options, StubReply, ESCROW_VALUE,
+            RECEIPT_LIMIT, TRIGGER_VALUE,
         },
     };
 
@@ -3245,5 +3371,243 @@ pub mod tests {
             0.0,
             "RAV_REQUEST_TRIGGER_VALUE should be 0 after cleanup"
         );
+    }
+
+    /// The client sends its deadline as `grpc-timeout`, and its own timeout is told apart from
+    /// the aggregator's and backs off the sender.
+    #[tokio::test]
+    async fn aggregator_client_sends_its_deadline_and_reports_its_own_timeout() {
+        let (url, deadlines) = create_stub_aggregator(StubReply::Hang).await;
+        let timeout = Duration::from_millis(300);
+        let mut client = super::aggregator_client(&url.parse().unwrap(), timeout).unwrap();
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+
+        let started = std::time::Instant::now();
+        let err = Horizon::aggregate(
+            &mut client,
+            vec![receipt.signed_receipt().clone()],
+            None,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let RavError::Grpc(status) = err else {
+            panic!("expected a gRPC status, got {err:?}");
+        };
+        assert!(is_client_timeout(&status), "{status:?}");
+        assert_eq!(
+            AggregationFailure::from_status(&status),
+            AggregationFailure::Overload { retry_after: None }
+        );
+        assert_eq!(
+            deadlines.lock().unwrap().as_slice(),
+            [Some("300000u".to_string())]
+        );
+    }
+
+    /// The aggregator's retry hint comes through tonic's transport to the classification.
+    #[tokio::test]
+    async fn aggregator_retry_hint_reaches_the_client() {
+        let (url, _) =
+            create_stub_aggregator(StubReply::Fail(tonic::Code::Unavailable, Some("1500"))).await;
+        let timeout = Duration::from_secs(5);
+        let mut client = super::aggregator_client(&url.parse().unwrap(), timeout).unwrap();
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+
+        let err = Horizon::aggregate(
+            &mut client,
+            vec![receipt.signed_receipt().clone()],
+            None,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        let RavError::Grpc(status) = err else {
+            panic!("expected a gRPC status, got {err:?}");
+        };
+        assert_eq!(
+            AggregationFailure::from_status(&status),
+            AggregationFailure::Overload {
+                retry_after: Some(Duration::from_millis(1500))
+            }
+        );
+    }
+
+    /// An aggregator that cannot be reached does not keep the sender account from starting;
+    /// its requests fail as UNAVAILABLE instead.
+    #[tokio::test]
+    async fn aggregator_client_connects_lazily() {
+        let timeout = Duration::from_secs(5);
+        let mut client =
+            super::aggregator_client(&"http://127.0.0.1:1".parse().unwrap(), timeout).unwrap();
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+        let err = Horizon::aggregate(
+            &mut client,
+            vec![receipt.signed_receipt().clone()],
+            None,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        let RavError::Grpc(status) = err else {
+            panic!("expected a gRPC status, got {err:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    }
+
+    /// While the aggregator is overloaded, neither the value trigger nor the receipt-count
+    /// trigger requests a RAV; once the backoff ends, they do.
+    #[rstest::rstest]
+    #[case::value_trigger(TRIGGER_VALUE, RECEIPT_LIMIT)]
+    #[case::receipt_count_trigger(1, 1)]
+    #[tokio::test]
+    async fn test_overload_backoff_holds_back_rav_requests(
+        #[case] receipt_value: u128,
+        #[case] receipt_limit: u64,
+    ) {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .rav_request_receipt_limit(receipt_limit)
+            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 10)
+            .call()
+            .await;
+        let (triggered_rav_request, _, _) = create_mock_sender_allocation(
+            prefix,
+            SENDER.1,
+            ALLOCATION_ID_0,
+            sender_account.clone(),
+        )
+        .await;
+
+        let backoff = call!(sender_account, SenderAccountMessage::GetOverloadBackoff).unwrap();
+        backoff.overloaded(Some(Duration::from_secs(30)));
+
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::NewReceipt(receipt_value, get_current_timestamp_u64_ns()),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        // wait for it to be outside buffer
+        tokio::time::sleep(BUFFER_DURATION).await;
+        let retry = || {
+            sender_account
+                .cast(SenderAccountMessage::UpdateReceiptFees(
+                    AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                    ReceiptFees::Retry,
+                ))
+                .unwrap()
+        };
+        retry();
+        flush_messages(&mut msg_receiver).await;
+        assert_not_triggered!(&triggered_rav_request);
+
+        backoff.succeeded(backoff.ticket());
+        retry();
+        flush_messages(&mut msg_receiver).await;
+        assert_triggered!(&triggered_rav_request);
+    }
+
+    /// A request held back by the overload backoff goes out when the backoff ends, without
+    /// waiting for another receipt or for a retry (30 s here).
+    #[tokio::test]
+    async fn test_rav_request_held_back_by_overload_goes_out_when_the_backoff_ends() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 10)
+            .retry_interval(Duration::from_secs(30))
+            .call()
+            .await;
+        let (triggered_rav_request, next_value, _) = create_mock_sender_allocation(
+            prefix,
+            SENDER.1,
+            ALLOCATION_ID_0,
+            sender_account.clone(),
+        )
+        .await;
+        next_value.send(TRIGGER_VALUE).unwrap();
+
+        let backoff = call!(sender_account, SenderAccountMessage::GetOverloadBackoff).unwrap();
+        let delay = backoff.overloaded(Some(Duration::from_secs(1)));
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::NewReceipt(TRIGGER_VALUE, get_current_timestamp_u64_ns()),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        assert_not_triggered!(&triggered_rav_request);
+
+        tokio::time::sleep(delay + Duration::from_millis(500)).await;
+        assert_triggered!(&triggered_rav_request);
+    }
+
+    /// A sender whose fees at risk reached half of what it is willing to lose, or that is
+    /// already denied, is not held back by the overload backoff.
+    #[rstest::rstest]
+    #[case::half_way(TRIGGER_VALUE * 2)]
+    #[case::denied(0)]
+    #[tokio::test]
+    async fn test_sender_close_to_denial_is_not_held_back(
+        #[case] max_amount_willing_to_lose_grt: u128,
+    ) {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .max_amount_willing_to_lose_grt(max_amount_willing_to_lose_grt)
+            .retry_interval(Duration::from_secs(30))
+            .call()
+            .await;
+        let (triggered_rav_request, next_value, _) = create_mock_sender_allocation(
+            prefix,
+            SENDER.1,
+            ALLOCATION_ID_0,
+            sender_account.clone(),
+        )
+        .await;
+        next_value.send(TRIGGER_VALUE).unwrap();
+
+        let backoff = call!(sender_account, SenderAccountMessage::GetOverloadBackoff).unwrap();
+        backoff.overloaded(Some(Duration::from_secs(30)));
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::NewReceipt(TRIGGER_VALUE, get_current_timestamp_u64_ns()),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        // wait for it to be outside buffer
+        tokio::time::sleep(BUFFER_DURATION).await;
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::Retry,
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        assert_triggered!(&triggered_rav_request);
+        assert!(backoff.in_backoff());
+    }
+
+    /// The sender's in-flight cap comes from `max_concurrent_requests`.
+    #[tokio::test]
+    async fn test_max_concurrent_rav_requests_is_configured() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, _, _, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .max_concurrent_rav_requests(2)
+            .call()
+            .await;
+        let max = call!(
+            sender_account,
+            SenderAccountMessage::GetMaxConcurrentRavRequests
+        )
+        .unwrap();
+        assert_eq!(max, 2);
     }
 }

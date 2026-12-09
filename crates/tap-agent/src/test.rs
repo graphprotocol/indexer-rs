@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -16,7 +16,10 @@ use ractor::{concurrency::JoinHandle, Actor, ActorRef};
 use rand::{distr::Alphanumeric, rng, Rng};
 use reqwest::Url;
 use sqlx::{types::BigDecimal, PgPool, Row};
-use tap_aggregator::server::run_server;
+use tap_aggregator::{
+    grpc::v2::tap_aggregator_server::{TapAggregator, TapAggregatorServer},
+    server::run_server,
+};
 use tap_core::signed_message::Eip712SignedMessage;
 use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
 use thegraph_core::alloy::{
@@ -86,6 +89,7 @@ pub fn get_sender_account_config() -> &'static SenderAccountConfig {
         trigger_value: TRIGGER_VALUE,
         rav_request_timeout: Duration::from_secs(30),
         rav_request_receipt_limit: 1000,
+        max_concurrent_rav_requests: 4,
         indexer_address: INDEXER.1,
         escrow_polling_interval: ESCROW_POLLING_INTERVAL,
         tap_sender_timeout: Duration::from_secs(63),
@@ -104,6 +108,8 @@ pub async fn create_sender_account(
     #[builder(default = TRIGGER_VALUE)] max_amount_willing_to_lose_grt: u128,
     network_subgraph_endpoint: Option<&str>,
     #[builder(default = RECEIPT_LIMIT)] rav_request_receipt_limit: u64,
+    #[builder(default = 4)] max_concurrent_rav_requests: usize,
+    #[builder(default = RETRY_DURATION)] retry_interval: Duration,
     aggregator_endpoint: Option<Url>,
     #[builder(default = false)] trusted_sender: bool,
     #[builder(default = Duration::from_secs(300))] allocation_reconciliation_interval: Duration,
@@ -129,6 +135,7 @@ pub async fn create_sender_account(
         trigger_value: rav_request_trigger_value,
         rav_request_timeout: RAV_REQUEST_TIMEOUT,
         rav_request_receipt_limit,
+        max_concurrent_rav_requests,
         indexer_address: INDEXER.1,
         escrow_polling_interval: ESCROW_POLLING_INTERVAL,
         tap_sender_timeout: TAP_SENDER_TIMEOUT,
@@ -175,7 +182,7 @@ pub async fn create_sender_account(
         sender_aggregator_endpoint: aggregator_url,
         allocation_ids: HashSet::new(),
         prefix: Some(prefix.clone()),
-        retry_interval: RETRY_DURATION,
+        retry_interval,
     };
 
     let (sender, mut receiver) = mpsc::channel(100);
@@ -440,6 +447,67 @@ pub async fn store_rav_v2(
 pub async fn get_grpc_url() -> String {
     let (_, addr) = create_grpc_aggregator().await;
     format!("http://{addr}")
+}
+
+/// How [create_stub_aggregator] answers every RAV request.
+#[derive(Clone)]
+pub enum StubReply {
+    /// Never answers before the client gives up.
+    Hang,
+    /// Fails with this code, and with this `grpc-retry-pushback-ms` if any.
+    Fail(tonic::Code, Option<&'static str>),
+}
+
+struct StubAggregator {
+    reply: StubReply,
+    deadlines: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+#[tonic::async_trait]
+impl TapAggregator for StubAggregator {
+    async fn aggregate_receipts(
+        &self,
+        request: tonic::Request<tap_aggregator::grpc::v2::RavRequest>,
+    ) -> Result<tonic::Response<tap_aggregator::grpc::v2::RavResponse>, tonic::Status> {
+        self.deadlines.lock().unwrap().push(
+            request
+                .metadata()
+                .get("grpc-timeout")
+                .map(|v| v.to_str().unwrap().to_string()),
+        );
+        match self.reply {
+            StubReply::Hang => std::future::pending().await,
+            StubReply::Fail(code, pushback) => {
+                let mut status = tonic::Status::new(code, "stub aggregator");
+                if let Some(pushback) = pushback {
+                    status.metadata_mut().insert(
+                        "grpc-retry-pushback-ms",
+                        tonic::metadata::MetadataValue::from_static(pushback),
+                    );
+                }
+                Err(status)
+            }
+        }
+    }
+}
+
+/// Starts an aggregator that answers every RAV request with `reply`. Returns its URL and the
+/// `grpc-timeout` header of each request it received.
+pub async fn create_stub_aggregator(reply: StubReply) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let deadlines = Arc::new(Mutex::new(Vec::new()));
+    let service = TapAggregatorServer::new(StubAggregator {
+        reply,
+        deadlines: deadlines.clone(),
+    })
+    .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    (format!("http://{addr}"), deadlines)
 }
 
 /// Function to start a aggregator server for testing

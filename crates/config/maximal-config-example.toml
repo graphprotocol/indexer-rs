@@ -164,10 +164,19 @@ trigger_value_divisor = 10
 # Buffer (in seconds) to add between the current time and the timestamp of the
 # last unaggregated fee when triggering a RAV request.
 timestamp_buffer_secs = 60
-# Timeout (in seconds) for RAV requests.
+# Deadline (in seconds) of a RAV request, also sent to the aggregator as the
+# request's `grpc-timeout`. After a request times out, that allocation sends smaller
+# batches (halved, though not below 250 receipts or the last batch that succeeded,
+# and doubled back after each success), so batches fit the deadline. Keep it short:
+# an aggregator that serves the newest requests first leaves old ones waiting until
+# their client gives up. A longer deadline only helps once the aggregator honours
+# `grpc-timeout` or refuses requests that waited too long.
 request_timeout_secs = 5
 # Maximum number of receipts per aggregation request
 max_receipts_per_request = 10000
+# Most RAV requests in flight at once per sender (each allocation has at most one).
+# The aggregator verifies one request at a time; more only queue there.
+max_concurrent_requests = 4
 
 [tap.sender_aggregator_endpoints]
 # Key-Value of all senders and their aggregator endpoints

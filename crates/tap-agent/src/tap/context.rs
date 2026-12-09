@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{future::Future, marker::PhantomData};
+use std::{future::Future, marker::PhantomData, time::Duration};
 
 use indexer_monitor::EscrowAccounts;
 use indexer_receipt::TapReceipt;
@@ -25,7 +25,9 @@ mod rav;
 mod receipt;
 
 pub use error::AdapterError;
-use tonic::{transport::Channel, Code, Status};
+
+use crate::agent::sender_allocation::RavError;
+use tonic::transport::Channel;
 
 /// This trait represents a version of the network for TapAgentContext
 ///
@@ -67,12 +69,16 @@ pub trait NetworkVersion: Send + Sync + 'static {
     type AggregatorClient: Send + Sync;
 
     /// Takes the aggregator client, a list of receipts and the previous rav
-    /// and performs an aggregation request
+    /// and performs an aggregation request.
+    ///
+    /// `timeout` is the request's deadline. It is also sent as `grpc-timeout`, so that the
+    /// aggregator and the proxies in front of it know when the client gives up.
     fn aggregate(
         client: &mut Self::AggregatorClient,
         valid_receipts: Vec<TapReceipt>,
         previous_rav: Option<Eip712SignedMessage<Self::Rav>>,
-    ) -> impl Future<Output = anyhow::Result<Eip712SignedMessage<Self::Rav>>> + Send;
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Eip712SignedMessage<Self::Rav>, RavError>> + Send;
 }
 
 /// 0-sized marker for horizon network
@@ -106,21 +112,16 @@ impl NetworkVersion for Horizon {
         client: &mut Self::AggregatorClient,
         valid_receipts: Vec<TapReceipt>,
         previous_rav: Option<Eip712SignedMessage<Self::Rav>>,
-    ) -> anyhow::Result<Eip712SignedMessage<Self::Rav>> {
+        timeout: Duration,
+    ) -> Result<Eip712SignedMessage<Self::Rav>, RavError> {
         let valid_receipts: Vec<_> = valid_receipts.into_iter().map(|r| r.0).collect();
-        let rav_request = AggregatorRequestV2::new(valid_receipts, previous_rav);
+        let mut rav_request =
+            tonic::Request::new(AggregatorRequestV2::new(valid_receipts, previous_rav));
+        // tonic also ends the call at this deadline on the client side.
+        rav_request.set_timeout(timeout);
 
-        let response = client.aggregate_receipts(rav_request).await.inspect_err(
-            |status: &Status| {
-                if status.code() == Code::DeadlineExceeded {
-                    tracing::warn!(
-                        code = ?status.code(),
-                        "RAV request deadline exceeded; consider increasing request_timeout_secs"
-                    );
-                }
-            },
-        )?;
-        response.into_inner().signed_rav()
+        let response = client.aggregate_receipts(rav_request).await?;
+        Ok(response.into_inner().signed_rav()?)
     }
 }
 

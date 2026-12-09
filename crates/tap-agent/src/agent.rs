@@ -49,6 +49,8 @@ use crate::{
     database, CONFIG, EIP_712_DOMAIN_V2,
 };
 
+/// Sender-wide backoff while a sender's aggregator is overloaded or out of reach
+pub mod overload_backoff;
 /// Actor, Arguments, State, Messages and implementation for [crate::agent::sender_account::SenderAccount]
 pub mod sender_account;
 /// Actor, Arguments, State, Messages and implementation for
@@ -65,6 +67,7 @@ pub mod unaggregated_receipts;
 /// to ensure all metrics are registered with Prometheus, even if no sender
 /// activity has occurred yet.
 pub fn init_metrics() {
+    overload_backoff::init_metrics();
     sender_account::init_metrics();
     sender_allocation::init_metrics();
     sender_accounts_manager::init_metrics();
