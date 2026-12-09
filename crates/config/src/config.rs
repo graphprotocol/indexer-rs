@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     time::Duration,
@@ -16,6 +16,7 @@ use figment::{
     providers::{Env, Format, Toml},
     Figment,
 };
+use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_repr::Deserialize_repr;
@@ -755,6 +756,10 @@ pub struct DipsConfig {
     /// window; rejected and expired proposals don't count. None (unset) disables the
     /// cap; a best-effort safeguard, not a security control.
     pub max_new_agreements_per_24h: Option<u64>,
+    /// Addresses or CIDR ranges of reverse proxies in front of the DIPs port. For a connection
+    /// from one, the per-IP rate limit counts the caller it names in `X-Forwarded-For` instead
+    /// of the proxy. Empty (the default): every connection counts as its own address.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for DipsConfig {
@@ -772,6 +777,7 @@ impl Default for DipsConfig {
             role_subgraph_max_lag_secs: NonZeroU64::new(1_800).expect("1800 is non-zero"),
             rpc_url: None,
             max_new_agreements_per_24h: None,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -782,6 +788,8 @@ pub struct DipsSettings<'a> {
     pub dips: &'a DipsConfig,
     pub recurring_collector: Address,
     pub indexing_payments: &'a SubgraphConfig,
+    /// [`DipsConfig::trusted_proxies`], read as address ranges.
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 impl Config {
@@ -810,6 +818,20 @@ impl Config {
         if dips.role_refresh_interval_secs == 0 {
             problems.push("dips.role_refresh_interval_secs must be greater than 0.".to_string());
         }
+        let trusted_proxies: Vec<IpNet> = dips
+            .trusted_proxies
+            .iter()
+            .filter_map(|entry| {
+                let proxy = parse_trusted_proxy(entry);
+                if proxy.is_none() {
+                    problems.push(format!(
+                        "dips.trusted_proxies has \"{entry}\", which is not an IP address or a \
+                         CIDR range such as \"10.0.0.0/8\"."
+                    ));
+                }
+                proxy
+            })
+            .collect();
         Some(
             match (dips.recurring_collector, &self.subgraphs.indexing_payments) {
                 (Some(recurring_collector), Some(indexing_payments)) if problems.is_empty() => {
@@ -817,12 +839,22 @@ impl Config {
                         dips,
                         recurring_collector,
                         indexing_payments,
+                        trusted_proxies,
                     })
                 }
                 _ => Err(problems.join(" ")),
             },
         )
     }
+}
+
+/// Reads a `dips.trusted_proxies` entry: 1 address (`10.0.0.5`) or a range (`10.0.0.0/8`).
+fn parse_trusted_proxy(entry: &str) -> Option<IpNet> {
+    let entry = entry.trim();
+    entry
+        .parse::<IpNet>()
+        .ok()
+        .or_else(|| entry.parse::<IpAddr>().ok().map(IpNet::from))
 }
 
 impl TapConfig {
@@ -1885,6 +1917,50 @@ mod tests {
         assert!(
             result.is_ok(),
             "example [dips] should validate, got: {result:?}"
+        );
+    }
+
+    /// Trusted proxies can be single addresses or CIDR ranges, of either IP version.
+    #[test]
+    fn test_validate_dips_reads_trusted_proxies() {
+        // Arrange
+        let mut config = maximal_config();
+        config.dips.as_mut().unwrap().trusted_proxies = ["10.0.0.5", " 10.1.0.0/16", "fd00::/8"]
+            .map(String::from)
+            .to_vec();
+
+        // Act
+        let settings = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect("these settings should be accepted");
+
+        // Assert
+        let expected: Vec<ipnet::IpNet> = ["10.0.0.5/32", "10.1.0.0/16", "fd00::/8"]
+            .iter()
+            .map(|net| net.parse().unwrap())
+            .collect();
+        assert_eq!(settings.trusted_proxies, expected);
+    }
+
+    /// An entry that is not an address must keep DIPs off and say which entry, rather than be
+    /// skipped and leave the operator wondering why the proxy is not trusted.
+    #[test]
+    fn test_validate_dips_rejects_a_trusted_proxy_that_is_not_an_address() {
+        // Arrange
+        let mut config = maximal_config();
+        config.dips.as_mut().unwrap().trusted_proxies = vec!["proxy.internal".to_string()];
+
+        // Act
+        let err = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect_err("a host name should be rejected");
+
+        // Assert
+        assert!(
+            err.contains("dips.trusted_proxies") && err.contains("proxy.internal"),
+            "got: {err}"
         );
     }
 

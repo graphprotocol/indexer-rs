@@ -62,6 +62,7 @@ pin-project = "1.1.7"
 tonic.workspace = true
 itertools = "0.14.0"
 graph-networks-registry.workspace = true
+ipnet.workspace = true
 
 
 [dev-dependencies]

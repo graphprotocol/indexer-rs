@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
+use caller_ip::CallerIpKeyExtractor;
 use clap::Parser;
 use governor::middleware::NoOpMiddleware;
 use graph_networks_registry::NetworksRegistry;
@@ -26,15 +27,16 @@ use indexer_dips::{
     trusted_signers::{SubgraphTrustedSigners, TrustedSignerSource},
 };
 use indexer_monitor::{DeploymentDetails, SubgraphClient};
+use ipnet::IpNet;
 use release::IndexerServiceRelease;
 use reqwest::Url;
 use tap_core::tap_eip712_domain;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tonic::transport::server::{TcpConnectInfo, TcpIncoming};
+use tonic::transport::server::TcpIncoming;
 use tower::ServiceBuilder;
-use tower_governor::{errors::GovernorError, key_extractor::KeyExtractor, GovernorLayer};
+use tower_governor::GovernorLayer;
 use tower_http::normalize_path::NormalizePath;
 use tracing::info;
 
@@ -46,6 +48,7 @@ use crate::{
     routes::DipsInfoState,
 };
 
+mod caller_ip;
 mod grpc_error_to_response;
 mod rate_limit;
 mod release;
@@ -270,6 +273,7 @@ async fn start_dips(
         dips,
         recurring_collector,
         indexing_payments: _,
+        trusted_proxies,
     } = settings;
     let DipsConfig {
         host,
@@ -284,6 +288,7 @@ async fn start_dips(
         role_failopen_grace_secs,
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
+        trusted_proxies: _,
     } = dips;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
@@ -410,6 +415,7 @@ async fn start_dips(
 
     info!(
         address = %addr,
+        ?trusted_proxies,
         "Starting DIPS gRPC server (RecurringCollectionAgreement validation)"
     );
 
@@ -421,6 +427,7 @@ async fn start_dips(
             server,
             dips_shutdown_token.cancelled(),
             DIPS_RATE_LIMIT_PER_SEC,
+            trusted_proxies.into(),
         )
         .await
     }))
@@ -505,31 +512,14 @@ const DIPS_PER_IP_BURST: u32 = 10;
 /// held, so the queue only holds requests on their way to the handler.
 const DIPS_BUFFER_DEPTH: usize = 1024;
 
-/// Reads the peer IP from `TcpConnectInfo`, which tonic adds for non-TLS TCP connections.
-/// The `tower_governor` defaults look for axum's `ConnectInfo<SocketAddr>`, which tonic
-/// does not add.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TonicPeerIpKeyExtractor;
-
-impl KeyExtractor for TonicPeerIpKeyExtractor {
-    type Key = IpAddr;
-
-    fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<Self::Key, GovernorError> {
-        req.extensions()
-            .get::<TcpConnectInfo>()
-            .and_then(|ci| ci.remote_addr())
-            .map(|addr| addr.ip())
-            .ok_or(GovernorError::UnableToExtractKey)
-    }
-}
-
 async fn start_dips_server(
     incoming: TcpIncoming,
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
     global_limit_per_sec: u64,
+    trusted_proxies: Arc<[IpNet]>,
 ) -> Result<(), tonic::transport::Error> {
-    let per_ip_layer = dips_per_ip_layer();
+    let per_ip_layer = dips_per_ip_layer(trusted_proxies);
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
@@ -553,12 +543,14 @@ async fn start_dips_server(
         .await
 }
 
-fn dips_per_ip_layer() -> GovernorLayer<TonicPeerIpKeyExtractor, NoOpMiddleware> {
+fn dips_per_ip_layer(
+    trusted_proxies: Arc<[IpNet]>,
+) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware> {
     rate_limit::per_ip_rate_limit_refusing_with(
         "dips",
         Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
         DIPS_PER_IP_BURST,
-        TonicPeerIpKeyExtractor,
+        CallerIpKeyExtractor { trusted_proxies },
         grpc_error_to_response::per_ip_refusal,
     )
 }
@@ -650,7 +642,14 @@ mod tests {
     }
 
     /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
-    async fn serve_accept_all(global_limit_per_sec: u64) -> IndexerDipsServiceClient<Channel> {
+    async fn serve_accept_all(
+        global_limit_per_sec: u64,
+        trusted_proxies: &[&str],
+    ) -> IndexerDipsServiceClient<Channel> {
+        let trusted_proxies: Vec<IpNet> = trusted_proxies
+            .iter()
+            .map(|net| net.parse().unwrap())
+            .collect();
         let incoming = bind_dips_port(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let addr = incoming.local_addr().unwrap();
         tokio::spawn(start_dips_server(
@@ -658,6 +657,7 @@ mod tests {
             AcceptAll,
             std::future::pending(),
             global_limit_per_sec,
+            trusted_proxies.into(),
         ));
         IndexerDipsServiceClient::connect(format!("http://{addr}"))
             .await
@@ -681,12 +681,41 @@ mod tests {
         futures::future::join_all(calls).await
     }
 
+    /// Behind a trusted proxy, each caller it forwards must get its own per-IP limit. Otherwise
+    /// they all share the proxy's, and 1 busy caller gets everyone else refused.
+    #[tokio::test]
+    async fn test_dips_per_ip_limit_counts_each_caller_a_trusted_proxy_forwards() {
+        // Arrange: the test client connects from 127.0.0.1, listed here as a trusted proxy.
+        let client = serve_accept_all(1_000, &["127.0.0.1/32"]).await;
+
+        // Act: 15 callers, together over the per-IP burst of 10 but each well under it.
+        let calls = (1..=15).map(|n| {
+            let mut client = client.clone();
+            async move {
+                let mut request = tonic::Request::new(SubmitAgreementProposalRequest::default());
+                let caller = format!("203.0.113.{n}").parse().unwrap();
+                request.metadata_mut().insert("x-forwarded-for", caller);
+                match client.submit_agreement_proposal(request).await {
+                    Ok(_) => Code::Ok,
+                    Err(status) => status.code(),
+                }
+            }
+        });
+        let codes = futures::future::join_all(calls).await;
+
+        // Assert
+        assert!(
+            codes.iter().all(|code| *code == Code::Ok),
+            "forwarded callers were refused: {codes:?}"
+        );
+    }
+
     /// A caller over its per-IP limit must get a gRPC status it can read. A plain HTTP 429 reads as
     /// a protocol error to gRPC clients, and some of them retry it straight away.
     #[tokio::test]
     async fn test_dips_refuses_a_caller_over_its_per_ip_limit_with_a_grpc_status() {
         // Arrange: a global limit far above the per-IP burst of 10, so the per-IP limit is hit first.
-        let client = serve_accept_all(1_000).await;
+        let client = serve_accept_all(1_000, &[]).await;
         let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get();
 
         // Act
@@ -709,7 +738,7 @@ mod tests {
     #[tokio::test]
     async fn test_dips_refuses_requests_over_the_global_limit() {
         // Arrange: 3 a second, below the per-IP burst of 10, so the global limit is hit first.
-        let client = serve_accept_all(3).await;
+        let client = serve_accept_all(3, &[]).await;
         let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get();
 
         // Act
@@ -741,7 +770,7 @@ mod tests {
     #[tokio::test]
     async fn test_dips_per_ip_limiter_has_a_cleanup() {
         // Arrange & Act
-        let layer = dips_per_ip_layer();
+        let layer = dips_per_ip_layer(Arc::from(Vec::new()));
 
         // Assert: the cleanup task holds the only weak handle to the limiter.
         assert_eq!(Arc::weak_count(layer.config.limiter()), 1);

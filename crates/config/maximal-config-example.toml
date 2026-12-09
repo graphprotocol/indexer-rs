@@ -261,6 +261,12 @@ role_subgraph_max_lag_secs = 1800
 # rolling 24h; rejected and expired proposals don't count. Unset = no cap; 0 rejects all.
 # max_new_agreements_per_24h = 30
 
+# Reverse proxies in front of port 7602, as addresses or CIDR ranges. For a connection from one,
+# the per-IP rate limit counts the caller named in X-Forwarded-For instead of the proxy. The proxy
+# must send it (nginx: grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;). List only
+# your own proxies, since a listed address can name any caller. Default: [] (trust no proxy).
+# trusted_proxies = ["10.0.0.5", "10.1.0.0/16"]
+
 # The figures below are suggestions. suggested-min-grt-per-30-days.json, next to this file,
 # holds the same figures for dipper, which reads them to decide how high a price it accepts.
 [dips.min_grt_per_30_days]  # base rate component (per-network)
