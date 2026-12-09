@@ -740,7 +740,7 @@ pub struct DipsConfig {
     /// the signer of incoming RCA proposals. Required when DIPs is enabled.
     pub recurring_collector: Option<Address>,
     /// How often to re-pull the agreement-manager role set from the subgraph. A revoked
-    /// sender stays accepted until the next pull, so this bounds how long a revocation takes.
+    /// sender stays accepted until the first pull after the subgraph has indexed the revocation.
     pub role_refresh_interval_secs: u64,
     /// Extra time past the refresh interval that a cached role set stays trusted
     /// while refreshes fail, before the gate fails closed (the fail-open window).
