@@ -37,7 +37,8 @@ use tracing::Level;
 use super::{
     sender_accounts_manager::AllocationId,
     sender_allocation::{
-        AllocationConfig, SenderAllocation, SenderAllocationArgs, SenderAllocationMessage,
+        is_logged_aggregation_failure, AllocationConfig, SenderAllocation, SenderAllocationArgs,
+        SenderAllocationMessage,
     },
 };
 use crate::{
@@ -562,12 +563,22 @@ impl State {
             Err(err) => {
                 self.sender_fee_tracker.failed_rav_backoff(allocation_id);
                 self.adaptive_limiter.on_failure();
-                tracing::error!(
-                    "Error while requesting RAV for sender {} and allocation {}: {}",
-                    self.sender,
-                    allocation_id,
-                    err
-                );
+                // The allocation already logged an aggregator failure.
+                if is_logged_aggregation_failure(&err) {
+                    tracing::debug!(
+                        sender = %self.sender,
+                        %allocation_id,
+                        error = %err,
+                        "RAV request failed",
+                    );
+                } else {
+                    tracing::error!(
+                        "Error while requesting RAV for sender {} and allocation {}: {}",
+                        self.sender,
+                        allocation_id,
+                        err
+                    );
+                }
             }
         };
         self.update_sender_fee(allocation_id, fees);
@@ -1659,15 +1670,16 @@ pub mod tests {
     };
     use crate::{
         agent::{
-            sender_account::ReceiptFees, sender_accounts_manager::AllocationId,
-            sender_allocation::SenderAllocationMessage,
+            sender_account::ReceiptFees,
+            sender_accounts_manager::AllocationId,
+            sender_allocation::{RavError, SenderAllocationMessage},
             unaggregated_receipts::UnaggregatedReceipts,
         },
         assert_not_triggered, assert_triggered,
         test::{
             actors::{create_mock_sender_allocation, MockSenderAllocation},
-            create_rav_v2, create_sender_account, store_rav_v2_with_options, ESCROW_VALUE,
-            TRIGGER_VALUE,
+            create_rav_v2, create_sender_account, store_rav_v2_with_options, LogCounter,
+            ESCROW_VALUE, TRIGGER_VALUE,
         },
     };
 
@@ -3245,5 +3257,79 @@ pub mod tests {
             0.0,
             "RAV_REQUEST_TRIGGER_VALUE should be 0 after cleanup"
         );
+    }
+
+    /// The allocation logs an aggregator failure; the account does not log it again. It still
+    /// logs other failures.
+    #[rstest::rstest]
+    #[case::aggregator_failure(true, 0)]
+    #[case::other_failure(false, 1)]
+    #[tokio::test]
+    async fn test_aggregator_failure_is_logged_once(
+        #[case] from_aggregator: bool,
+        #[case] account_errors: usize,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logs = LogCounter::new("Error while requesting RAV");
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 10)
+            .call()
+            .await;
+        // An allocation that takes the RAV request and never answers: the test answers.
+        let (allocation, _) = MockSenderAllocation::new_with_receipts();
+        MockSenderAllocation::spawn(
+            Some(format!("{prefix}:{}:{ALLOCATION_ID_0}", SENDER.1)),
+            allocation,
+            (),
+        )
+        .await
+        .unwrap();
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::NewReceipt(TRIGGER_VALUE, get_current_timestamp_u64_ns()),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        tokio::time::sleep(BUFFER_DURATION).await;
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::Retry,
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        let tracker = call!(sender_account, SenderAccountMessage::GetSenderFeeTracker).unwrap();
+        assert!(
+            !tracker.can_trigger_rav(ALLOCATION_ID_0),
+            "the RAV request should be in flight"
+        );
+
+        let error: anyhow::Error = if from_aggregator {
+            RavError::Grpc(tonic::Status::unavailable("stub aggregator")).into()
+        } else {
+            anyhow::anyhow!("database unavailable")
+        };
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::RavRequestResponse(
+                    UnaggregatedReceipts {
+                        value: TRIGGER_VALUE,
+                        last_id: 1,
+                        counter: 1,
+                    },
+                    Err(error),
+                ),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        let _ = call!(sender_account, SenderAccountMessage::GetDeny).unwrap();
+        assert_eq!(logs.count(), account_errors);
     }
 }
