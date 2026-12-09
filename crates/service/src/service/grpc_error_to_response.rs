@@ -1,9 +1,9 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turns errors from the DIPs middleware (load shedding, the timeout, the buffer) into gRPC
-//! error responses. Tonic needs its routed service never to fail (`Error = Infallible`), so this
-//! wrapper sits outside those layers and answers each error with a status instead.
+//! Turns failures in the DIPs middleware into gRPC error responses. Tonic needs its routed
+//! service never to fail (`Error = Infallible`), so a wrapper outside the load shedding, timeout
+//! and buffer answers their errors with a status, as does the per-IP limit's refusal handler.
 
 use std::{
     convert::Infallible,
@@ -17,6 +17,7 @@ use axum::http::{Request, Response};
 use pin_project::pin_project;
 use tonic::Status;
 use tower::{load_shed::error::Overloaded, BoxError, Layer, Service};
+use tower_governor::errors::GovernorError;
 
 use crate::metrics::DIPS_REQUESTS_REFUSED;
 
@@ -123,12 +124,6 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         {
             return Status::deadline_exceeded("request exceeded the DIPs handler timeout");
         }
-        if err
-            .downcast_ref::<tower_governor::errors::GovernorError>()
-            .is_some()
-        {
-            return Status::resource_exhausted("per-IP rate limit exceeded");
-        }
         if err.downcast_ref::<Overloaded>().is_some() {
             return Status::resource_exhausted(
                 "DIPs server is at its overall request limit, retry shortly",
@@ -140,6 +135,36 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         current = err.source();
     }
     Status::internal("DIPs handler internal error")
+}
+
+/// Answers a request the DIPs per-IP limit refused with a gRPC status, which gRPC clients can
+/// read, instead of the limiter's default plain HTTP 429.
+pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body> {
+    let (status, headers) = match error {
+        GovernorError::TooManyRequests { wait_time, headers } => {
+            DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).inc();
+            tracing::debug!("DIPs request refused at its caller's per-IP limit");
+            let message = format!("per-IP rate limit exceeded, retry in {wait_time} s");
+            (Status::resource_exhausted(message), headers)
+        }
+        GovernorError::UnableToExtractKey => {
+            tracing::warn!("DIPs request refused: its caller's IP address could not be read");
+            (
+                Status::internal("could not read the caller's address"),
+                None,
+            )
+        }
+        GovernorError::Other { code, msg, headers } => {
+            tracing::warn!(%code, ?msg, "DIPs per-IP limit failed on a request");
+            (Status::internal("DIPs per-IP limit failed"), headers)
+        }
+    };
+    let mut response = status.into_http();
+    // Keeps the limiter's `retry-after` header, which says in seconds when to try again.
+    if let Some(headers) = headers {
+        response.headers_mut().extend(headers);
+    }
+    response
 }
 
 /// Whether an error of type `T` is anywhere in the error's chain of causes.

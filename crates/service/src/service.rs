@@ -554,11 +554,12 @@ async fn start_dips_server(
 }
 
 fn dips_per_ip_layer() -> GovernorLayer<TonicPeerIpKeyExtractor, NoOpMiddleware> {
-    rate_limit::per_ip_rate_limit(
+    rate_limit::per_ip_rate_limit_refusing_with(
         "dips",
         Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
         DIPS_PER_IP_BURST,
         TonicPeerIpKeyExtractor,
+        grpc_error_to_response::per_ip_refusal,
     )
 }
 
@@ -678,6 +679,29 @@ mod tests {
             }
         });
         futures::future::join_all(calls).await
+    }
+
+    /// A caller over its per-IP limit must get a gRPC status it can read. A plain HTTP 429 reads as
+    /// a protocol error to gRPC clients, and some of them retry it straight away.
+    #[tokio::test]
+    async fn test_dips_refuses_a_caller_over_its_per_ip_limit_with_a_grpc_status() {
+        // Arrange: a global limit far above the per-IP burst of 10, so the per-IP limit is hit first.
+        let client = serve_accept_all(1_000).await;
+        let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get();
+
+        // Act
+        let codes = send_proposals(&client, 15).await;
+
+        // Assert
+        let accepted = codes.iter().filter(|code| **code == Code::Ok).count();
+        let refused = codes
+            .iter()
+            .filter(|code| **code == Code::ResourceExhausted)
+            .count();
+        assert_eq!(accepted + refused, 15, "unexpected codes: {codes:?}");
+        assert!(refused > 0, "15 at once got past a burst of 10: {codes:?}");
+        let counted = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get() - counted_before;
+        assert_eq!(counted, refused as u64, "every refusal should be counted");
     }
 
     /// Past the global limit a request must be refused at once, not held for the next second.

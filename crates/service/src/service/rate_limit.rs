@@ -10,18 +10,25 @@ use std::{
     time::Duration,
 };
 
+use axum::{body::Body, http::Response};
 use governor::{
     clock::DefaultClock, middleware::NoOpMiddleware, state::keyed::DefaultKeyedStateStore,
     RateLimiter,
 };
 use tokio::task::JoinHandle;
-use tower_governor::{governor::GovernorConfigBuilder, key_extractor::KeyExtractor, GovernorLayer};
+use tower_governor::{
+    errors::GovernorError, governor::GovernorConfigBuilder, key_extractor::KeyExtractor,
+    GovernorLayer,
+};
 
 /// How often each limiter forgets the IPs that have stopped sending. A record can go about 1 s
 /// after an IP's last request, so a short interval keeps the map small when IPs are made up.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 
 type Limiter<Key> = RateLimiter<Key, DefaultKeyedStateStore<Key>, DefaultClock, NoOpMiddleware>;
+
+/// Builds the response to a request that a per-IP limit refused.
+pub(crate) type Refusal = fn(GovernorError) -> Response<Body>;
 
 /// Allows 1 request per `replenish` per IP, after a burst of `burst`. Must be called inside a
 /// Tokio runtime, which runs the cleanup until the last copy of the layer is dropped.
@@ -35,7 +42,31 @@ where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
-    pruned_every(name, replenish, burst, key_extractor, PRUNE_INTERVAL).0
+    pruned_every(name, replenish, burst, key_extractor, None, PRUNE_INTERVAL).0
+}
+
+/// Like [`per_ip_rate_limit`], but answers a refused request with `refusal` instead of the
+/// default plain HTTP 429.
+pub(crate) fn per_ip_rate_limit_refusing_with<K>(
+    name: &'static str,
+    replenish: Duration,
+    burst: u32,
+    key_extractor: K,
+    refusal: Refusal,
+) -> GovernorLayer<K, NoOpMiddleware>
+where
+    K: KeyExtractor,
+    K::Key: Send + Sync + 'static,
+{
+    pruned_every(
+        name,
+        replenish,
+        burst,
+        key_extractor,
+        Some(refusal),
+        PRUNE_INTERVAL,
+    )
+    .0
 }
 
 fn pruned_every<K>(
@@ -43,17 +74,20 @@ fn pruned_every<K>(
     replenish: Duration,
     burst: u32,
     key_extractor: K,
+    refusal: Option<Refusal>,
     every: Duration,
 ) -> (GovernorLayer<K, NoOpMiddleware>, JoinHandle<()>)
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
+    let mut builder = GovernorConfigBuilder::default().key_extractor(key_extractor);
+    builder.period(replenish).burst_size(burst);
+    if let Some(refusal) = refusal {
+        builder.error_handler(refusal);
+    }
     let config = Arc::new(
-        GovernorConfigBuilder::default()
-            .period(replenish)
-            .burst_size(burst)
-            .key_extractor(key_extractor)
+        builder
             .finish()
             .expect("per-IP rate limit needs a non-zero replenish period and burst"),
     );
@@ -114,6 +148,7 @@ mod tests {
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
+            None,
             Duration::from_millis(50),
         );
         let limiter = layer.config.limiter();
@@ -147,6 +182,7 @@ mod tests {
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
+            None,
             Duration::from_millis(50),
         );
 

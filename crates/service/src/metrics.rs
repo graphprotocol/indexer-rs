@@ -44,8 +44,8 @@ pub static DIPS_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// DIPs requests refused at a request limit, labelled by the `limit` that refused them
-/// (`global`). Counted rather than logged as warnings, so a flood does not also flood the logs.
+/// DIPs requests refused at a request limit, labelled by the `limit` that refused them (`global`
+/// or `per_ip`). Counted rather than logged as warnings, so a flood does not also flood the logs.
 pub static DIPS_REQUESTS_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "indexer_dips_requests_refused_total",
