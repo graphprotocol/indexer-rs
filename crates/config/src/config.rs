@@ -823,14 +823,9 @@ impl Config {
             .trusted_proxies
             .iter()
             .filter_map(|entry| {
-                let proxy = parse_trusted_proxy(entry);
-                if proxy.is_none() {
-                    problems.push(format!(
-                        "dips.trusted_proxies has \"{entry}\", which is not an IP address or a \
-                         CIDR range such as \"10.0.0.0/8\"."
-                    ));
-                }
-                proxy
+                parse_trusted_proxy(entry)
+                    .map_err(|problem| problems.push(problem))
+                    .ok()
             })
             .collect();
         Some(
@@ -870,12 +865,28 @@ fn deserialize_one_or_many<'de, D: Deserializer<'de>>(
 }
 
 /// Reads a `dips.trusted_proxies` entry: 1 address (`10.0.0.5`) or a range (`10.0.0.0/8`).
-fn parse_trusted_proxy(entry: &str) -> Option<IpNet> {
+fn parse_trusted_proxy(entry: &str) -> Result<IpNet, String> {
     let entry = entry.trim();
-    entry
+    let net = entry
         .parse::<IpNet>()
         .ok()
         .or_else(|| entry.parse::<IpAddr>().ok().map(IpNet::from))
+        .ok_or_else(|| {
+            format!(
+                "dips.trusted_proxies has \"{entry}\", which is not an IP address or a CIDR range \
+                 such as \"10.0.0.0/8\"."
+            )
+        })?;
+    // Host bits would quietly widen an entry like 10.0.0.5/24 to all of 10.0.0.0/24.
+    if net.addr() != net.network() {
+        return Err(format!(
+            "dips.trusted_proxies has \"{entry}\", which would trust all of {range}. List the \
+             proxy as \"{proxy}\", or the range as \"{range}\".",
+            range = net.trunc(),
+            proxy = net.addr(),
+        ));
+    }
+    Ok(net)
 }
 
 impl TapConfig {
@@ -1995,6 +2006,27 @@ mod tests {
         // Assert
         assert!(
             err.contains("dips.trusted_proxies") && err.contains("proxy.internal"),
+            "got: {err}"
+        );
+    }
+
+    /// An entry with host bits set, such as 10.0.0.5/24 copied from the proxy's own interface,
+    /// would quietly trust its whole subnet, so it must be refused with the 2 likely meanings.
+    #[test]
+    fn test_validate_dips_rejects_a_trusted_proxy_range_with_host_bits() {
+        // Arrange
+        let mut config = maximal_config();
+        config.dips.as_mut().unwrap().trusted_proxies = vec!["10.0.0.5/24".to_string()];
+
+        // Act
+        let err = config
+            .validate_dips()
+            .expect("DIPs is on")
+            .expect_err("a range with host bits should be rejected");
+
+        // Assert
+        assert!(
+            err.contains("\"10.0.0.5\"") && err.contains("\"10.0.0.0/24\""),
             "got: {err}"
         );
     }
