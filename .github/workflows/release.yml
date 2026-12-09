@@ -183,15 +183,19 @@ jobs:
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ matrix.target }}:${{ steps.meta.outputs.version }}
 
-  # Merging into main requires a "builds-linux (<image>)" check for each image. This job reports
-  # them, and passes only when every platform build and every multi-arch manifest succeeded.
+  # Merging into main requires a "builds-linux (<image>)" check for each image, and this job
+  # reports them. Each check covers every image: it passes only when all platform builds succeeded
+  # and, except on pull requests from forks, every multi-arch manifest was created.
   builds-linux:
     name: builds-linux (${{ matrix.target }})
-    needs: [prepare, build, merge]
-    if: always() && needs.prepare.result == 'success'
+    needs: [build, merge]
+    if: always()
     strategy:
+      fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
+        # A fixed list rather than the prepare job's output, so the checks main requires still
+        # report (as failures) when prepare itself fails.
+        target: [indexer-service-rs, indexer-tap-agent]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -203,12 +207,12 @@ jobs:
         run: |
           echo "build: $BUILD_RESULT, merge: $MERGE_RESULT, pull request from a fork: $FORK_PR"
           if [[ "$BUILD_RESULT" != "success" ]]; then
-            echo "::error::Not every platform build succeeded (build: $BUILD_RESULT)"
+            echo "::error::Not every platform build of every image succeeded (build: $BUILD_RESULT)"
             exit 1
           fi
           # The merge job is skipped on purpose for pull requests from forks, which cannot push images.
           if [[ "$MERGE_RESULT" == "success" ]] || [[ "$MERGE_RESULT" == "skipped" && "$FORK_PR" == "true" ]]; then
             exit 0
           fi
-          echo "::error::The multi-arch manifest was not created (merge: $MERGE_RESULT)"
+          echo "::error::Not every image's multi-arch manifest was created (merge: $MERGE_RESULT)"
           exit 1
