@@ -44,7 +44,7 @@ use crate::{
     cli::Cli,
     constants::HTTP_CLIENT_TIMEOUT,
     database,
-    metrics::{serve_metrics, DIPS_ENABLED},
+    metrics::{serve_metrics, DIPS_ENABLED, DIPS_REQUESTS_REFUSED},
     routes::DipsInfoState,
 };
 
@@ -494,9 +494,8 @@ async fn watch_dips_server(
 /// that a hung handler doesn't pin a worker indefinitely.
 const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
-/// Global token-bucket rate limit shared across all callers, sized for burst traffic from a
-/// single trusted dipper. A request past it is refused at once with `RESOURCE_EXHAUSTED`
-/// rather than held for the next second.
+/// Requests a second across all callers, counted in fixed 1-second windows. A request past it is
+/// refused at once with `RESOURCE_EXHAUSTED` rather than held for the next window.
 const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
 
 /// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
@@ -519,6 +518,10 @@ async fn start_dips_server(
     global_limit_per_sec: u64,
     trusted_proxies: Arc<[IpNet]>,
 ) -> Result<(), tonic::transport::Error> {
+    // Shows the refusal counts as 0 from the start, so a rate over them also counts the first flood.
+    for limit in ["global", "per_ip"] {
+        DIPS_REQUESTS_REFUSED.with_label_values(&[limit]);
+    }
     let per_ip_layer = dips_per_ip_layer(trusted_proxies);
 
     let layer = ServiceBuilder::new()
@@ -624,7 +627,6 @@ mod tests {
     use tonic::{transport::Channel, Code};
 
     use super::*;
-    use crate::metrics::DIPS_REQUESTS_REFUSED;
 
     /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
     struct AcceptAll;
@@ -642,10 +644,7 @@ mod tests {
     }
 
     /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
-    async fn serve_accept_all(
-        global_limit_per_sec: u64,
-        trusted_proxies: &[&str],
-    ) -> IndexerDipsServiceClient<Channel> {
+    fn start_accept_all(global_limit_per_sec: u64, trusted_proxies: &[&str]) -> SocketAddr {
         let trusted_proxies: Vec<IpNet> = trusted_proxies
             .iter()
             .map(|net| net.parse().unwrap())
@@ -659,6 +658,11 @@ mod tests {
             global_limit_per_sec,
             trusted_proxies.into(),
         ));
+        addr
+    }
+
+    /// Opens a new connection to the DIPs server at `addr`.
+    async fn connect(addr: SocketAddr) -> IndexerDipsServiceClient<Channel> {
         IndexerDipsServiceClient::connect(format!("http://{addr}"))
             .await
             .unwrap()
@@ -686,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn test_dips_per_ip_limit_counts_each_caller_a_trusted_proxy_forwards() {
         // Arrange: the test client connects from 127.0.0.1, listed here as a trusted proxy.
-        let client = serve_accept_all(1_000, &["127.0.0.1/32"]).await;
+        let client = connect(start_accept_all(1_000, &["127.0.0.1/32"])).await;
 
         // Act: 15 callers, together over the per-IP burst of 10 but each well under it.
         let calls = (1..=15).map(|n| {
@@ -715,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn test_dips_refuses_a_caller_over_its_per_ip_limit_with_a_grpc_status() {
         // Arrange: a global limit far above the per-IP burst of 10, so the per-IP limit is hit first.
-        let client = serve_accept_all(1_000, &[]).await;
+        let client = connect(start_accept_all(1_000, &[])).await;
         let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get();
 
         // Act
@@ -737,23 +741,30 @@ mod tests {
     /// Held requests pile up, and enough callers can then delay every proposal past its deadline.
     #[tokio::test]
     async fn test_dips_refuses_requests_over_the_global_limit() {
-        // Arrange: 3 a second, below the per-IP burst of 10, so the global limit is hit first.
-        let client = serve_accept_all(3, &[]).await;
+        // Arrange: 2 a second, below the per-IP burst of 10, shared by 3 connections.
+        let addr = start_accept_all(2, &[]);
+        let clients = [
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        ];
         let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get();
 
         // Act
-        let codes = send_proposals(&client, 10).await;
+        let sent = futures::future::join_all(clients.iter().map(|c| send_proposals(c, 3))).await;
+        let codes: Vec<Code> = sent.into_iter().flatten().collect();
 
-        // Assert: even if the requests straddle a second, at most 2 rounds of 3 get through.
+        // Assert: each second lets its first 2 through, and 9 requests span at most 2 seconds. A
+        // limit kept per connection would let at least 6 through.
         let accepted = codes.iter().filter(|code| **code == Code::Ok).count();
         let refused = codes
             .iter()
             .filter(|code| **code == Code::ResourceExhausted)
             .count();
-        assert_eq!(accepted + refused, 10, "unexpected codes: {codes:?}");
+        assert_eq!(accepted + refused, 9, "unexpected codes: {codes:?}");
         assert!(
-            accepted <= 6,
-            "{accepted} of 10 got through a limit of 3 a second: {codes:?}"
+            (2..=4).contains(&accepted),
+            "expected 2 to 4 of 9 through a shared limit of 2 a second, got {accepted}: {codes:?}"
         );
         let counted = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get() - counted_before;
         assert_eq!(counted, refused as u64, "every refusal should be counted");
