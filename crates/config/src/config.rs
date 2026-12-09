@@ -759,6 +759,7 @@ pub struct DipsConfig {
     /// Addresses or CIDR ranges of reverse proxies in front of the DIPs port. For a connection
     /// from one, the per-IP rate limit counts the caller it names in `X-Forwarded-For` instead
     /// of the proxy. Empty (the default): every connection counts as its own address.
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     pub trusted_proxies: Vec<String>,
 }
 
@@ -846,6 +847,26 @@ impl Config {
             },
         )
     }
+}
+
+/// Reads a list, or 1 string of comma-separated entries as an environment variable gives.
+fn deserialize_one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(entries) => entries
+            .split(',')
+            .map(|entry| entry.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect(),
+        OneOrMany::Many(entries) => entries,
+    })
 }
 
 /// Reads a `dips.trusted_proxies` entry: 1 address (`10.0.0.5`) or a range (`10.0.0.0/8`).
@@ -1918,6 +1939,20 @@ mod tests {
             result.is_ok(),
             "example [dips] should validate, got: {result:?}"
         );
+    }
+
+    /// With 1 proxy, an operator may write 1 string, as an environment variable gives. That must
+    /// read as a list rather than stop indexer-service and tap-agent from starting.
+    #[test]
+    fn test_dips_trusted_proxies_accepts_1_string() {
+        // Arrange
+        let toml = r#"trusted_proxies = "10.0.0.5, 10.1.0.0/16""#;
+
+        // Act
+        let dips: crate::DipsConfig = toml::from_str(toml).unwrap();
+
+        // Assert
+        assert_eq!(dips.trusted_proxies, ["10.0.0.5", "10.1.0.0/16"]);
     }
 
     /// Trusted proxies can be single addresses or CIDR ranges, of either IP version.
