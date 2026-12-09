@@ -528,8 +528,10 @@ async fn start_dips_server(
     shutdown: impl std::future::Future<Output = ()>,
     global_limit_per_sec: u64,
 ) -> Result<(), tonic::transport::Error> {
-    // Shows the refusal count as 0 from the start, so a rate over it also counts the first flood.
-    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]);
+    // Shows the refusal counts as 0 from the start, so a rate over them also counts the first flood.
+    for limit in ["global", "per_ip"] {
+        DIPS_REQUESTS_REFUSED.with_label_values(&[limit]);
+    }
     let per_ip_layer = dips_per_ip_layer();
 
     let layer = ServiceBuilder::new()
