@@ -510,6 +510,50 @@ pub async fn create_stub_aggregator(reply: StubReply) -> (String, Arc<Mutex<Vec<
     (format!("http://{addr}"), deadlines)
 }
 
+/// Answers every request on the aggregator's path with a bare HTTP `status` and no gRPC
+/// status, like a proxy's error page or a stream cut short.
+#[derive(Clone)]
+struct HttpStub(u16);
+
+impl tonic::server::NamedService for HttpStub {
+    const NAME: &'static str = "tap_aggregator.v2.TapAggregator";
+}
+
+impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for HttpStub {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let response = tonic::codegen::http::Response::builder()
+            .status(self.0)
+            .header("content-type", "application/grpc")
+            .body(tonic::body::Body::empty())
+            .unwrap();
+        std::future::ready(Ok(response))
+    }
+}
+
+/// Starts an HTTP/2 server that answers every RAV request with `status` and no gRPC status.
+/// Returns its URL.
+pub async fn create_http_stub(status: u16) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(HttpStub(status))
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    format!("http://{addr}")
+}
+
 /// Function to start a aggregator server for testing
 async fn create_grpc_aggregator() -> (JoinHandle<()>, SocketAddr) {
     let wallet = SIGNER.0.clone();

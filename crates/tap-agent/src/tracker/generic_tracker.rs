@@ -265,7 +265,8 @@ impl GenericTracker<GlobalFeeTracker, SenderFeeStats, DurationInfo, Unaggregated
         result
     }
 
-    fn get_buffered_fee(&mut self) -> u128 {
+    /// Fees of the receipts still inside the timestamp buffer, which no RAV can include yet.
+    pub fn get_buffered_fee(&mut self) -> u128 {
         self.id_to_fee
             .values_mut()
             .fold(0u128, |acc, expiring| acc + expiring.buffer_info.get_sum())

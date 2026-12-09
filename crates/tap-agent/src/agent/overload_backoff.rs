@@ -407,6 +407,19 @@ mod tests {
         assert_eq!(allocation.remaining(), Duration::ZERO);
     }
 
+    /// The requests in flight when an overload began belong to its episode: a success of one
+    /// sent during the episode, before another of its failures, still ends it.
+    #[test]
+    fn failures_during_an_episode_do_not_start_another() {
+        let backoff = OverloadBackoff::new(Default::default());
+        backoff.overloaded(Some(Duration::from_secs(30)));
+        let during = backoff.ticket();
+        backoff.overloaded(None);
+        backoff.overloaded(None);
+        backoff.succeeded(during);
+        assert!(!backoff.in_backoff());
+    }
+
     #[test]
     fn server_retry_hint_is_capped() {
         let backoff = OverloadBackoff::new(Default::default());

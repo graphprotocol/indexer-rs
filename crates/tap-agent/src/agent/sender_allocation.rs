@@ -179,8 +179,11 @@ pub struct SenderAllocationState<T: NetworkVersion> {
     /// to `rav_request_receipt_limit` after a success
     batch_limit: u64,
     /// Receipts in the last successful Rav Request: a batch this size fits the deadline, so a
-    /// timeout at or below it was spent waiting, which a smaller batch would not shorten
+    /// timeout at or below it was likely spent waiting, which a smaller batch would not shorten.
+    /// A second timeout in a row says the aggregator got slower: it is halved then.
     fitting_batch: u64,
+    /// Timeouts in a row of batches no larger than `fitting_batch`
+    timeouts_at_fitting_batch: u32,
     /// Deadline of a Rav Request
     rav_request_timeout: Duration,
     /// Backoff shared by all allocations of the sender while its aggregator is overloaded
@@ -550,6 +553,7 @@ where
             rav_request_receipt_limit: config.rav_request_receipt_limit,
             batch_limit: config.rav_request_receipt_limit,
             fitting_batch: 0,
+            timeouts_at_fitting_batch: 0,
             rav_request_timeout: config.rav_request_timeout,
             overload_backoff,
             timestamp_buffer_ns: config.timestamp_buffer_ns,
@@ -598,16 +602,13 @@ where
 
     /// Reacts to an aggregator failure: an overload holds back all RAV requests of the sender,
     /// a rejected request only this allocation's (through the sender's fee tracker), and a
-    /// timeout of a batch larger than the last one that succeeded halves this allocation's next
-    /// batch, though not below that one. Logs it once, at warn for an overload
+    /// timeout shrinks this allocation's next batch (see [Self::shrink_batch_after_timeout]).
+    /// Logs it once, at warn for an overload
     /// and at error for a rejection, and says which side gave up when the request timed out.
     fn aggregation_failed(&mut self, status: &Status, receipt_count: usize, elapsed: Duration) {
         overload_backoff::count_failure(self.sender, status);
-        let receipt_count_u64 = receipt_count as u64;
-        if is_timeout(status) && receipt_count_u64 > self.fitting_batch {
-            self.batch_limit = (receipt_count_u64 / 2)
-                .max(self.fitting_batch)
-                .max(MIN_RECEIPTS_PER_REQUEST.min(self.rav_request_receipt_limit));
+        if is_timeout(status) {
+            self.shrink_batch_after_timeout(receipt_count as u64);
         }
         let timeout = self.rav_request_timeout;
         let next_batch = self.batch_limit;
@@ -666,6 +667,24 @@ where
                 status_message = status.message(),
                 "Aggregator rejected the RAV request. Only this allocation backs off",
             ),
+        }
+    }
+
+    /// After a request of `receipt_count` receipts timed out: a batch larger than the last one
+    /// that succeeded is halved, though not below that one; the second timeout in a row of a
+    /// batch no larger than it halves that size too. Never below [MIN_RECEIPTS_PER_REQUEST].
+    fn shrink_batch_after_timeout(&mut self, receipt_count: u64) {
+        let floor = MIN_RECEIPTS_PER_REQUEST.min(self.rav_request_receipt_limit);
+        if receipt_count > self.fitting_batch {
+            self.timeouts_at_fitting_batch = 0;
+            self.batch_limit = (receipt_count / 2).max(self.fitting_batch).max(floor);
+            return;
+        }
+        self.timeouts_at_fitting_batch += 1;
+        if self.timeouts_at_fitting_batch >= 2 {
+            self.timeouts_at_fitting_batch = 0;
+            self.fitting_batch = (self.fitting_batch / 2).max(floor);
+            self.batch_limit = self.batch_limit.min(self.fitting_batch);
         }
     }
 
@@ -765,6 +784,7 @@ where
                     Ok(signed_rav) => {
                         self.overload_backoff.succeeded(ticket);
                         self.fitting_batch = receipt_count as u64;
+                        self.timeouts_at_fitting_batch = 0;
                         self.batch_limit = self
                             .batch_limit
                             .saturating_mul(2)
@@ -2130,6 +2150,37 @@ mod tests {
         for _ in 0..2 {
             state.request_rav().await.unwrap_err();
             assert_eq!(state.batch_limit, 250);
+        }
+    }
+
+    /// A timeout of a batch no larger than the last one that succeeded keeps that size; the
+    /// second in a row halves it, and so on down to the minimum.
+    #[tokio::test]
+    async fn test_batch_that_once_fit_shrinks_after_repeated_timeouts() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        store_valid_receipts_n(&test_db.pool, 2000).await;
+        let (_receiver, sender_account_ref) = create_mock_sender_account().await;
+        let args = build_sender_allocation_args(
+            test_db.pool.clone(),
+            network_subgraph().await,
+            sender_account_ref,
+            None,
+            OverloadBackoff::new(SENDER.1),
+        )
+        .await;
+        let mut state = SenderAllocationState::new(args).await.unwrap();
+
+        // 1,000 receipts are aggregated.
+        state.request_rav().await.unwrap();
+        assert_eq!(state.batch_limit, 1000);
+
+        // Then the aggregator stops answering in time.
+        let (hang_url, _) = create_stub_aggregator(StubReply::Hang).await;
+        state.sender_aggregator = TapAggregatorClient::connect(hang_url).await.unwrap();
+        state.rav_request_timeout = Duration::from_millis(200);
+        for expected in [1000, 500, 500, 250, 250, 250] {
+            state.request_rav().await.unwrap_err();
+            assert_eq!(state.batch_limit, expected);
         }
     }
 }

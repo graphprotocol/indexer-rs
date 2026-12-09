@@ -135,6 +135,16 @@ pub(crate) static RAV_REQUEST_CONCURRENCY_LIMIT: LazyLock<IntGaugeVec> = LazyLoc
     .unwrap()
 });
 
+pub(crate) static OVERLOAD_BACKOFF_EXEMPT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "tap_rav_overload_backoff_exempt",
+        "1 while the sender is not held back by the overload backoff because waiting out the \
+         backoff could carry its fees at risk to max_amount_willing_to_lose_grt",
+        &["sender"]
+    )
+    .unwrap()
+});
+
 const INITIAL_RAV_REQUEST_CONCURRENT: usize = 1;
 /// Longest wait for a connection to the aggregator. A request that cannot connect fails with
 /// UNAVAILABLE, which backs off the sender.
@@ -483,6 +493,22 @@ impl SenderAccountConfig {
     }
 }
 
+/// Whether holding a sender back for `backoff_left` could carry its fees at risk (unaggregated
+/// and invalid, `at_risk`) to `max_amount_willing_to_lose`, the deny threshold that RAVs bring
+/// down. Meanwhile they grow at the rate the sender received fees over the last `buffer`: the
+/// fees still inside it, `buffered`. The buffered fees count towards the threshold but no RAV
+/// can reduce them, so a busy sender is exempt only while a long backoff is left, not for good.
+fn backoff_risks_denial(
+    at_risk: u128,
+    buffered: u128,
+    buffer: Duration,
+    backoff_left: Duration,
+    max_amount_willing_to_lose: u128,
+) -> bool {
+    let growth = buffered.saturating_mul(backoff_left.as_millis()) / buffer.as_millis().max(1);
+    at_risk.saturating_add(growth) >= max_amount_willing_to_lose
+}
+
 /// The gRPC client for a sender's aggregator: one HTTP/2 connection that multiplexes the RAV
 /// requests of all of the sender's allocations. It connects on the first request, so an
 /// aggregator that is out of reach does not keep the [SenderAccount] from starting.
@@ -689,14 +715,20 @@ impl State {
             .set(unaggregated_fees.value as f64);
     }
 
-    /// Whether the fees at risk reached half of `max_amount_willing_to_lose_grt`, the part of the
-    /// deny condition that RAVs bring down.
-    fn close_to_denial(&self) -> bool {
+    /// Whether holding the sender back for the rest of the overload backoff could carry it to
+    /// denial: see [backoff_risks_denial].
+    fn backoff_risks_denial(&mut self) -> bool {
         let at_risk = self
             .sender_fee_tracker
             .get_total_fee()
             .saturating_add(self.invalid_receipts_tracker.get_total_fee());
-        at_risk >= self.config.max_amount_willing_to_lose_grt / 2
+        backoff_risks_denial(
+            at_risk,
+            self.sender_fee_tracker.get_buffered_fee(),
+            self.config.rav_request_buffer,
+            self.overload_backoff.remaining(),
+            self.config.max_amount_willing_to_lose_grt,
+        )
     }
 
     /// Determines whether the sender should be denied/blocked based on current fees and balance.
@@ -1262,12 +1294,16 @@ impl Actor for SenderAccount {
                 }
 
                 // An overloaded aggregator holds back both triggers below: a request for another
-                // allocation would fail the same way. Not a sender close to denial, though:
-                // denial stops the indexer serving the sender's queries, which costs more than
-                // the requests the backoff saves.
+                // allocation would fail the same way. Not if waiting could get the sender denied,
+                // though: denial stops the indexer serving the sender's queries, which costs more
+                // than the requests the backoff saves.
+                let exempt = state.overload_backoff.in_backoff() && state.backoff_risks_denial();
+                OVERLOAD_BACKOFF_EXEMPT
+                    .with_label_values(&[&state.sender.to_string()])
+                    .set(exempt as i64);
                 let held_back_by_overload = state.adaptive_limiter.has_limit()
                     && state.overload_backoff.in_backoff()
-                    && !state.close_to_denial();
+                    && !exempt;
                 let has_available_slots_for_requests =
                     state.adaptive_limiter.has_limit() && !held_back_by_overload;
                 if has_available_slots_for_requests {
@@ -1695,6 +1731,7 @@ impl Actor for SenderAccount {
         state.overload_backoff.remove_metrics();
         let _ = RAV_REQUESTS_IN_FLIGHT.remove_label_values(&[&sender_label]);
         let _ = RAV_REQUEST_CONCURRENCY_LIMIT.remove_label_values(&[&sender_label]);
+        let _ = OVERLOAD_BACKOFF_EXEMPT.remove_label_values(&[&sender_label]);
         let _ = SENDER_FEE_TRACKER.remove_label_values(&[&sender_label]);
         let _ = MAX_FEE_PER_SENDER.remove_label_values(&[&sender_label]);
         let _ = RAV_REQUEST_TRIGGER_VALUE.remove_label_values(&[&sender_label]);
@@ -1743,6 +1780,7 @@ pub fn init_metrics() {
     let _ = &*ALLOCATION_RECONCILIATION_RUNS;
     let _ = &*RAV_REQUESTS_IN_FLIGHT;
     let _ = &*RAV_REQUEST_CONCURRENCY_LIMIT;
+    let _ = &*OVERLOAD_BACKOFF_EXEMPT;
 }
 
 #[cfg(test)]
@@ -1781,7 +1819,7 @@ pub mod tests {
     };
     use crate::{
         agent::{
-            overload_backoff::{is_client_timeout, AggregationFailure},
+            overload_backoff::{is_client_timeout, is_transport_failure, AggregationFailure},
             sender_account::ReceiptFees,
             sender_accounts_manager::AllocationId,
             sender_allocation::{RavError, SenderAllocationMessage},
@@ -1791,7 +1829,7 @@ pub mod tests {
         tap::context::{Horizon, NetworkVersion},
         test::{
             actors::{create_mock_sender_allocation, MockSenderAllocation},
-            create_rav_v2, create_received_receipt_v2, create_sender_account,
+            create_http_stub, create_rav_v2, create_received_receipt_v2, create_sender_account,
             create_stub_aggregator, store_rav_v2_with_options, StubReply, ESCROW_VALUE,
             RECEIPT_LIMIT, TRIGGER_VALUE,
         },
@@ -3519,7 +3557,7 @@ pub mod tests {
         let test_db = test_assets::setup_shared_test_db().await;
         let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
             .pgpool(test_db.pool)
-            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 10)
+            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 100)
             .retry_interval(Duration::from_secs(30))
             .call()
             .await;
@@ -3547,14 +3585,74 @@ pub mod tests {
         assert_triggered!(&triggered_rav_request);
     }
 
-    /// A sender whose fees at risk reached half of what it is willing to lose, or that is
-    /// already denied, is not held back by the overload backoff.
+    /// The near-denial exemption projects the fees at risk over the backoff left, at the rate
+    /// of the last buffer period. A busy sender, whose buffered fees alone are a large part of
+    /// the threshold, is exempt only while a long backoff is left.
+    #[test]
+    fn backoff_risks_denial_projects_fees_over_the_backoff_left() {
+        use super::backoff_risks_denial;
+        let buffer = Duration::from_secs(60);
+        let max = 20_000;
+        // 0.2 per second: 12,000 in the buffer, nothing RAV-able yet.
+        assert!(!backoff_risks_denial(
+            12_000,
+            12_000,
+            buffer,
+            Duration::from_secs(1),
+            max
+        ));
+        assert!(!backoff_risks_denial(
+            12_000,
+            12_000,
+            buffer,
+            Duration::from_secs(30),
+            max
+        ));
+        assert!(backoff_risks_denial(
+            12_000,
+            12_000,
+            buffer,
+            Duration::from_secs(40),
+            max
+        ));
+        // No fees coming in: waiting cannot reach the threshold, only being there already can.
+        assert!(!backoff_risks_denial(
+            19_999,
+            0,
+            buffer,
+            Duration::from_secs(60),
+            max
+        ));
+        assert!(backoff_risks_denial(
+            20_000,
+            0,
+            buffer,
+            Duration::from_secs(1),
+            max
+        ));
+        // Invalid fees count as at risk.
+        assert!(backoff_risks_denial(
+            15_000,
+            100,
+            buffer,
+            Duration::from_secs(60),
+            15_100
+        ));
+    }
+
+    /// A sender is exempt from the overload backoff only if waiting it out could get it denied;
+    /// a denied sender always is.
     #[rstest::rstest]
-    #[case::half_way(TRIGGER_VALUE * 2)]
-    #[case::denied(0)]
+    // 502 at risk, 2 in the 100 ms buffer: +600 over 30 s reaches 1,000.
+    #[case::long_backoff_would_reach_the_threshold(1_000, 30, true)]
+    // The same busy sender with 1 s left: +20 stays under 1,000.
+    #[case::short_backoff_would_not(1_000, 1, false)]
+    #[case::denied(0, 30, true)]
     #[tokio::test]
-    async fn test_sender_close_to_denial_is_not_held_back(
+    async fn test_sender_is_held_back_unless_waiting_could_deny_it(
         #[case] max_amount_willing_to_lose_grt: u128,
+        #[case] backoff_secs: u64,
+        #[case] exempt: bool,
     ) {
         let test_db = test_assets::setup_shared_test_db().await;
         let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
@@ -3573,7 +3671,86 @@ pub mod tests {
         next_value.send(TRIGGER_VALUE).unwrap();
 
         let backoff = call!(sender_account, SenderAccountMessage::GetOverloadBackoff).unwrap();
-        backoff.overloaded(Some(Duration::from_secs(30)));
+        backoff.overloaded(Some(Duration::from_secs(backoff_secs)));
+        let now = get_current_timestamp_u64_ns();
+        // An older receipt, outside the buffer and over the trigger value, then a new one inside.
+        for (value, timestamp_ns) in [(TRIGGER_VALUE, now - 1_000_000_000), (2, now)] {
+            sender_account
+                .cast(SenderAccountMessage::UpdateReceiptFees(
+                    AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                    ReceiptFees::NewReceipt(value, timestamp_ns),
+                ))
+                .unwrap();
+        }
+        flush_messages(&mut msg_receiver).await;
+        if exempt {
+            assert_triggered!(&triggered_rav_request);
+        } else {
+            assert_not_triggered!(&triggered_rav_request);
+        }
+        assert!(backoff.in_backoff());
+    }
+
+    /// Counts the account's "Error while requesting RAV" log lines.
+    #[derive(Clone, Default)]
+    struct RavErrorLogs(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RavErrorLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(bool);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 |= format!("{value:?}").contains("Error while requesting RAV");
+                    }
+                }
+            }
+            let mut message = Message(false);
+            event.record(&mut message);
+            if *event.metadata().level() == tracing::Level::ERROR && message.0 {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The allocation logs an aggregator failure; the account does not log it again. It still
+    /// logs other failures.
+    #[rstest::rstest]
+    #[case::aggregator_failure(true, 0)]
+    #[case::other_failure(false, 1)]
+    #[tokio::test]
+    async fn test_aggregator_failure_is_logged_once(
+        #[case] from_aggregator: bool,
+        #[case] account_errors: usize,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logs = RavErrorLogs::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) = create_sender_account()
+            .pgpool(test_db.pool)
+            .max_amount_willing_to_lose_grt(TRIGGER_VALUE * 10)
+            .call()
+            .await;
+        // An allocation that takes the RAV request and never answers: the test answers.
+        let (allocation, _) = MockSenderAllocation::new_with_receipts();
+        MockSenderAllocation::spawn(
+            Some(format!("{prefix}:{}:{ALLOCATION_ID_0}", SENDER.1)),
+            allocation,
+            (),
+        )
+        .await
+        .unwrap();
         sender_account
             .cast(SenderAccountMessage::UpdateReceiptFees(
                 AllocationId(CollectionId::from(ALLOCATION_ID_0)),
@@ -3581,7 +3758,6 @@ pub mod tests {
             ))
             .unwrap();
         flush_messages(&mut msg_receiver).await;
-        // wait for it to be outside buffer
         tokio::time::sleep(BUFFER_DURATION).await;
         sender_account
             .cast(SenderAccountMessage::UpdateReceiptFees(
@@ -3590,8 +3766,70 @@ pub mod tests {
             ))
             .unwrap();
         flush_messages(&mut msg_receiver).await;
-        assert_triggered!(&triggered_rav_request);
-        assert!(backoff.in_backoff());
+        let tracker = call!(sender_account, SenderAccountMessage::GetSenderFeeTracker).unwrap();
+        assert!(
+            !tracker.can_trigger_rav(ALLOCATION_ID_0),
+            "the RAV request should be in flight"
+        );
+
+        let error: anyhow::Error = if from_aggregator {
+            RavError::Grpc(tonic::Status::unavailable("stub aggregator")).into()
+        } else {
+            anyhow::anyhow!("database unavailable")
+        };
+        sender_account
+            .cast(SenderAccountMessage::UpdateReceiptFees(
+                AllocationId(CollectionId::from(ALLOCATION_ID_0)),
+                ReceiptFees::RavRequestResponse(
+                    UnaggregatedReceipts {
+                        value: TRIGGER_VALUE,
+                        last_id: 1,
+                        counter: 1,
+                    },
+                    Err(error),
+                ),
+            ))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        let _ = call!(sender_account, SenderAccountMessage::GetDeny).unwrap();
+        assert_eq!(
+            logs.0.load(std::sync::atomic::Ordering::SeqCst),
+            account_errors
+        );
+    }
+
+    /// Statuses tonic makes from HTTP responses without a gRPC status, through the real client
+    /// against a plain HTTP server: overload, whatever their code.
+    #[rstest::rstest]
+    #[case::cloudflare_524(524, tonic::Code::Unknown)]
+    #[case::proxy_400(400, tonic::Code::Internal)]
+    #[case::stream_cut_short(200, tonic::Code::Unknown)]
+    #[tokio::test]
+    async fn http_failures_without_a_grpc_status_are_overload(
+        #[case] http_status: u16,
+        #[case] code: tonic::Code,
+    ) {
+        let url = create_http_stub(http_status).await;
+        let timeout = Duration::from_secs(5);
+        let mut client = super::aggregator_client(&url.parse().unwrap(), timeout).unwrap();
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+        let err = Horizon::aggregate(
+            &mut client,
+            vec![receipt.signed_receipt().clone()],
+            None,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        let RavError::Grpc(status) = err else {
+            panic!("expected a gRPC status, got {err:?}");
+        };
+        assert_eq!(status.code(), code, "{status:?}");
+        assert!(is_transport_failure(&status), "{status:?}");
+        assert_eq!(
+            AggregationFailure::from_status(&status),
+            AggregationFailure::Overload { retry_after: None }
+        );
     }
 
     /// The sender's in-flight cap comes from `max_concurrent_requests`.
