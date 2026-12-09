@@ -236,6 +236,11 @@ mod subgraph {
 
         fn note_rejected_at(&self, signer: Address, now: Instant) {
             let mut cache = self.cache.write().unwrap();
+            // Renewing an entry doesn't grow the map, so it needs no room.
+            if let Some(at) = cache.rejected.get_mut(&signer) {
+                *at = now;
+                return;
+            }
             if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
                 let sweep_due = cache.last_pruned.is_none_or(|t| {
                     now.saturating_duration_since(t) >= REJECTED_PRUNE_MIN_INTERVAL
@@ -247,6 +252,7 @@ mod subgraph {
                     cache.last_pruned = Some(now);
                 }
                 if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
+                    crate::metrics::REJECTED_SIGNERS_NOT_CACHED.inc();
                     if !cache.full_warned {
                         tracing::warn!(
                             cap = MAX_REJECTED_SIGNERS,
@@ -257,10 +263,10 @@ mod subgraph {
                     }
                     return;
                 }
-                if cache.full_warned {
-                    tracing::info!("rejected-signer cache has room again");
-                    cache.full_warned = false;
-                }
+            }
+            if cache.full_warned {
+                tracing::info!("rejected-signer cache has room again");
+                cache.full_warned = false;
             }
             cache.rejected.insert(signer, now);
         }
@@ -562,16 +568,19 @@ mod subgraph {
             SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO)
         }
 
+        /// The `i`th signer `fill_rejected` adds.
+        fn nth_signer(i: u64) -> Address {
+            let mut bytes = [0u8; 20];
+            bytes[12..].copy_from_slice(&i.to_be_bytes());
+            Address::from(bytes)
+        }
+
         /// Fill the negative cache to its cap with signers rejected at `at`.
         fn fill_rejected(src: &SubgraphTrustedSigners, at: Instant) {
             let mut cache = src.cache.write().unwrap();
             cache
                 .rejected
-                .extend((0..MAX_REJECTED_SIGNERS as u64).map(|i| {
-                    let mut bytes = [0u8; 20];
-                    bytes[12..].copy_from_slice(&i.to_be_bytes());
-                    (Address::from(bytes), at)
-                }));
+                .extend((0..MAX_REJECTED_SIGNERS as u64).map(|i| (nth_signer(i), at)));
         }
 
         // Outside the range fill_rejected uses, so neither is already in a full cache.
@@ -583,6 +592,7 @@ mod subgraph {
             let src = idle_source().await;
             let filled_at = Instant::now();
             fill_rejected(&src, filled_at);
+            let dropped_before = crate::metrics::REJECTED_SIGNERS_NOT_CACHED.get();
             // Nothing has expired yet, so this sweep frees nothing.
             let first = filled_at + REJECTED_SIGNER_TTL - Duration::from_secs(10);
             src.note_rejected_at(EARLY, first);
@@ -593,6 +603,38 @@ mod subgraph {
             let cache = src.cache.read().unwrap();
             assert_eq!(cache.rejected.len(), MAX_REJECTED_SIGNERS);
             assert!(!cache.rejected.contains_key(&LATE));
+            // Other tests share the counter, so it may have risen by more.
+            assert!(crate::metrics::REJECTED_SIGNERS_NOT_CACHED.get() >= dropped_before + 2);
+        }
+
+        #[tokio::test]
+        async fn full_rejected_cache_renews_a_signer_it_already_holds() {
+            let src = idle_source().await;
+            let filled_at = Instant::now();
+            fill_rejected(&src, filled_at);
+            let first = filled_at + REJECTED_SIGNER_TTL - Duration::from_secs(10);
+            src.note_rejected_at(EARLY, first);
+
+            let renewed_at = first + Duration::from_secs(20);
+            src.note_rejected_at(nth_signer(0), renewed_at);
+
+            let cache = src.cache.read().unwrap();
+            assert_eq!(cache.rejected.get(&nth_signer(0)), Some(&renewed_at));
+        }
+
+        #[tokio::test]
+        async fn full_warning_rearms_when_room_frees_up_outside_a_sweep() {
+            let src = idle_source().await;
+            let now = Instant::now();
+            fill_rejected(&src, now);
+            src.note_rejected_at(EARLY, now);
+            assert!(src.cache.read().unwrap().full_warned);
+            // A refused signer granted the role later leaves the map this way.
+            src.cache.write().unwrap().rejected.remove(&nth_signer(0));
+
+            src.note_rejected_at(LATE, now);
+
+            assert!(!src.cache.read().unwrap().full_warned);
         }
 
         #[tokio::test]
