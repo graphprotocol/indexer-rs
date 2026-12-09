@@ -10,6 +10,7 @@ use std::{
 use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
 use clap::Parser;
+use governor::middleware::NoOpMiddleware;
 use graph_networks_registry::NetworksRegistry;
 use indexer_config::{
     Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
@@ -33,7 +34,7 @@ use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::{TcpConnectInfo, TcpIncoming};
 use tower::ServiceBuilder;
-use tower_governor::{errors::GovernorError, key_extractor::KeyExtractor};
+use tower_governor::{errors::GovernorError, key_extractor::KeyExtractor, GovernorLayer};
 use tower_http::normalize_path::NormalizePath;
 use tracing::info;
 
@@ -521,12 +522,7 @@ async fn start_dips_server(
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    let per_ip_layer = rate_limit::per_ip_rate_limit(
-        "dips",
-        Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
-        DIPS_PER_IP_BURST,
-        TonicPeerIpKeyExtractor,
-    );
+    let per_ip_layer = dips_per_ip_layer();
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
@@ -544,6 +540,15 @@ async fn start_dips_server(
         .add_service(IndexerDipsServiceServer::new(service))
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
+}
+
+fn dips_per_ip_layer() -> GovernorLayer<TonicPeerIpKeyExtractor, NoOpMiddleware> {
+    rate_limit::per_ip_rate_limit(
+        "dips",
+        Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
+        DIPS_PER_IP_BURST,
+        TonicPeerIpKeyExtractor,
+    )
 }
 
 async fn create_subgraph_client(
@@ -615,6 +620,16 @@ mod tests {
             min_grt_per_30_days: Default::default(),
             min_grt_per_billion_entities_per_30_days: "0".to_string(),
         }
+    }
+
+    /// Without a cleanup, every IP the DIPs limiter sees would stay in memory until restart.
+    #[tokio::test]
+    async fn test_dips_per_ip_limiter_has_a_cleanup() {
+        // Arrange & Act
+        let layer = dips_per_ip_layer();
+
+        // Assert: the cleanup task holds the only weak handle to the limiter.
+        assert_eq!(Arc::weak_count(layer.config.limiter()), 1);
     }
 
     /// A port already in use must fail DIPs startup, rather than leave DIPs advertised with
