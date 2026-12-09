@@ -649,7 +649,7 @@ mod tests {
     }
 
     /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
-    async fn serve_accept_all(global_limit_per_sec: u64) -> IndexerDipsServiceClient<Channel> {
+    fn start_accept_all(global_limit_per_sec: u64) -> SocketAddr {
         let incoming = bind_dips_port(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let addr = incoming.local_addr().unwrap();
         tokio::spawn(start_dips_server(
@@ -658,6 +658,11 @@ mod tests {
             std::future::pending(),
             global_limit_per_sec,
         ));
+        addr
+    }
+
+    /// Opens a new connection to the DIPs server at `addr`.
+    async fn connect(addr: SocketAddr) -> IndexerDipsServiceClient<Channel> {
         IndexerDipsServiceClient::connect(format!("http://{addr}"))
             .await
             .unwrap()
@@ -684,23 +689,30 @@ mod tests {
     /// Held requests pile up, and enough callers can then delay every proposal past its deadline.
     #[tokio::test]
     async fn test_dips_refuses_requests_over_the_global_limit() {
-        // Arrange: 3 a second, below the per-IP burst of 10, so the global limit is hit first.
-        let client = serve_accept_all(3).await;
+        // Arrange: 2 a second, below the per-IP burst of 10, shared by 3 connections.
+        let addr = start_accept_all(2);
+        let clients = [
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        ];
         let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get();
 
         // Act
-        let codes = send_proposals(&client, 10).await;
+        let sent = futures::future::join_all(clients.iter().map(|c| send_proposals(c, 3))).await;
+        let codes: Vec<Code> = sent.into_iter().flatten().collect();
 
-        // Assert: even if the requests straddle a second, at most 2 rounds of 3 get through.
+        // Assert: each second lets its first 2 through, and 9 requests span at most 2 seconds. A
+        // limit kept per connection would let at least 6 through.
         let accepted = codes.iter().filter(|code| **code == Code::Ok).count();
         let refused = codes
             .iter()
             .filter(|code| **code == Code::ResourceExhausted)
             .count();
-        assert_eq!(accepted + refused, 10, "unexpected codes: {codes:?}");
+        assert_eq!(accepted + refused, 9, "unexpected codes: {codes:?}");
         assert!(
-            accepted <= 6,
-            "{accepted} of 10 got through a limit of 3 a second: {codes:?}"
+            (2..=4).contains(&accepted),
+            "expected 2 to 4 of 9 through a shared limit of 2 a second, got {accepted}: {codes:?}"
         );
         let counted = DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).get() - counted_before;
         assert_eq!(counted, refused as u64, "every refusal should be counted");
