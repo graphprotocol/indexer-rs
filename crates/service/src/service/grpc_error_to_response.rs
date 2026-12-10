@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turns errors from the DIPs middleware (the timeout, the per-IP limit) into gRPC
+//! Turns errors from the DIPs middleware's timeout into gRPC
 //! error responses. Tonic needs its routed service never to fail (`Error = Infallible`), so this
 //! wrapper sits outside those layers and answers each error with a status instead.
 

@@ -14,7 +14,7 @@
 //!                        ├─ Request envelope version (must be 2)  ─┐ answered with
 //!                        ├─ Size validation (non-empty, max 10KB) ─┘ InvalidArgument
 //!                        │
-//!                        ├─ validate_and_create_rca() runs the 9 checks the crate docs list
+//!                        ├─ validate_and_create_rca() runs the checks the crate docs list
 //!                        │
 //!                        └─> Store in pending_rca_proposals table
 //!                                    │
@@ -44,6 +44,9 @@
 //! 2, or whose payload is empty or over 10KB, is answered with a gRPC
 //! `InvalidArgument` status rather than a rejection, so the Dipper sees a
 //! malformed call rather than an indexer declining the work.
+//!
+//! A proposal over the overall proposal limit is answered with a gRPC
+//! `ResourceExhausted` status, which the Dipper retries, rather than a rejection.
 //!
 //! # Cancellation
 //!
@@ -101,7 +104,7 @@ pub struct DipsServerContext {
 
 /// The overall limit on proposals the indexer starts working on. `validate_and_create_rca` only
 /// checks it once a proposal is known to be from a trusted sender, addressed to this indexer and
-/// still open, so no other request can use it up.
+/// still open, so other senders' requests cannot use it up.
 pub struct ProposalLimiter(governor::DefaultDirectRateLimiter);
 
 impl ProposalLimiter {

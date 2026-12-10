@@ -382,7 +382,7 @@ pub async fn validate_and_create_rca(
     }
 
     // Only here, once the proposal is from a trusted sender, for this indexer and still open, so
-    // no other request uses up the limit. Before the store lookup and IPFS, which it protects.
+    // other senders cannot use up the limit. Before the store lookup and IPFS, which it protects.
     if !proposal_limiter.admit() {
         return Err(DipsError::ProposalLimitReached);
     }
@@ -794,7 +794,7 @@ pub(crate) mod test {
     }
 
     /// Only a proposal from a trusted sender, addressed to this indexer and still open, uses the
-    /// overall limit, so no other request can use up the trusted sender's share.
+    /// overall limit, so other senders' requests cannot use up its share.
     #[tokio::test]
     async fn test_validate_and_create_rca_only_trusted_proposals_use_the_overall_limit() {
         // Arrange
