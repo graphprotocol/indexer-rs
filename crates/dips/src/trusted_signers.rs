@@ -60,6 +60,14 @@ mod subgraph {
     /// silently truncated.
     const ROLE_PAGE_SIZE: i64 = 1000;
 
+    /// Waits between retries of a failed refresh.
+    const REFRESH_BACKOFFS: [Duration; 4] = [
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    ];
+
     #[derive(Default)]
     struct RoleCache {
         holders: HashSet<Address>,
@@ -85,6 +93,8 @@ mod subgraph {
         /// Holder-query page size. Production uses [`ROLE_PAGE_SIZE`]; tests set a
         /// small value to exercise pagination.
         page_size: i64,
+        /// [`REFRESH_BACKOFFS`] in production; tests shorten them.
+        backoffs: &'static [Duration],
     }
 
     impl std::fmt::Debug for SubgraphTrustedSigners {
@@ -118,6 +128,7 @@ mod subgraph {
                 max_stale,
                 max_chain_lag,
                 page_size,
+                backoffs: &REFRESH_BACKOFFS,
             })
         }
 
@@ -153,7 +164,7 @@ mod subgraph {
                 }
                 let mut tick = tokio::time::interval(refresh_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                tick.tick().await; // the immediate first tick; already seeded above
+                tick.tick().await; // the immediate first tick; the set was just fetched
                 loop {
                     tick.tick().await;
                     bg.refresh_with_retry().await;
@@ -167,35 +178,30 @@ mod subgraph {
         /// backoff rather than waiting a whole refresh interval. A brief subgraph
         /// blip self-heals in seconds, so the fail-open window keeps its meaning.
         async fn refresh_with_retry(&self) {
-            const BACKOFFS: [Duration; 4] = [
-                Duration::from_secs(10),
-                Duration::from_secs(30),
-                Duration::from_secs(60),
-                Duration::from_secs(120),
-            ];
             let mut attempt = 0;
             loop {
-                match self.refresh().await {
-                    Ok(()) => return,
-                    Err(e) if attempt < BACKOFFS.len() => {
-                        let backoff = BACKOFFS[attempt];
-                        tracing::warn!(
-                            error = %e,
-                            ?backoff,
-                            "periodic agreement-manager role refresh failed; retrying"
-                        );
-                        tokio::time::sleep(backoff).await;
-                        attempt += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "agreement-manager role refresh still failing; \
-                             waiting for the next scheduled refresh"
-                        );
-                        return;
-                    }
+                let Err(e) = self.refresh().await else {
+                    return;
+                };
+                let usable = self.is_fresh(self.cache.read().unwrap().last_success);
+                if attempt >= self.backoffs.len() && usable {
+                    tracing::warn!(
+                        error = %e,
+                        "agreement-manager role refresh still failing; \
+                         waiting for the next scheduled refresh"
+                    );
+                    return;
                 }
+                // With no usable set every proposal is turned away, so keep trying at
+                // the longest backoff instead of waiting for the next scheduled refresh.
+                let backoff = self.backoffs[attempt.min(self.backoffs.len() - 1)];
+                tracing::warn!(
+                    error = %e,
+                    ?backoff,
+                    "agreement-manager role refresh failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
             }
         }
 
@@ -692,6 +698,33 @@ mod subgraph {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+
+        #[tokio::test]
+        async fn refresh_keeps_retrying_while_no_set_is_usable() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(6)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
+                )
+                .mount(&server)
+                .await;
+            let client = leak_client(&server).await;
+            let mut src =
+                SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            const FAST: [Duration; 4] = [Duration::from_millis(10); 4];
+            Arc::get_mut(&mut src).unwrap().backoffs = &FAST;
+
+            // Past the 4 backoffs, with nothing usable cached, it must not give up.
+            src.refresh_with_retry().await;
+
+            assert!(src.verify_trusted(HOLDER).await.is_ok());
+            assert_eq!(server.received_requests().await.unwrap().len(), 7);
         }
 
         #[tokio::test]
