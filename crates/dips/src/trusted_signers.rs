@@ -14,8 +14,8 @@ use crate::DipsError;
 #[async_trait]
 pub trait TrustedSignerSource: std::fmt::Debug + Send + Sync {
     /// Confirm `signer` may send agreement proposals. `Ok` = trusted;
-    /// `SenderNotTrusted` = definitively not a role holder; any other error means
-    /// the check failed and the caller should treat it as transient and retry.
+    /// `SenderNotTrusted` = not a role holder as of the last successful read; any other
+    /// error means the check failed and the caller should treat it as transient and retry.
     async fn verify_trusted(&self, signer: Address) -> Result<(), DipsError>;
 }
 
@@ -60,11 +60,21 @@ mod subgraph {
     /// silently truncated.
     const ROLE_PAGE_SIZE: i64 = 1000;
 
+    /// Waits between retries of a failed refresh.
+    const REFRESH_BACKOFFS: [Duration; 4] = [
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    ];
+
     #[derive(Default)]
     struct RoleCache {
         holders: HashSet<Address>,
         /// When the holder set was last fetched successfully.
         last_success: Option<Instant>,
+        /// Whether the latest fetch failed, so a grant since `last_success` may be missing.
+        last_fetch_failed: bool,
     }
 
     /// Caches the AGREEMENT_MANAGER_ROLE holder set, refreshed on a timer only, so no
@@ -83,6 +93,8 @@ mod subgraph {
         /// Holder-query page size. Production uses [`ROLE_PAGE_SIZE`]; tests set a
         /// small value to exercise pagination.
         page_size: i64,
+        /// [`REFRESH_BACKOFFS`] in production; tests shorten them.
+        backoffs: &'static [Duration],
     }
 
     impl std::fmt::Debug for SubgraphTrustedSigners {
@@ -116,6 +128,7 @@ mod subgraph {
                 max_stale,
                 max_chain_lag,
                 page_size,
+                backoffs: &REFRESH_BACKOFFS,
             })
         }
 
@@ -151,7 +164,7 @@ mod subgraph {
                 }
                 let mut tick = tokio::time::interval(refresh_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                tick.tick().await; // the immediate first tick; already seeded above
+                tick.tick().await; // the immediate first tick; the set was just fetched
                 loop {
                     tick.tick().await;
                     bg.refresh_with_retry().await;
@@ -165,35 +178,30 @@ mod subgraph {
         /// backoff rather than waiting a whole refresh interval. A brief subgraph
         /// blip self-heals in seconds, so the fail-open window keeps its meaning.
         async fn refresh_with_retry(&self) {
-            const BACKOFFS: [Duration; 4] = [
-                Duration::from_secs(10),
-                Duration::from_secs(30),
-                Duration::from_secs(60),
-                Duration::from_secs(120),
-            ];
             let mut attempt = 0;
             loop {
-                match self.refresh().await {
-                    Ok(()) => return,
-                    Err(e) if attempt < BACKOFFS.len() => {
-                        let backoff = BACKOFFS[attempt];
-                        tracing::warn!(
-                            error = %e,
-                            ?backoff,
-                            "periodic agreement-manager role refresh failed; retrying"
-                        );
-                        tokio::time::sleep(backoff).await;
-                        attempt += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "agreement-manager role refresh still failing; \
-                             waiting for the next scheduled refresh"
-                        );
-                        return;
-                    }
+                let Err(e) = self.refresh().await else {
+                    return;
+                };
+                let usable = self.is_fresh(self.cache.read().unwrap().last_success);
+                if attempt >= self.backoffs.len() && usable {
+                    tracing::warn!(
+                        error = %e,
+                        "agreement-manager role refresh still failing; \
+                         waiting for the next scheduled refresh"
+                    );
+                    return;
                 }
+                // With no usable set every proposal is turned away, so keep trying at
+                // the longest backoff instead of waiting for the next scheduled refresh.
+                let backoff = self.backoffs[attempt.min(self.backoffs.len() - 1)];
+                tracing::warn!(
+                    error = %e,
+                    ?backoff,
+                    "agreement-manager role refresh failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
             }
         }
 
@@ -214,11 +222,15 @@ mod subgraph {
                     let mut cache = self.cache.write().unwrap();
                     cache.holders = holders;
                     cache.last_success = Some(Instant::now());
+                    cache.last_fetch_failed = false;
                     crate::metrics::ROLE_SET_SIZE.set(cache.holders.len() as i64);
                     crate::metrics::ROLE_LAST_REFRESH_TIMESTAMP.set(now_unix);
                     Ok(())
                 }
-                Err(e) => Err(DipsError::TrustVerificationUnavailable(e.to_string())),
+                Err(e) => {
+                    self.cache.write().unwrap().last_fetch_failed = true;
+                    Err(DipsError::TrustVerificationUnavailable(e.to_string()))
+                }
             }
         }
 
@@ -318,10 +330,22 @@ mod subgraph {
                     "no agreement-manager role set fetched within the fail-open window".to_string(),
                 ));
             }
-            if cache.holders.contains(&signer) {
-                Ok(())
-            } else {
-                Err(DipsError::SenderNotTrusted { signer })
+            match (cache.holders.contains(&signer), cache.last_fetch_failed) {
+                (true, false) => Ok(()),
+                (true, true) => {
+                    tracing::warn!(
+                        %signer,
+                        "agreement-manager role refresh is failing; admitting known \
+                         signer from cached set within fail-open window"
+                    );
+                    Ok(())
+                }
+                (false, false) => Err(DipsError::SenderNotTrusted { signer }),
+                (false, true) => Err(DipsError::TrustVerificationUnavailable(
+                    "agreement-manager role set could not be re-read, and the signer is not \
+                     in the last good copy"
+                        .to_string(),
+                )),
             }
         }
     }
@@ -497,6 +521,7 @@ mod subgraph {
                 .mount(&server)
                 .await;
             tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(src.refresh().await.is_err());
 
             assert!(
                 matches!(
@@ -582,9 +607,10 @@ mod subgraph {
                 src.verify_trusted(HOLDER).await.is_ok(),
                 "a known holder is admitted from cache while the subgraph is down"
             );
+            // A grant since the last good read may be missing, so this is "retry later".
             assert!(matches!(
                 src.verify_trusted(STRANGER).await,
-                Err(DipsError::SenderNotTrusted { .. })
+                Err(DipsError::TrustVerificationUnavailable(_))
             ));
         }
 
@@ -652,7 +678,7 @@ mod subgraph {
                 .mount(&server)
                 .await;
             let client = leak_client(&server).await;
-            // An hour between scheduled refreshes, so only a prompt retry can pass in time.
+            // 1 hour between scheduled refreshes, so only a prompt retry can pass in time.
             let src = SubgraphTrustedSigners::spawn(
                 client,
                 Duration::from_secs(3600),
@@ -673,6 +699,33 @@ mod subgraph {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+
+        #[tokio::test]
+        async fn refresh_keeps_retrying_while_no_set_is_usable() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(6)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
+                )
+                .mount(&server)
+                .await;
+            let client = leak_client(&server).await;
+            let mut src =
+                SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            const FAST: [Duration; 4] = [Duration::from_millis(10); 4];
+            Arc::get_mut(&mut src).unwrap().backoffs = &FAST;
+
+            // Past the 4 backoffs, with nothing usable cached, it must not give up.
+            src.refresh_with_retry().await;
+
+            assert!(src.verify_trusted(HOLDER).await.is_ok());
+            assert_eq!(server.received_requests().await.unwrap().len(), 7);
         }
 
         #[tokio::test]
