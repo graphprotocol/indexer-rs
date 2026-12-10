@@ -160,31 +160,36 @@ mod subgraph {
                 // Proposals are only checked against a fetched set, so don't leave a
                 // failed first fetch until the first scheduled refresh.
                 if !seeded {
-                    bg.refresh_with_retry().await;
+                    bg.refresh_with_retry(refresh_interval).await;
                 }
                 let mut tick = tokio::time::interval(refresh_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await; // the immediate first tick; the set was just fetched
                 loop {
                     tick.tick().await;
-                    bg.refresh_with_retry().await;
+                    bg.refresh_with_retry(refresh_interval).await;
                 }
             });
 
             this
         }
 
-        /// Refresh on the periodic schedule, retrying a failed fetch on a short
-        /// backoff rather than waiting a whole refresh interval. A brief subgraph
-        /// blip self-heals in seconds, so the fail-open window keeps its meaning.
-        async fn refresh_with_retry(&self) {
+        /// Refresh, retrying a failed fetch on a short backoff. It stops retrying only
+        /// while the cached set will still be usable at the next scheduled refresh,
+        /// `next_refresh_in` from now; otherwise proposals would be refused meanwhile.
+        async fn refresh_with_retry(&self, next_refresh_in: Duration) {
             let mut attempt = 0;
             loop {
                 let Err(e) = self.refresh().await else {
                     return;
                 };
-                let usable = self.is_fresh(self.cache.read().unwrap().last_success);
-                if attempt >= self.backoffs.len() && usable {
+                let lasts_until_next = self
+                    .cache
+                    .read()
+                    .unwrap()
+                    .last_success
+                    .is_some_and(|t| t.elapsed() + next_refresh_in < self.max_stale);
+                if attempt >= self.backoffs.len() && lasts_until_next {
                     tracing::warn!(
                         error = %e,
                         "agreement-manager role refresh still failing; \
@@ -192,7 +197,7 @@ mod subgraph {
                     );
                     return;
                 }
-                // With no usable set every proposal is turned away, so keep trying at
+                // Without a usable set every proposal is turned away, so keep trying at
                 // the longest backoff instead of waiting for the next scheduled refresh.
                 let backoff = self.backoffs[attempt.min(self.backoffs.len() - 1)];
                 tracing::warn!(
@@ -722,10 +727,42 @@ mod subgraph {
             Arc::get_mut(&mut src).unwrap().backoffs = &FAST;
 
             // Past the 4 backoffs, with nothing usable cached, it must not give up.
-            src.refresh_with_retry().await;
+            src.refresh_with_retry(Duration::from_secs(30)).await;
 
             assert!(src.verify_trusted(HOLDER).await.is_ok());
             assert_eq!(server.received_requests().await.unwrap().len(), 7);
+        }
+
+        #[tokio::test]
+        async fn refresh_keeps_retrying_while_the_set_would_lapse_before_the_next_one() {
+            let server = MockServer::start().await;
+            let ok =
+                || ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs()));
+            Mock::given(method("POST"))
+                .respond_with(ok())
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(6)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ok())
+                .mount(&server)
+                .await;
+            let client = leak_client(&server).await;
+            let mut src =
+                SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            const FAST: [Duration; 4] = [Duration::from_millis(10); 4];
+            Arc::get_mut(&mut src).unwrap().backoffs = &FAST;
+            src.refresh().await.unwrap();
+
+            // Usable now, but the next scheduled refresh is after the 60s window closes.
+            src.refresh_with_retry(Duration::from_secs(120)).await;
+
+            assert_eq!(server.received_requests().await.unwrap().len(), 8);
         }
 
         #[tokio::test]
