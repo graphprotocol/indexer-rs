@@ -78,10 +78,6 @@ mod subgraph {
     /// can't grow it without bound.
     const MAX_REJECTED_SIGNERS: usize = 100_000;
 
-    /// How often a full negative cache may be swept for expired entries. Sweeping
-    /// reads the whole map, so doing it for every rejection in a flood is costly.
-    const REJECTED_PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(60);
-
     #[derive(Default)]
     struct RoleCache {
         holders: HashSet<Address>,
@@ -93,10 +89,6 @@ mod subgraph {
         /// that confirmation. A repeat of the same signer is rejected from here
         /// until [`REJECTED_SIGNER_TTL`] passes; bounded by [`MAX_REJECTED_SIGNERS`].
         rejected: HashMap<Address, Instant>,
-        /// When a full `rejected` map was last swept for expired entries.
-        last_pruned: Option<Instant>,
-        /// Whether the "cache is full" warning was logged since the map last had room.
-        full_warned: bool,
     }
 
     /// Caches the AGREEMENT_MANAGER_ROLE holder set, refreshing on a timer and on
@@ -227,48 +219,24 @@ mod subgraph {
             last_success.is_some_and(|t| t.elapsed() < self.max_stale)
         }
 
-        /// Record a definitive "not a role holder" so a repeat signer is answered from
-        /// memory until it ages out. A full map is swept at most once a minute, and
-        /// until a sweep frees room, new rejections are not recorded.
+        /// Record a definitive "not a role holder" so a repeat of the same signer
+        /// is answered from memory until it ages out. Prunes expired entries and
+        /// refuses to grow past a hard cap, bounding the map under a flood.
         fn note_rejected(&self, signer: Address) {
-            self.note_rejected_at(signer, Instant::now());
-        }
-
-        fn note_rejected_at(&self, signer: Address, now: Instant) {
             let mut cache = self.cache.write().unwrap();
-            // Renewing an entry doesn't grow the map, so it needs no room.
-            if let Some(at) = cache.rejected.get_mut(&signer) {
-                *at = now;
-                return;
-            }
             if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
-                let sweep_due = cache.last_pruned.is_none_or(|t| {
-                    now.saturating_duration_since(t) >= REJECTED_PRUNE_MIN_INTERVAL
-                });
-                if sweep_due {
-                    cache
-                        .rejected
-                        .retain(|_, t| now.saturating_duration_since(*t) < REJECTED_SIGNER_TTL);
-                    cache.last_pruned = Some(now);
-                }
+                cache
+                    .rejected
+                    .retain(|_, t| t.elapsed() < REJECTED_SIGNER_TTL);
                 if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
-                    crate::metrics::REJECTED_SIGNERS_NOT_CACHED.inc();
-                    if !cache.full_warned {
-                        tracing::warn!(
-                            cap = MAX_REJECTED_SIGNERS,
-                            "rejected-signer cache is full; new rejections are not cached \
-                             until expired entries are cleared"
-                        );
-                        cache.full_warned = true;
-                    }
+                    tracing::warn!(
+                        cap = MAX_REJECTED_SIGNERS,
+                        "rejected-signer cache is full; not caching this rejection"
+                    );
                     return;
                 }
             }
-            if cache.full_warned {
-                tracing::info!("rejected-signer cache has room again");
-                cache.full_warned = false;
-            }
-            cache.rejected.insert(signer, now);
+            cache.rejected.insert(signer, Instant::now());
         }
 
         /// Fetch the whole holder set and swap it into the cache. Single-flighted
@@ -560,96 +528,6 @@ mod subgraph {
                 .await;
             let client = leak_client(&server).await;
             (client, server)
-        }
-
-        /// A source whose subgraph is never queried, for tests that drive the cache directly.
-        async fn idle_source() -> Arc<SubgraphTrustedSigners> {
-            let (client, _server) = client_always(ResponseTemplate::new(500)).await;
-            SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO)
-        }
-
-        /// The `i`th signer `fill_rejected` adds.
-        fn nth_signer(i: u64) -> Address {
-            let mut bytes = [0u8; 20];
-            bytes[12..].copy_from_slice(&i.to_be_bytes());
-            Address::from(bytes)
-        }
-
-        /// Fill the negative cache to its cap with signers rejected at `at`.
-        fn fill_rejected(src: &SubgraphTrustedSigners, at: Instant) {
-            let mut cache = src.cache.write().unwrap();
-            cache
-                .rejected
-                .extend((0..MAX_REJECTED_SIGNERS as u64).map(|i| (nth_signer(i), at)));
-        }
-
-        // Outside the range fill_rejected uses, so neither is already in a full cache.
-        const EARLY: Address = address!("1000000000000000000000000000000000000001");
-        const LATE: Address = address!("1000000000000000000000000000000000000002");
-
-        #[tokio::test]
-        async fn full_rejected_cache_is_swept_at_most_once_a_minute() {
-            let src = idle_source().await;
-            let filled_at = Instant::now();
-            fill_rejected(&src, filled_at);
-            let dropped_before = crate::metrics::REJECTED_SIGNERS_NOT_CACHED.get();
-            // Nothing has expired yet, so this sweep frees nothing.
-            let first = filled_at + REJECTED_SIGNER_TTL - Duration::from_secs(10);
-            src.note_rejected_at(EARLY, first);
-
-            // Every entry has expired by now, but the last sweep was 20 s ago.
-            src.note_rejected_at(LATE, first + Duration::from_secs(20));
-
-            let cache = src.cache.read().unwrap();
-            assert_eq!(cache.rejected.len(), MAX_REJECTED_SIGNERS);
-            assert!(!cache.rejected.contains_key(&LATE));
-            // Other tests share the counter, so it may have risen by more.
-            assert!(crate::metrics::REJECTED_SIGNERS_NOT_CACHED.get() >= dropped_before + 2);
-        }
-
-        #[tokio::test]
-        async fn full_rejected_cache_renews_a_signer_it_already_holds() {
-            let src = idle_source().await;
-            let filled_at = Instant::now();
-            fill_rejected(&src, filled_at);
-            let first = filled_at + REJECTED_SIGNER_TTL - Duration::from_secs(10);
-            src.note_rejected_at(EARLY, first);
-
-            let renewed_at = first + Duration::from_secs(20);
-            src.note_rejected_at(nth_signer(0), renewed_at);
-
-            let cache = src.cache.read().unwrap();
-            assert_eq!(cache.rejected.get(&nth_signer(0)), Some(&renewed_at));
-        }
-
-        #[tokio::test]
-        async fn full_warning_rearms_when_room_frees_up_outside_a_sweep() {
-            let src = idle_source().await;
-            let now = Instant::now();
-            fill_rejected(&src, now);
-            src.note_rejected_at(EARLY, now);
-            assert!(src.cache.read().unwrap().full_warned);
-            // A refused signer granted the role later leaves the map this way.
-            src.cache.write().unwrap().rejected.remove(&nth_signer(0));
-
-            src.note_rejected_at(LATE, now);
-
-            assert!(!src.cache.read().unwrap().full_warned);
-        }
-
-        #[tokio::test]
-        async fn full_rejected_cache_drops_expired_entries_after_a_minute() {
-            let src = idle_source().await;
-            let filled_at = Instant::now();
-            fill_rejected(&src, filled_at);
-            let first = filled_at + REJECTED_SIGNER_TTL - Duration::from_secs(10);
-            src.note_rejected_at(EARLY, first);
-
-            src.note_rejected_at(LATE, first + REJECTED_PRUNE_MIN_INTERVAL);
-
-            let cache = src.cache.read().unwrap();
-            assert_eq!(cache.rejected.len(), 1);
-            assert!(cache.rejected.contains_key(&LATE));
         }
 
         #[tokio::test]

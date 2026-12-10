@@ -35,7 +35,7 @@
 
 ### DIPs
 
-Only 1 of these 5 carries the `indexer_` prefix, so a dashboard or alert selector has to cover both spellings.
+Only 1 of these 4 carries the `indexer_` prefix, so a dashboard or alert selector has to cover both spellings.
 
 | Metric Name                                          | Description                                                                                 | Labels          |
 |------------------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
@@ -43,15 +43,12 @@ Only 1 of these 5 carries the `indexer_` prefix, so a dashboard or alert selecto
 | `dips_proposal_outcomes_total`                       | Incoming DIPs agreement proposals by outcome.                                               | outcome         |
 | `dips_agreement_manager_role_holders`                | Agreement-manager role holders in the last successful subgraph fetch.                       | -               |
 | `dips_agreement_manager_role_last_refresh_timestamp` | Unix time of the last successful agreement-manager role fetch.                              | -               |
-| `dips_rejected_signers_not_cached_total`             | Refused DIPs signers not remembered because the rejected-signer cache was full.             | -               |
 
 `indexer_dips_enabled` goes to 1 once DIPs has started and its gRPC server holds its port. It is 0 when `[dips]` is configured but DIPs failed to start, which includes the port already being in use. If the server stops later while the service keeps running, the gauge drops to 0 and the `DIPs gRPC server stopped` log line gives the reason. When `[dips]` is absent the metric is not exported at all.
 
 The `outcome` label on `dips_proposal_outcomes_total` takes 4 values: `accepted`; `untrusted`, meaning the signer does not hold the agreement-manager role; `transient`, meaning the role list could not be read or the database write failed, so the sender should retry; and `rejected` for any other validation failure. Counting starts after the gRPC argument checks, so a proposal with the wrong envelope version, an empty payload or a payload over 10,000 bytes never appears here.
 
 Both role metrics are worth alerting on. `dips_agreement_manager_role_holders == 0` means no address is authorised to send you proposals, so every proposal is rejected. For the refresh timestamp, alert when `time() - dips_agreement_manager_role_last_refresh_timestamp` exceeds `role_refresh_interval_secs` (default 300) plus `role_failopen_grace_secs` (default 3,600), the point past which the cached role list has expired and all proposals are rejected. Neither metric appears until the first fetch has succeeded, so pair that expression with `absent(dips_agreement_manager_role_last_refresh_timestamp)` to catch a fetch that has never succeeded.
-
-`dips_rejected_signers_not_cached_total` rises only while the list of recently refused signers is full. That takes a flood of proposals from many different signers. Those proposals are still refused, but a repeat sender is checked against the subgraph again instead of being refused from memory.
 
 ---
 
