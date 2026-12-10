@@ -5,8 +5,8 @@ use std::{net::SocketAddr, sync::LazyLock};
 
 use axum::{routing::get, serve, Router};
 use prometheus::{
-    register_counter_vec, register_histogram_vec, register_int_counter_vec, register_int_gauge,
-    CounterVec, HistogramVec, IntCounterVec, IntGauge, TextEncoder,
+    register_counter_vec, register_histogram_vec, register_int_gauge, CounterVec, HistogramVec,
+    IntGauge, TextEncoder,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
@@ -44,16 +44,8 @@ pub static DIPS_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// DIPs requests refused at a request limit, labelled by the `limit` that refused them
-/// (`global`). Counted rather than logged as warnings, so a flood does not also flood the logs.
-pub static DIPS_REQUESTS_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register_int_counter_vec!(
-        "indexer_dips_requests_refused_total",
-        "DIPs requests refused at a request limit, by the limit that refused them",
-        &["limit"]
-    )
-    .unwrap()
-});
+/// Counted in the dips crate, which refuses proposals over the overall limit itself.
+pub use indexer_dips::metrics::DIPS_REQUESTS_REFUSED;
 
 pub fn serve_metrics(host_and_port: SocketAddr) {
     tracing::info!(address = %host_and_port, "Serving prometheus metrics");
