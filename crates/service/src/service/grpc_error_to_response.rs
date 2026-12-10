@@ -122,6 +122,7 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
     }
     Status::internal("DIPs handler internal error")
 }
+
 /// Answers a request the DIPs per-IP limit refused with a gRPC status, which gRPC clients can
 /// read, instead of the limiter's default plain HTTP 429.
 pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body> {
