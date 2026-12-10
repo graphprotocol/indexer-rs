@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Turns failures in the DIPs middleware into gRPC error responses. Tonic needs its routed
-//! service never to fail (`Error = Infallible`), so a wrapper outside the load shedding, timeout
-//! and buffer answers their errors with a status, as does the per-IP limit's refusal handler.
+//! service never to fail (`Error = Infallible`), so a wrapper outside the timeout answers its
+//! errors with a status, as does the per-IP limit's refusal handler.
 
 use std::{
     convert::Infallible,
@@ -16,7 +16,7 @@ use std::{
 use axum::http::{Request, Response};
 use pin_project::pin_project;
 use tonic::Status;
-use tower::{load_shed::error::Overloaded, BoxError, Layer, Service};
+use tower::{BoxError, Layer, Service};
 use tower_governor::errors::GovernorError;
 
 use crate::metrics::DIPS_REQUESTS_REFUSED;
@@ -96,17 +96,11 @@ where
             Poll::Ready(Err(e)) => {
                 let boxed: BoxError = e.into();
                 let status = classify(&*boxed);
-                if caused_by::<Overloaded>(&*boxed) {
-                    // Expected under load, so counted rather than logged as a warning.
-                    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).inc();
-                    tracing::debug!("DIPs request refused at the global request limit");
-                } else {
-                    tracing::warn!(
-                        error = %boxed,
-                        code = ?status.code(),
-                        "DIPs middleware mapped inner error to gRPC status"
-                    );
-                }
+                tracing::warn!(
+                    error = %boxed,
+                    code = ?status.code(),
+                    "DIPs middleware mapped inner error to gRPC status"
+                );
                 Poll::Ready(Ok(status.into_http()))
             }
         }
@@ -124,19 +118,10 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         {
             return Status::deadline_exceeded("request exceeded the DIPs handler timeout");
         }
-        if err.downcast_ref::<Overloaded>().is_some() {
-            return Status::resource_exhausted(
-                "DIPs server is at its overall request limit, retry shortly",
-            );
-        }
-        if err.downcast_ref::<tower::buffer::error::Closed>().is_some() {
-            return Status::unavailable("DIPs handler queue closed");
-        }
         current = err.source();
     }
     Status::internal("DIPs handler internal error")
 }
-
 /// Answers a request the DIPs per-IP limit refused with a gRPC status, which gRPC clients can
 /// read, instead of the limiter's default plain HTTP 429.
 pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body> {
@@ -158,11 +143,6 @@ pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body>
         }
     };
     status.into_http()
-}
-
-/// Whether an error of type `T` is anywhere in the error's chain of causes.
-fn caused_by<T: std::error::Error + 'static>(e: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(e), |err| err.source()).any(|err| err.is::<T>())
 }
 
 #[cfg(test)]

@@ -46,6 +46,10 @@
 //! 10. **Linked files** - Every file the manifest links (schema, mappings,
 //!     ABIs) is retrievable on IPFS, so graph-node can actually deploy it
 //!
+//! A proposal that passes steps 1 to 3 counts toward the overall limit on proposals a second,
+//! shared by every connection. One over it is answered with a `RESOURCE_EXHAUSTED` status, which
+//! the sender retries, and nothing after step 3 runs for it.
+//!
 //! Authorization is decided on the recovered signer, not on the payer address
 //! carried in the proposal. On-chain offer existence is not checked here: the
 //! offer does not exist yet at proposal time, so the contract enforces it when
@@ -225,6 +229,8 @@ pub enum DipsError {
     TrustVerificationUnavailable(String),
     #[error("indexer is at its DIPs agreement capacity ({limit} per 24h)")]
     CapacityExceeded { limit: u64 },
+    #[error("DIPs server is at its overall proposal limit, retry shortly")]
+    ProposalLimitReached,
     // Replay detection (early dedup, before the IPFS fetch).
     #[error("agreement {agreement_id} was already rejected")]
     ReplayRejected { agreement_id: Uuid },
@@ -342,6 +348,7 @@ pub async fn validate_and_create_rca(
         rca_domain,
         trusted_signers,
         max_new_agreements_per_24h,
+        proposal_limiter,
     } = ctx.as_ref();
 
     // Decode SignedRCA
@@ -372,6 +379,12 @@ pub async fn validate_and_create_rca(
     let ends_at: u64 = signed_rca.agreement.endsAt;
     if ends_at < now {
         return Err(DipsError::AgreementExpired { ends_at, now });
+    }
+
+    // Only here, once the proposal is from a trusted sender, for this indexer and still open, so
+    // no other request uses up the limit. Before the store lookup and IPFS, which it protects.
+    if !proposal_limiter.admit() {
+        return Err(DipsError::ProposalLimitReached);
     }
 
     // Derive agreement ID deterministically from the RCA fields
@@ -574,7 +587,7 @@ pub async fn validate_and_create_rca(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
 
@@ -583,7 +596,7 @@ mod test {
         ipfs::{EmptyNetworkIpfsFetcher, FailingIpfsFetcher, MockIpfsFetcher},
         price::PriceCalculator,
         rca_eip712_domain,
-        server::DipsServerContext,
+        server::{DipsServerContext, ProposalLimiter},
         store::{FailingRcaStore, InMemoryRcaStore, LookupFailsStore, RcaStore},
         trusted_signers::{StaticTrustedSigners, TrustedSignerSource},
         AcceptIndexingAgreementMetadata, DipsError, IndexingAgreementTermsV1,
@@ -598,13 +611,13 @@ mod test {
     // Fixed signer and domain for round-tripping RCA signatures in tests. The
     // recovered address equals `test_signer().address()`; the domain must match
     // the one stored in the test context so recovery succeeds.
-    fn test_signer() -> PrivateKeySigner {
+    pub(crate) fn test_signer() -> PrivateKeySigner {
         "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
             .parse()
             .unwrap()
     }
 
-    fn test_rca_domain() -> Eip712Domain {
+    pub(crate) fn test_rca_domain() -> Eip712Domain {
         rca_eip712_domain(1337, Address::repeat_byte(0xCC))
     }
 
@@ -615,6 +628,12 @@ mod test {
     }
 
     fn create_test_context() -> Arc<DipsServerContext> {
+        create_test_context_with(ProposalLimiter::unlimited())
+    }
+
+    pub(crate) fn create_test_context_with(
+        proposal_limiter: Arc<ProposalLimiter>,
+    ) -> Arc<DipsServerContext> {
         Arc::new(DipsServerContext {
             rca_store: Arc::new(InMemoryRcaStore::default()),
             ipfs_fetcher: Arc::new(MockIpfsFetcher::default()),
@@ -628,6 +647,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter,
         })
     }
 
@@ -655,6 +675,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: Arc::new(StaticTrustedSigners::default()),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
         let rca_bytes = rca_to_wire_bytes(rca);
 
@@ -666,13 +687,13 @@ mod test {
     /// Sign an RCA with the fixed test key over the test domain and ABI-encode
     /// the wrapper, producing the wire bytes `validate_and_create_rca` decodes
     /// and recovers the signer from.
-    fn rca_to_wire_bytes(rca: RecurringCollectionAgreement) -> Vec<u8> {
+    pub(crate) fn rca_to_wire_bytes(rca: RecurringCollectionAgreement) -> Vec<u8> {
         rca.sign(&test_rca_domain(), test_signer())
             .expect("signing test RCA")
             .abi_encode()
     }
 
-    fn create_test_rca(
+    pub(crate) fn create_test_rca(
         payer: Address,
         service_provider: Address,
         tokens_per_second: U256,
@@ -704,6 +725,105 @@ mod test {
             nonce: U256::from(1),
             metadata: metadata.abi_encode().into(),
         }
+    }
+
+    /// A limit of 1 proposal that does not refill while a test runs.
+    pub(crate) fn one_proposal() -> Arc<ProposalLimiter> {
+        Arc::new(ProposalLimiter::new(governor::Quota::per_hour(
+            std::num::NonZeroU32::MIN,
+        )))
+    }
+
+    fn test_rca_with_nonce(service_provider: Address, nonce: u64) -> RecurringCollectionAgreement {
+        let mut rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        rca.nonce = U256::from(nonce);
+        rca
+    }
+
+    /// Past the overall limit a proposal is refused before any database or IPFS work.
+    #[tokio::test]
+    async fn test_validate_and_create_rca_over_the_overall_limit_refused() {
+        // Arrange
+        let service_provider = Address::repeat_byte(0x11);
+        let ctx = create_test_context_with(one_proposal());
+        let first = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 1));
+        let second = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 2));
+
+        // Act
+        let accepted = super::validate_and_create_rca(ctx.clone(), &service_provider, first).await;
+        let refused = super::validate_and_create_rca(ctx, &service_provider, second).await;
+
+        // Assert
+        assert!(accepted.is_ok(), "got: {accepted:?}");
+        assert!(
+            matches!(refused, Err(DipsError::ProposalLimitReached)),
+            "got: {refused:?}"
+        );
+    }
+
+    /// Only a proposal from a trusted sender, addressed to this indexer and still open, uses the
+    /// overall limit, so no other request can use up the trusted sender's share.
+    #[tokio::test]
+    async fn test_validate_and_create_rca_only_trusted_proposals_use_the_overall_limit() {
+        // Arrange
+        let service_provider = Address::repeat_byte(0x11);
+        let ctx = create_test_context_with(one_proposal());
+        let untrusted = test_rca_with_nonce(service_provider, 1)
+            .sign(&test_rca_domain(), PrivateKeySigner::random())
+            .unwrap()
+            .abi_encode();
+        let mut unreadable = test_rca_with_nonce(service_provider, 2)
+            .sign(&test_rca_domain(), test_signer())
+            .unwrap();
+        unreadable.signature = vec![0xAB; 10].into();
+        let mut for_another_indexer = test_rca_with_nonce(service_provider, 3);
+        for_another_indexer.serviceProvider = Address::repeat_byte(0x22);
+        let mut expired = test_rca_with_nonce(service_provider, 4);
+        expired.deadline = 1;
+        let refused_first = [
+            untrusted,
+            unreadable.abi_encode(),
+            rca_to_wire_bytes(for_another_indexer),
+            rca_to_wire_bytes(expired),
+        ];
+
+        // Act
+        let mut errors = Vec::new();
+        for proposal in refused_first {
+            errors.push(
+                super::validate_and_create_rca(ctx.clone(), &service_provider, proposal).await,
+            );
+        }
+        let trusted = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 5));
+        let accepted = super::validate_and_create_rca(ctx, &service_provider, trusted).await;
+
+        // Assert
+        assert!(
+            matches!(errors[0], Err(DipsError::SenderNotTrusted { .. })),
+            "got: {:?}",
+            errors[0]
+        );
+        assert!(
+            matches!(errors[1], Err(DipsError::InvalidSignature(_))),
+            "got: {:?}",
+            errors[1]
+        );
+        assert!(
+            matches!(errors[2], Err(DipsError::UnexpectedServiceProvider { .. })),
+            "got: {:?}",
+            errors[2]
+        );
+        assert!(
+            matches!(errors[3], Err(DipsError::DeadlineExpired { .. })),
+            "got: {:?}",
+            errors[3]
+        );
+        assert!(accepted.is_ok(), "got: {accepted:?}");
     }
 
     #[test]
@@ -1009,6 +1129,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1185,6 +1306,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1225,6 +1347,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1264,6 +1387,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1297,6 +1421,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1334,6 +1459,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1371,6 +1497,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1500,6 +1627,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         })
     }
 
@@ -1680,6 +1808,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         // Act
@@ -1719,6 +1848,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: Some(1),
+            proposal_limiter: ProposalLimiter::unlimited(),
         });
 
         // Act
@@ -1743,6 +1873,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: max,
+            proposal_limiter: ProposalLimiter::unlimited(),
         })
     }
 

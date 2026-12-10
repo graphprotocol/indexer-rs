@@ -6,7 +6,10 @@
 
 use std::sync::LazyLock;
 
-use prometheus::{register_counter_vec, register_int_gauge, CounterVec, IntGauge};
+use prometheus::{
+    register_counter_vec, register_int_counter_vec, register_int_gauge, CounterVec, IntCounterVec,
+    IntGauge,
+};
 
 /// Incoming agreement proposals by outcome: `accepted`, `untrusted` (signer is
 /// not a role holder), `transient` (couldn't verify, so the sender should retry), or
@@ -35,6 +38,17 @@ pub static ROLE_LAST_REFRESH_TIMESTAMP: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "dips_agreement_manager_role_last_refresh_timestamp",
         "Unix time of the last successful agreement-manager role fetch"
+    )
+    .unwrap()
+});
+
+/// DIPs requests refused at a request limit, labelled by the `limit` that refused them (`global`
+/// or `per_ip`). Counted rather than logged as warnings, so a flood does not also flood the logs.
+pub static DIPS_REQUESTS_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "indexer_dips_requests_refused_total",
+        "DIPs requests refused at a request limit, by the limit that refused them",
+        &["limit"]
     )
     .unwrap()
 });

@@ -4408,6 +4408,7 @@ dependencies = [
  "bytes",
  "derivative",
  "futures",
+ "governor",
  "graph-networks-registry",
  "indexer-monitor",
  "indexer-query",
