@@ -6,10 +6,7 @@
 
 use std::sync::LazyLock;
 
-use prometheus::{
-    register_counter_vec, register_int_counter, register_int_gauge, CounterVec, IntCounter,
-    IntGauge,
-};
+use prometheus::{register_counter_vec, register_int_gauge, CounterVec, IntGauge};
 
 /// Incoming agreement proposals by outcome: `accepted`, `untrusted` (signer is
 /// not a role holder), `transient` (couldn't verify, so the sender should retry), or
@@ -28,16 +25,6 @@ pub static ROLE_SET_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "dips_agreement_manager_role_holders",
         "Agreement-manager role holders in the last successful subgraph fetch"
-    )
-    .unwrap()
-});
-
-/// Refused signers not remembered because the rejected-signer cache was full. It
-/// only rises during a flood of proposals from many different signers.
-pub static REJECTED_SIGNERS_NOT_CACHED: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!(
-        "dips_rejected_signers_not_cached_total",
-        "Refused DIPs signers not remembered because the rejected-signer cache was full"
     )
     .unwrap()
 });
