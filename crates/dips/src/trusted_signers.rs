@@ -14,8 +14,8 @@ use crate::DipsError;
 #[async_trait]
 pub trait TrustedSignerSource: std::fmt::Debug + Send + Sync {
     /// Confirm `signer` may send agreement proposals. `Ok` = trusted;
-    /// `SenderNotTrusted` = definitively not a role holder; any other error means
-    /// the check failed and the caller should treat it as transient and retry.
+    /// `SenderNotTrusted` = not a role holder as of the last successful read; any other
+    /// error means the check failed and the caller should treat it as transient and retry.
     async fn verify_trusted(&self, signer: Address) -> Result<(), DipsError>;
 }
 
@@ -65,6 +65,8 @@ mod subgraph {
         holders: HashSet<Address>,
         /// When the holder set was last fetched successfully.
         last_success: Option<Instant>,
+        /// Whether the latest fetch failed, so a grant since `last_success` may be missing.
+        last_fetch_failed: bool,
     }
 
     /// Caches the AGREEMENT_MANAGER_ROLE holder set, refreshed on a timer only, so no
@@ -214,11 +216,15 @@ mod subgraph {
                     let mut cache = self.cache.write().unwrap();
                     cache.holders = holders;
                     cache.last_success = Some(Instant::now());
+                    cache.last_fetch_failed = false;
                     crate::metrics::ROLE_SET_SIZE.set(cache.holders.len() as i64);
                     crate::metrics::ROLE_LAST_REFRESH_TIMESTAMP.set(now_unix);
                     Ok(())
                 }
-                Err(e) => Err(DipsError::TrustVerificationUnavailable(e.to_string())),
+                Err(e) => {
+                    self.cache.write().unwrap().last_fetch_failed = true;
+                    Err(DipsError::TrustVerificationUnavailable(e.to_string()))
+                }
             }
         }
 
@@ -318,10 +324,22 @@ mod subgraph {
                     "no agreement-manager role set fetched within the fail-open window".to_string(),
                 ));
             }
-            if cache.holders.contains(&signer) {
-                Ok(())
-            } else {
-                Err(DipsError::SenderNotTrusted { signer })
+            match (cache.holders.contains(&signer), cache.last_fetch_failed) {
+                (true, false) => Ok(()),
+                (true, true) => {
+                    tracing::warn!(
+                        %signer,
+                        "agreement-manager role refresh is failing; admitting known \
+                         signer from cached set within fail-open window"
+                    );
+                    Ok(())
+                }
+                (false, false) => Err(DipsError::SenderNotTrusted { signer }),
+                (false, true) => Err(DipsError::TrustVerificationUnavailable(
+                    "agreement-manager role set could not be re-read, and the signer is not \
+                     in the last good copy"
+                        .to_string(),
+                )),
             }
         }
     }
@@ -582,9 +600,10 @@ mod subgraph {
                 src.verify_trusted(HOLDER).await.is_ok(),
                 "a known holder is admitted from cache while the subgraph is down"
             );
+            // A grant since the last good read may be missing, so this is "retry later".
             assert!(matches!(
                 src.verify_trusted(STRANGER).await,
-                Err(DipsError::SenderNotTrusted { .. })
+                Err(DipsError::TrustVerificationUnavailable(_))
             ));
         }
 

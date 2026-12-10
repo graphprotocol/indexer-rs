@@ -28,9 +28,11 @@
 //! address, which must hold the agreement-manager role. Authorization is never
 //! decided on the `payer` address carried inside the proposal. That check runs
 //! before anything in the agreement is validated, and any other address is
-//! rejected with `RejectReason::SenderNotTrusted`. If the role set itself cannot
-//! be read, the proposal is rejected with `RejectReason::IndexerUnavailable`
-//! instead, telling the sender to retry rather than to try another indexer.
+//! rejected with `RejectReason::SenderNotTrusted`. The role set is re-read on a
+//! timer. If no recent read succeeded, or the latest one failed and the signer is
+//! not in the last good copy, the proposal is rejected with
+//! `RejectReason::IndexerUnavailable` instead, telling the sender to retry rather
+//! than to try another indexer.
 //!
 //! # Response Behavior
 //!
