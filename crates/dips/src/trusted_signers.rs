@@ -130,16 +130,25 @@ mod subgraph {
         ) -> Arc<Self> {
             let this = Self::new(subgraph, refresh_interval + failopen_grace, max_chain_lag);
 
-            if let Err(e) = this.refresh().await {
-                tracing::warn!(
-                    error = %e,
-                    "initial agreement-manager role fetch failed; DIPs proposals \
-                     will be rejected as transient until it succeeds"
-                );
-            }
+            let seeded = match this.refresh().await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "initial agreement-manager role fetch failed; DIPs proposals \
+                         will be rejected as transient until it succeeds"
+                    );
+                    false
+                }
+            };
 
             let bg = this.clone();
             tokio::spawn(async move {
+                // Proposals are only checked against a fetched set, so don't leave a
+                // failed first fetch until the first scheduled refresh.
+                if !seeded {
+                    bg.refresh_with_retry().await;
+                }
                 let mut tick = tokio::time::interval(refresh_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await; // the immediate first tick; already seeded above
@@ -626,6 +635,44 @@ mod subgraph {
                 1,
                 "only the explicit refresh may query the subgraph"
             );
+        }
+
+        #[tokio::test]
+        async fn failed_first_fetch_is_retried_without_waiting_for_the_interval() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
+                )
+                .mount(&server)
+                .await;
+            let client = leak_client(&server).await;
+            // An hour between scheduled refreshes, so only a prompt retry can pass in time.
+            let src = SubgraphTrustedSigners::spawn(
+                client,
+                Duration::from_secs(3600),
+                Duration::from_secs(60),
+                Duration::ZERO,
+            )
+            .await;
+            assert!(matches!(
+                src.verify_trusted(HOLDER).await,
+                Err(DipsError::TrustVerificationUnavailable(_))
+            ));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while src.verify_trusted(HOLDER).await.is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the failed first fetch was not retried"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
 
         #[tokio::test]
