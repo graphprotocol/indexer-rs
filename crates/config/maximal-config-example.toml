@@ -191,8 +191,8 @@ max_receipts_per_request = 10000
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"
 
 # DIPs (Direct Indexing Payments). Each proposal's recovered EIP-712 signer is checked against
-# the on-chain agreement-manager role set, read off the indexing-payments subgraph at proposal
-# time, not the payer and not on-chain at acceptance. Prices below are GRT, not wei.
+# the on-chain agreement-manager role set, re-read from the indexing-payments subgraph on a timer,
+# not the payer and not on-chain at acceptance. Prices below are GRT, not wei.
 
 # To enable DIPs you must set: recurring_collector, [subgraphs.indexing_payments] (query_url +
 # syncing_interval_secs), and at least one supported_networks entry with a matching price under
