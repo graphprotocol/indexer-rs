@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turns errors from the DIPs middleware (load shedding, the timeout, the buffer) into gRPC
+//! Turns errors from the DIPs middleware (the timeout, the per-IP limit) into gRPC
 //! error responses. Tonic needs its routed service never to fail (`Error = Infallible`), so this
 //! wrapper sits outside those layers and answers each error with a status instead.
 
@@ -16,9 +16,7 @@ use std::{
 use axum::http::{Request, Response};
 use pin_project::pin_project;
 use tonic::Status;
-use tower::{load_shed::error::Overloaded, BoxError, Layer, Service};
-
-use crate::metrics::DIPS_REQUESTS_REFUSED;
+use tower::{BoxError, Layer, Service};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GrpcErrorToResponseLayer;
@@ -95,17 +93,11 @@ where
             Poll::Ready(Err(e)) => {
                 let boxed: BoxError = e.into();
                 let status = classify(&*boxed);
-                if caused_by::<Overloaded>(&*boxed) {
-                    // Expected under load, so counted rather than logged as a warning.
-                    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]).inc();
-                    tracing::debug!("DIPs request refused at the global request limit");
-                } else {
-                    tracing::warn!(
-                        error = %boxed,
-                        code = ?status.code(),
-                        "DIPs middleware mapped inner error to gRPC status"
-                    );
-                }
+                tracing::warn!(
+                    error = %boxed,
+                    code = ?status.code(),
+                    "DIPs middleware mapped inner error to gRPC status"
+                );
                 Poll::Ready(Ok(status.into_http()))
             }
         }
@@ -129,20 +121,7 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         {
             return Status::resource_exhausted("per-IP rate limit exceeded");
         }
-        if err.downcast_ref::<Overloaded>().is_some() {
-            return Status::resource_exhausted(
-                "DIPs server is at its overall request limit, retry shortly",
-            );
-        }
-        if err.downcast_ref::<tower::buffer::error::Closed>().is_some() {
-            return Status::unavailable("DIPs handler queue closed");
-        }
         current = err.source();
     }
     Status::internal("DIPs handler internal error")
-}
-
-/// Whether an error of type `T` is anywhere in the error's chain of causes.
-fn caused_by<T: std::error::Error + 'static>(e: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(e), |err| err.source()).any(|err| err.is::<T>())
 }
