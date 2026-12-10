@@ -521,6 +521,7 @@ mod subgraph {
                 .mount(&server)
                 .await;
             tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(src.refresh().await.is_err());
 
             assert!(
                 matches!(
@@ -677,7 +678,7 @@ mod subgraph {
                 .mount(&server)
                 .await;
             let client = leak_client(&server).await;
-            // An hour between scheduled refreshes, so only a prompt retry can pass in time.
+            // 1 hour between scheduled refreshes, so only a prompt retry can pass in time.
             let src = SubgraphTrustedSigners::spawn(
                 client,
                 Duration::from_secs(3600),
