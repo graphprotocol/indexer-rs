@@ -41,7 +41,7 @@ pub use subgraph::SubgraphTrustedSigners;
 #[cfg(feature = "db")]
 mod subgraph {
     use std::{
-        collections::{HashMap, HashSet},
+        collections::HashSet,
         sync::{Arc, RwLock},
         time::Duration,
     };
@@ -50,7 +50,7 @@ mod subgraph {
     use indexer_monitor::SubgraphClient;
     use indexer_query::agreement_manager_roles::{self, AgreementManagerRolesQuery};
     use thegraph_core::alloy::primitives::{keccak256, Address};
-    use tokio::{sync::Mutex, time::Instant};
+    use tokio::time::Instant;
 
     use super::TrustedSignerSource;
     use crate::DipsError;
@@ -60,44 +60,19 @@ mod subgraph {
     /// silently truncated.
     const ROLE_PAGE_SIZE: i64 = 1000;
 
-    /// After a failed on-demand fetch, don't re-hit the subgraph again for this
-    /// long, so a burst of unknown signers can't turn into a fetch storm.
-    const REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
-
-    /// Don't refetch the holder set on demand more than once per this interval: a
-    /// recent successful fetch is authoritative, so a burst of distinct unknown
-    /// signers is answered from it instead of triggering one refetch each.
-    const ON_DEMAND_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
-
-    /// How long a "not a role holder" answer is reused from memory before that
-    /// signer is re-checked. Caps how often a repeated unknown signer drives a
-    /// fetch, and bounds how long a later-granted signer waits to be recognised.
-    const REJECTED_SIGNER_TTL: Duration = Duration::from_secs(3600);
-
-    /// Hard cap on the negative cache so a flood of distinct unknown signers
-    /// can't grow it without bound.
-    const MAX_REJECTED_SIGNERS: usize = 100_000;
-
     #[derive(Default)]
     struct RoleCache {
         holders: HashSet<Address>,
         /// When the holder set was last fetched successfully.
         last_success: Option<Instant>,
-        /// When a fetch most recently failed (for debouncing retries).
-        last_failed_attempt: Option<Instant>,
-        /// Signers recently confirmed *not* to hold the role, with the time of
-        /// that confirmation. A repeat of the same signer is rejected from here
-        /// until [`REJECTED_SIGNER_TTL`] passes; bounded by [`MAX_REJECTED_SIGNERS`].
-        rejected: HashMap<Address, Instant>,
     }
 
-    /// Caches the AGREEMENT_MANAGER_ROLE holder set, refreshing on a timer and on
-    /// demand for unknown signers. A cache hit within the bounded window is
-    /// answered from memory (fail-open through outages); past it, fails closed.
+    /// Caches the AGREEMENT_MANAGER_ROLE holder set, refreshed on a timer only, so no
+    /// sender can make the service query the subgraph. A newly granted signer is trusted
+    /// from the next refresh. Through an outage the set is used for a bounded window.
     pub struct SubgraphTrustedSigners {
         subgraph: &'static SubgraphClient,
         cache: Arc<RwLock<RoleCache>>,
-        refresh_lock: Arc<Mutex<()>>,
         /// Oldest a successful fetch may be before a cache hit stops being
         /// trusted: the bounded fail-open window. Set to the refresh interval
         /// plus a grace period so a healthy deploy never trips it.
@@ -138,7 +113,6 @@ mod subgraph {
             Arc::new(Self {
                 subgraph,
                 cache: Arc::new(RwLock::new(RoleCache::default())),
-                refresh_lock: Arc::new(Mutex::new(())),
                 max_stale,
                 max_chain_lag,
                 page_size,
@@ -182,7 +156,6 @@ mod subgraph {
         /// backoff rather than waiting a whole refresh interval. A brief subgraph
         /// blip self-heals in seconds, so the fail-open window keeps its meaning.
         async fn refresh_with_retry(&self) {
-            // Backoffs sit above REFRESH_DEBOUNCE so each retry actually re-fetches.
             const BACKOFFS: [Duration; 4] = [
                 Duration::from_secs(10),
                 Duration::from_secs(30),
@@ -219,50 +192,10 @@ mod subgraph {
             last_success.is_some_and(|t| t.elapsed() < self.max_stale)
         }
 
-        /// Record a definitive "not a role holder" so a repeat of the same signer
-        /// is answered from memory until it ages out. Prunes expired entries and
-        /// refuses to grow past a hard cap, bounding the map under a flood.
-        fn note_rejected(&self, signer: Address) {
-            let mut cache = self.cache.write().unwrap();
-            if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
-                cache
-                    .rejected
-                    .retain(|_, t| t.elapsed() < REJECTED_SIGNER_TTL);
-                if cache.rejected.len() >= MAX_REJECTED_SIGNERS {
-                    tracing::warn!(
-                        cap = MAX_REJECTED_SIGNERS,
-                        "rejected-signer cache is full; not caching this rejection"
-                    );
-                    return;
-                }
-            }
-            cache.rejected.insert(signer, Instant::now());
-        }
-
-        /// Fetch the whole holder set and swap it into the cache. Single-flighted
-        /// (concurrent callers coalesce onto one fetch) and debounced after a
-        /// failure so an outage doesn't trigger a fetch per request.
+        /// Fetch the whole holder set and swap it into the cache. A failed fetch
+        /// leaves the last good set in place. Only startup and the refresh task
+        /// call this, one after the other, so fetches never overlap.
         async fn refresh(&self) -> Result<(), DipsError> {
-            let started = Instant::now();
-            let _guard = self.refresh_lock.lock().await;
-
-            {
-                let cache = self.cache.read().unwrap();
-                // A concurrent refresh already succeeded after we started waiting.
-                if cache.last_success.is_some_and(|t| t >= started) {
-                    return Ok(());
-                }
-                // We failed very recently; don't hammer the subgraph.
-                if cache
-                    .last_failed_attempt
-                    .is_some_and(|t| t.elapsed() < REFRESH_DEBOUNCE)
-                {
-                    return Err(DipsError::TrustVerificationUnavailable(
-                        "agreement-manager role subgraph was unreachable moments ago".to_string(),
-                    ));
-                }
-            }
-
             match self.fetch_holders().await {
                 Ok(holders) => {
                     let now_unix = std::time::SystemTime::now()
@@ -272,15 +205,11 @@ mod subgraph {
                     let mut cache = self.cache.write().unwrap();
                     cache.holders = holders;
                     cache.last_success = Some(Instant::now());
-                    cache.last_failed_attempt = None;
                     crate::metrics::ROLE_SET_SIZE.set(cache.holders.len() as i64);
                     crate::metrics::ROLE_LAST_REFRESH_TIMESTAMP.set(now_unix);
                     Ok(())
                 }
-                Err(e) => {
-                    self.cache.write().unwrap().last_failed_attempt = Some(Instant::now());
-                    Err(DipsError::TrustVerificationUnavailable(e.to_string()))
-                }
+                Err(e) => Err(DipsError::TrustVerificationUnavailable(e.to_string())),
             }
         }
 
@@ -369,92 +298,21 @@ mod subgraph {
         }
     }
 
-    /// What `verify_trusted` should do once it holds the freshest cache state.
-    /// Pulled out as a pure function so every branch (including the fail-open
-    /// admit, which otherwise only fires on a rare race) is unit-testable.
-    enum Decision {
-        Trusted,
-        Untrusted,
-        FailOpen,
-        Transient(DipsError),
-    }
-
-    /// Decide from a refresh result plus the post-refresh cache state: `present`
-    /// is whether the signer is in the holder set, `fresh` whether that set is
-    /// still inside the fail-open window.
-    fn decide(refreshed: Result<(), DipsError>, present: bool, fresh: bool) -> Decision {
-        match refreshed {
-            Ok(()) if present => Decision::Trusted,
-            Ok(()) => Decision::Untrusted,
-            Err(_) if present && fresh => Decision::FailOpen,
-            Err(transient) => Decision::Transient(transient),
-        }
-    }
-
     #[async_trait]
     impl TrustedSignerSource for SubgraphTrustedSigners {
         async fn verify_trusted(&self, signer: Address) -> Result<(), DipsError> {
-            // Fast path, answered from memory: a known holder inside the window
-            // passes; a signer recently confirmed *not* a holder is rejected, so a
-            // repeated unknown signer can't drive a fetch until its entry ages out.
-            {
-                let cache = self.cache.read().unwrap();
-                if cache.holders.contains(&signer) && self.is_fresh(cache.last_success) {
-                    return Ok(());
-                }
-                if cache
-                    .rejected
-                    .get(&signer)
-                    .is_some_and(|t| t.elapsed() < REJECTED_SIGNER_TTL)
-                {
-                    return Err(DipsError::SenderNotTrusted { signer });
-                }
+            let cache = self.cache.read().unwrap();
+            // Never fetched, or the last good fetch is past the fail-open window:
+            // answer "retry later" rather than refuse, since this isn't a real "no".
+            if !self.is_fresh(cache.last_success) {
+                return Err(DipsError::TrustVerificationUnavailable(
+                    "no agreement-manager role set fetched within the fail-open window".to_string(),
+                ));
             }
-
-            // A new or stale-cache signer: refresh on demand to catch a just-granted
-            // manager, but skip the refetch when the last success is recent and still
-            // fresh; that bounds a distinct-unknown-signer flood to one fetch per window.
-            let recently_refreshed = {
-                let cache = self.cache.read().unwrap();
-                cache.last_success.is_some_and(|t| {
-                    t.elapsed() < ON_DEMAND_REFRESH_MIN_INTERVAL && self.is_fresh(Some(t))
-                })
-            };
-            let refreshed = if recently_refreshed {
+            if cache.holders.contains(&signer) {
                 Ok(())
             } else {
-                self.refresh().await
-            };
-
-            let (present, fresh) = {
-                let cache = self.cache.read().unwrap();
-                (
-                    cache.holders.contains(&signer),
-                    self.is_fresh(cache.last_success),
-                )
-            };
-
-            match decide(refreshed, present, fresh) {
-                // A newly-granted signer clears any stale negative entry.
-                Decision::Trusted => {
-                    self.cache.write().unwrap().rejected.remove(&signer);
-                    Ok(())
-                }
-                Decision::Untrusted => {
-                    self.note_rejected(signer);
-                    Err(DipsError::SenderNotTrusted { signer })
-                }
-                Decision::FailOpen => {
-                    tracing::warn!(
-                        %signer,
-                        "agreement-manager role refresh failed; admitting known \
-                         signer from cached set within fail-open window"
-                    );
-                    Ok(())
-                }
-                // Couldn't verify and can't fail open; report transient and record
-                // no negative entry, since this isn't a definitive "no".
-                Decision::Transient(e) => Err(e),
+                Err(DipsError::SenderNotTrusted { signer })
             }
         }
     }
@@ -548,8 +406,8 @@ mod subgraph {
                 ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
             )
             .await;
-            // Cold cache: the verify triggers an on-demand refresh, then rejects.
             let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            src.refresh().await.unwrap();
 
             assert!(matches!(
                 src.verify_trusted(STRANGER).await,
@@ -564,6 +422,7 @@ mod subgraph {
             )
             .await;
             let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            src.refresh().await.unwrap();
 
             assert!(matches!(
                 src.verify_trusted(HOLDER).await,
@@ -575,6 +434,7 @@ mod subgraph {
         async fn unreachable_subgraph_is_transient() {
             let (client, _server) = client_always(ResponseTemplate::new(500)).await;
             let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            assert!(src.refresh().await.is_err());
 
             assert!(matches!(
                 src.verify_trusted(HOLDER).await,
@@ -593,6 +453,7 @@ mod subgraph {
                 Duration::from_secs(60),
                 Duration::from_secs(60),
             );
+            assert!(src.refresh().await.is_err());
 
             assert!(matches!(
                 src.verify_trusted(HOLDER).await,
@@ -689,86 +550,6 @@ mod subgraph {
         }
 
         #[tokio::test]
-        async fn repeat_unknown_signer_is_not_refetched() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
-                )
-                .mount(&server)
-                .await;
-            let client = leak_client(&server).await;
-            let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
-
-            // First lookup: cold cache, one on-demand fetch, definitive reject.
-            assert!(matches!(
-                src.verify_trusted(STRANGER).await,
-                Err(DipsError::SenderNotTrusted { .. })
-            ));
-            // Second lookup of the same signer: served from the negative cache.
-            assert!(matches!(
-                src.verify_trusted(STRANGER).await,
-                Err(DipsError::SenderNotTrusted { .. })
-            ));
-
-            let posts = server.received_requests().await.unwrap().len();
-            assert_eq!(posts, 1, "a repeat of a known-bad signer must not re-query");
-        }
-
-        #[tokio::test]
-        async fn concurrent_unknown_signers_coalesce_one_fetch() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(holders_body(&[HOLDER], now_secs()))
-                        .set_delay(Duration::from_millis(200)),
-                )
-                .mount(&server)
-                .await;
-            let client = leak_client(&server).await;
-            let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
-
-            // Two distinct unknown signers arriving together coalesce onto one
-            // fetch via the single-flight refresh lock.
-            let a = address!("00000000000000000000000000000000000000aa");
-            let b = address!("00000000000000000000000000000000000000bb");
-            let (ra, rb) = tokio::join!(src.verify_trusted(a), src.verify_trusted(b));
-            assert!(matches!(ra, Err(DipsError::SenderNotTrusted { .. })));
-            assert!(matches!(rb, Err(DipsError::SenderNotTrusted { .. })));
-
-            let posts = server.received_requests().await.unwrap().len();
-            assert_eq!(
-                posts, 1,
-                "concurrent unknown signers should share a single fetch"
-            );
-        }
-
-        #[test]
-        fn decide_truth_table() {
-            let err = || DipsError::TrustVerificationUnavailable("down".to_string());
-
-            assert!(matches!(decide(Ok(()), true, true), Decision::Trusted));
-            // A successful fetch is authoritative, so presence alone admits.
-            assert!(matches!(decide(Ok(()), true, false), Decision::Trusted));
-            assert!(matches!(decide(Ok(()), false, true), Decision::Untrusted));
-            // The fail-open admit: refresh failed but a known holder is still fresh.
-            assert!(matches!(decide(Err(err()), true, true), Decision::FailOpen));
-            assert!(matches!(
-                decide(Err(err()), true, false),
-                Decision::Transient(_)
-            ));
-            assert!(matches!(
-                decide(Err(err()), false, true),
-                Decision::Transient(_)
-            ));
-            assert!(matches!(
-                decide(Err(err()), false, false),
-                Decision::Transient(_)
-            ));
-        }
-
-        #[tokio::test]
         async fn known_holder_served_from_cache_during_outage() {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -781,16 +562,21 @@ mod subgraph {
             let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
             src.refresh().await.unwrap();
 
-            // The subgraph goes down; within the window a known holder still passes.
+            // The subgraph goes down; within the window the last good set still answers.
             server.reset().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(500))
                 .mount(&server)
                 .await;
+            assert!(src.refresh().await.is_err());
             assert!(
                 src.verify_trusted(HOLDER).await.is_ok(),
                 "a known holder is admitted from cache while the subgraph is down"
             );
+            assert!(matches!(
+                src.verify_trusted(STRANGER).await,
+                Err(DipsError::SenderNotTrusted { .. })
+            ));
         }
 
         #[tokio::test]
@@ -806,11 +592,12 @@ mod subgraph {
                 Duration::from_secs(60),
                 Duration::from_secs(1800),
             );
+            src.refresh().await.unwrap();
             assert!(src.verify_trusted(HOLDER).await.is_ok());
         }
 
         #[tokio::test]
-        async fn on_demand_refetch_is_rate_limited() {
+        async fn unknown_signers_never_query_the_subgraph() {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(
@@ -819,43 +606,56 @@ mod subgraph {
                 .mount(&server)
                 .await;
             let client = leak_client(&server).await;
-            // Window far larger than the 5s min-interval so the freshness gate never
-            // trips here; lag check off.
             let src =
                 SubgraphTrustedSigners::new(client, Duration::from_secs(3600), Duration::ZERO);
-
-            // Freeze time so the on-demand min-interval is exercised deterministically.
+            src.refresh().await.unwrap();
             tokio::time::pause();
 
-            // First unknown signer: cold cache, one real fetch, then rejected.
-            assert!(matches!(
-                src.verify_trusted(Address::repeat_byte(0xa0)).await,
-                Err(DipsError::SenderNotTrusted { .. })
-            ));
-            // More distinct unknowns inside the window: answered from the recent fetch.
-            for b in [0xa1u8, 0xa2, 0xa3] {
+            // Distinct unknown signers spread over minutes, and a repeat of 1 of them, are
+            // all refused from the fetched list.
+            for b in [0xa0u8, 0xa1, 0xa2, 0xa0] {
+                tokio::time::advance(Duration::from_secs(60)).await;
                 assert!(matches!(
                     src.verify_trusted(Address::repeat_byte(b)).await,
                     Err(DipsError::SenderNotTrusted { .. })
                 ));
             }
+
             assert_eq!(
                 server.received_requests().await.unwrap().len(),
                 1,
-                "distinct unknown signers within the window must share one fetch"
+                "only the explicit refresh may query the subgraph"
             );
+        }
 
-            // Past the window, the next unknown signer triggers exactly one more fetch.
-            tokio::time::advance(Duration::from_secs(6)).await;
+        #[tokio::test]
+        async fn granted_signer_is_trusted_from_the_next_refresh() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(holders_body(&[HOLDER], now_secs())),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(holders_body(&[HOLDER, STRANGER], now_secs())),
+                )
+                .mount(&server)
+                .await;
+            let client = leak_client(&server).await;
+            let src = SubgraphTrustedSigners::new(client, Duration::from_secs(60), Duration::ZERO);
+            src.refresh().await.unwrap();
             assert!(matches!(
-                src.verify_trusted(Address::repeat_byte(0xa4)).await,
+                src.verify_trusted(STRANGER).await,
                 Err(DipsError::SenderNotTrusted { .. })
             ));
-            assert_eq!(
-                server.received_requests().await.unwrap().len(),
-                2,
-                "an unknown signer past the window triggers one more fetch"
-            );
+
+            src.refresh().await.unwrap();
+
+            assert!(src.verify_trusted(STRANGER).await.is_ok());
         }
     }
 }

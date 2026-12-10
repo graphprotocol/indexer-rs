@@ -242,8 +242,8 @@ min_grt_per_billion_entities_per_30_days = "200"  # entity-based component (glob
 recurring_collector = "0xcccccccccccccccccccccccccccccccccccccccc"
 
 # How often (seconds) to re-read who may send you agreements from the indexing-payments subgraph.
-# A revoked sender is accepted until then. A new sender is usually accepted at once, or else from
-# the next re-read. Each re-read is 1 small query. Must be > 0. Default 300 (5 minutes).
+# A newly granted or revoked sender takes effect at the first re-read after the subgraph has
+# indexed the change. Each re-read is 1 small query. Must be > 0. Default 300 (5 minutes).
 role_refresh_interval_secs = 300
 # Subgraph outage: senders on the last good list stay accepted for role_refresh_interval_secs plus
 # this many seconds after the last good read, 65 minutes by default. New senders are not accepted.
