@@ -533,7 +533,7 @@ async fn start_dips_server(
         // The overall limit is checked in the handler, once a proposal is known to be trusted.
         .layer(per_ip_layer)
         // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
-        // tonic's body, so convert it before the rate-limit layers. tonic serves any http_body.
+        // tonic's body, so convert it before the per-IP limit layer. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
@@ -698,8 +698,8 @@ mod tests {
         assert_eq!(counted, refused as u64, "every refusal should be counted");
     }
 
-    /// The middleware leaves the overall limit to the handler, which counts only trusted proposals.
-    /// A count here would let any caller use up the trusted sender's share.
+    /// With the overall limit moved into the handler, the middleware lets through every proposal
+    /// under the per-IP limit.
     #[tokio::test]
     async fn test_dips_middleware_has_no_overall_limit() {
         // Arrange: 9 proposals over 3 connections, under the per-IP burst of 10.
