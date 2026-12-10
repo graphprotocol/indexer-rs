@@ -14,7 +14,7 @@
 //!                        ├─ Request envelope version (must be 2)  ─┐ answered with
 //!                        ├─ Size validation (non-empty, max 10KB) ─┘ InvalidArgument
 //!                        │
-//!                        ├─ validate_and_create_rca() runs the 9 checks the crate docs list
+//!                        ├─ validate_and_create_rca() runs the checks the crate docs list
 //!                        │
 //!                        └─> Store in pending_rca_proposals table
 //!                                    │
@@ -44,6 +44,9 @@
 //! 2, or whose payload is empty or over 10KB, is answered with a gRPC
 //! `InvalidArgument` status rather than a rejection, so the Dipper sees a
 //! malformed call rather than an indexer declining the work.
+//!
+//! A proposal over the overall proposal limit is answered with a gRPC
+//! `ResourceExhausted` status, which the Dipper retries, rather than a rejection.
 //!
 //! # Cancellation
 //!
@@ -101,7 +104,7 @@ pub struct DipsServerContext {
 
 /// The overall limit on proposals the indexer starts working on. `validate_and_create_rca` only
 /// checks it once a proposal is known to be from a trusted sender, addressed to this indexer and
-/// still open, so no other request can use it up.
+/// still open, so other senders' requests cannot use it up.
 pub struct ProposalLimiter(governor::DefaultDirectRateLimiter);
 
 impl ProposalLimiter {
@@ -189,6 +192,18 @@ fn reject_detail_from_error(err: &DipsError) -> String {
     }
 }
 
+/// Rejections any caller can cause, before the signer is known to be trusted. They are logged at
+/// debug so a flood does not flood the logs, and still counted. A trusted sender's malformed terms
+/// also give `AbiDecoding`, but its outer decode is the same error.
+fn rejection_any_caller_can_cause(err: &DipsError) -> bool {
+    matches!(
+        err,
+        DipsError::SenderNotTrusted { .. }
+            | DipsError::InvalidSignature(_)
+            | DipsError::AbiDecoding(_)
+    )
+}
+
 /// Coarse `outcome` label for the proposal metric: an untrusted signer, a
 /// transient failure the sender should retry, or some other validation rejection.
 fn outcome_label(err: &DipsError) -> &'static str {
@@ -272,12 +287,12 @@ impl IndexerDipsService for DipsServer {
                 crate::metrics::PROPOSAL_OUTCOMES
                     .with_label_values(&[outcome_label(&e)])
                     .inc();
-                tracing::info!(
-                    error = %e,
-                    reason = ?reject_reason,
-                    deployment_id = deployment_id.as_deref().unwrap_or("unknown"),
-                    "RCA proposal rejected"
-                );
+                let deployment_id = deployment_id.as_deref().unwrap_or("unknown");
+                if rejection_any_caller_can_cause(&e) {
+                    tracing::debug!(error = %e, reason = ?reject_reason, deployment_id, "RCA proposal rejected");
+                } else {
+                    tracing::info!(error = %e, reason = ?reject_reason, deployment_id, "RCA proposal rejected");
+                }
                 Ok(Response::new(SubmitAgreementProposalResponse {
                     outcome: Some(Outcome::Rejected(Rejected {
                         reason: reject_reason.into(),
@@ -717,6 +732,39 @@ mod tests {
         );
         assert_eq!(second.unwrap_err().code(), tonic::Code::ResourceExhausted);
         assert_eq!(refused.get() - counted_before, 1);
+    }
+
+    /// Only rejections any caller can cause are logged quietly. Those from a trusted sender's
+    /// proposal stay at info, where an operator sees why work was turned down.
+    #[test]
+    fn test_rejections_any_caller_can_cause_are_logged_quietly() {
+        // Arrange
+        let quiet = [
+            DipsError::SenderNotTrusted {
+                signer: Address::ZERO,
+            },
+            DipsError::InvalidSignature("bad".into()),
+            DipsError::AbiDecoding("bad".into()),
+        ];
+        let loud = [
+            DipsError::UnsupportedNetwork("mainnet".into()),
+            DipsError::DeadlineExpired {
+                deadline: 1,
+                now: 2,
+            },
+            DipsError::TrustVerificationUnavailable("stale".into()),
+        ];
+
+        // Act & Assert
+        for err in &quiet {
+            assert!(rejection_any_caller_can_cause(err), "{err} should be quiet");
+        }
+        for err in &loud {
+            assert!(
+                !rejection_any_caller_can_cause(err),
+                "{err} should stay at info"
+            );
+        }
     }
 
     #[test]

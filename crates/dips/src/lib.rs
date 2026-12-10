@@ -382,7 +382,7 @@ pub async fn validate_and_create_rca(
     }
 
     // Only here, once the proposal is from a trusted sender, for this indexer and still open, so
-    // no other request uses up the limit. Before the store lookup and IPFS, which it protects.
+    // other senders cannot use up the limit. Before the store lookup and IPFS, which it protects.
     if !proposal_limiter.admit() {
         return Err(DipsError::ProposalLimitReached);
     }
@@ -745,21 +745,48 @@ pub(crate) mod test {
         rca
     }
 
-    /// Past the overall limit a proposal is refused before any database or IPFS work.
+    /// Panics on any call, for a proposal that must be refused before the store is reached.
+    #[derive(Debug)]
+    struct UnreachableStore;
+
+    #[async_trait::async_trait]
+    impl RcaStore for UnreachableStore {
+        async fn store_rca(&self, _: uuid::Uuid, _: Vec<u8>, _: u64) -> Result<(), DipsError> {
+            panic!("the store must not be reached");
+        }
+        async fn lookup(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<Option<crate::store::StoredProposal>, DipsError> {
+            panic!("the store must not be reached");
+        }
+        async fn count_since(&self, _: std::time::Duration) -> Result<u64, DipsError> {
+            panic!("the store must not be reached");
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Past the overall limit a proposal is refused before the store lookup, and so before the
+    /// IPFS fetch that follows it, which are the work the limit protects.
     #[tokio::test]
     async fn test_validate_and_create_rca_over_the_overall_limit_refused() {
-        // Arrange
+        // Arrange: the limit's only place is already taken.
         let service_provider = Address::repeat_byte(0x11);
-        let ctx = create_test_context_with(one_proposal());
-        let first = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 1));
-        let second = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 2));
+        let proposal_limiter = one_proposal();
+        assert!(proposal_limiter.admit());
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: Arc::new(UnreachableStore),
+            proposal_limiter,
+            ..(*create_test_context()).clone()
+        });
+        let proposal = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 1));
 
         // Act
-        let accepted = super::validate_and_create_rca(ctx.clone(), &service_provider, first).await;
-        let refused = super::validate_and_create_rca(ctx, &service_provider, second).await;
+        let refused = super::validate_and_create_rca(ctx, &service_provider, proposal).await;
 
         // Assert
-        assert!(accepted.is_ok(), "got: {accepted:?}");
         assert!(
             matches!(refused, Err(DipsError::ProposalLimitReached)),
             "got: {refused:?}"
@@ -767,7 +794,7 @@ pub(crate) mod test {
     }
 
     /// Only a proposal from a trusted sender, addressed to this indexer and still open, uses the
-    /// overall limit, so no other request can use up the trusted sender's share.
+    /// overall limit, so other senders' requests cannot use up its share.
     #[tokio::test]
     async fn test_validate_and_create_rca_only_trusted_proposals_use_the_overall_limit() {
         // Arrange
