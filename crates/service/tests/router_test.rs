@@ -27,6 +27,8 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
+const MAX_REQUEST_BODY_SIZE: usize = 2 * 1024 * 1024;
+
 struct RouterInputs {
     database: sqlx::PgPool,
     http_client: reqwest::Client,
@@ -67,7 +69,7 @@ fn build_service_router(inputs: RouterInputs) -> ServiceRouter {
                 free_query_auth_token: None,
                 ipfs_url: "http://localhost:5001".parse().unwrap(),
                 max_cost_model_batch_size: 200,
-                max_request_body_size: 2 * 1024 * 1024,
+                max_request_body_size: MAX_REQUEST_BODY_SIZE,
                 max_status_request_body_size: 32 * 1024,
             }
         })
@@ -341,7 +343,7 @@ async fn cost_endpoint_refuses_a_body_over_the_size_limit() {
     assert_eq!(res.status(), StatusCode::OK);
 
     // Leading spaces keep the JSON valid, so only its size can make the service refuse it.
-    let oversized = format!("{}{query}", " ".repeat(2 * 1024 * 1024));
+    let oversized = format!("{}{query}", " ".repeat(MAX_REQUEST_BODY_SIZE));
     let declared = Request::post("/cost")
         .header("content-length", oversized.len())
         .body(oversized.clone())
@@ -349,7 +351,8 @@ async fn cost_endpoint_refuses_a_body_over_the_size_limit() {
     let res = app.call(declared).await.unwrap();
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // A body sent without a length, as a chunked upload is, must be cut off at the limit too.
+    // A body sent without a length, as a chunked upload is, is cut off at the limit too. The
+    // GraphQL handler reports the cut-off as a failed read, so the answer is 400, not 413.
     let undeclared = Request::post("/cost").body(oversized).unwrap();
     let res = app.call(undeclared).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
