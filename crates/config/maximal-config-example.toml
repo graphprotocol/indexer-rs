@@ -10,8 +10,9 @@
 # https://github.com/graphprotocol/indexer/tree/main/docs/networks
 #
 # If you want to supply some or all of the configuration below using environment variables,
-# use the prefix "INDEXER_SERVICE" or "TAP_AGENT" for indexer-service or graph-tally-agent, respectively,
-# followed by the name of the field, using double underscores "__" for nesting. Example:
+# use the prefix "INDEXER_SERVICE" or "GRAPH_TALLY_AGENT" (formerly "TAP_AGENT") for
+# indexer-service or graph-tally-agent, respectively, followed by the name of the field,
+# using double underscores "__" for nesting. Example:
 #
 #       INDEXER_SERVICE_SUBGRAPHS__NETWORK__QUERY_URL = [...]
 #

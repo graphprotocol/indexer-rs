@@ -31,6 +31,8 @@ use url::Url;
 use crate::{NonZeroGRT, GRT};
 
 const SHARED_PREFIX: &str = "INDEXER_";
+/// Deprecated name of the `GRAPH_TALLY_AGENT_` prefix, from when the agent was tap-agent.
+const LEGACY_TAP_AGENT_PREFIX: &str = "TAP_AGENT_";
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -69,15 +71,16 @@ impl<'de> Deserialize<'de> for ConfigWrapper {
 }
 
 pub enum ConfigPrefix {
-    Tap,
+    GraphTallyAgent,
     Service,
 }
 
 impl ConfigPrefix {
-    fn get_prefix(&self) -> &'static str {
+    /// Environment variable prefixes for this component, lowest precedence first.
+    fn get_prefixes(&self) -> &'static [&'static str] {
         match self {
-            Self::Tap => "TAP_AGENT_",
-            Self::Service => "INDEXER_SERVICE_",
+            Self::GraphTallyAgent => &[LEGACY_TAP_AGENT_PREFIX, "GRAPH_TALLY_AGENT_"],
+            Self::Service => &["INDEXER_SERVICE_"],
         }
     }
 }
@@ -97,9 +100,23 @@ impl Config {
             user_config = user_config.merge(Toml::string(&config_content));
         }
 
-        let user_config = user_config
-            .merge(Self::from_env_ignore_empty(prefix.get_prefix()))
-            .merge(Self::from_env_ignore_empty(SHARED_PREFIX));
+        let prefixes = prefix.get_prefixes();
+        if prefixes.contains(&LEGACY_TAP_AGENT_PREFIX)
+            && env::vars()
+                .any(|(key, value)| key.starts_with(LEGACY_TAP_AGENT_PREFIX) && !value.is_empty())
+        {
+            tracing::warn!(
+                "The `{LEGACY_TAP_AGENT_PREFIX}` environment variable prefix is deprecated and \
+                 will be removed in a future release. Use `GRAPH_TALLY_AGENT_` instead; it takes \
+                 precedence when both set the same field."
+            );
+        }
+
+        // Later merges win, so each prefix overrides the ones before it.
+        let mut user_config = prefixes.iter().fold(user_config, |config, prefix| {
+            config.merge(Self::from_env_ignore_empty(prefix))
+        });
+        user_config = user_config.merge(Self::from_env_ignore_empty(SHARED_PREFIX));
 
         let config: ConfigWrapper = Figment::new()
             .merge(Toml::string(config_defaults))
@@ -1197,11 +1214,15 @@ mod tests {
     #[traced_test]
     fn test_legacy_tap_section_is_read_as_graph_tally() {
         let current = Config::parse(
-            ConfigPrefix::Tap,
+            ConfigPrefix::GraphTallyAgent,
             Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
         )
         .unwrap();
-        let legacy = Config::parse(ConfigPrefix::Tap, Some(&write_legacy_tap_config())).unwrap();
+        let legacy = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(&write_legacy_tap_config()),
+        )
+        .unwrap();
 
         assert_eq!(legacy, current);
         assert!(logs_contain(
@@ -1212,7 +1233,11 @@ mod tests {
     #[sealed_test(files = ["minimal-config-example.toml"])]
     fn test_legacy_tap_env_var_is_read_as_graph_tally() {
         env::set_var("TAP_AGENT_TAP__SENDER_TIMEOUT_SECS", "123");
-        let config = Config::parse(ConfigPrefix::Tap, Some(&write_legacy_tap_config())).unwrap();
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(&write_legacy_tap_config()),
+        )
+        .unwrap();
 
         assert_eq!(
             config.graph_tally.sender_timeout_secs,
@@ -1225,12 +1250,47 @@ mod tests {
         // The file uses `[graph_tally]`, the variable the deprecated `[tap]`.
         env::set_var("TAP_AGENT_TAP__SENDER_TIMEOUT_SECS", "123");
         let err = Config::parse(
-            ConfigPrefix::Tap,
+            ConfigPrefix::GraphTallyAgent,
             Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
         )
         .unwrap_err();
 
         assert!(err.contains("Both `[tap]` and `[graph_tally]`"), "{err}");
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_graph_tally_agent_env_prefix() {
+        env::set_var("GRAPH_TALLY_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "45");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(45)
+        );
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_graph_tally_agent_env_prefix_wins_over_tap_agent() {
+        env::set_var("TAP_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "123");
+        env::set_var("GRAPH_TALLY_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "45");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(45)
+        );
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
     }
 
     #[test]

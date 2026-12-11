@@ -45,15 +45,16 @@ fn init_tracing(format: String) -> Result<(), SetGlobalDefaultError> {
 /// Helper function that parses the Cli and uses the provided arguments to return a [IndexerConfig]
 pub fn get_config() -> anyhow::Result<IndexerConfig> {
     let cli = Cli::parse();
-    let config = IndexerConfig::parse(ConfigPrefix::Tap, cli.config.as_ref()).map_err(|e| {
-        tracing::error!(
-            "Invalid configuration file `{}`: {}, if a value is missing you can also use \
+    let config =
+        IndexerConfig::parse(ConfigPrefix::GraphTallyAgent, cli.config.as_ref()).map_err(|e| {
+            tracing::error!(
+                "Invalid configuration file `{}`: {}, if a value is missing you can also use \
                 --config to fill the rest of the values",
-            cli.config.unwrap_or_default().display(),
-            e
-        );
-        anyhow::anyhow!(e)
-    })?;
+                cli.config.unwrap_or_default().display(),
+                e
+            );
+            anyhow::anyhow!(e)
+        })?;
 
     // add a LogFormat to config
     init_tracing("pretty".to_string()).expect(
