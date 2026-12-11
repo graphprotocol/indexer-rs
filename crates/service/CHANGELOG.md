@@ -6,6 +6,33 @@
 
 
 
+## [3.0.0](https://github.com/graphprotocol/indexer-rs/compare/indexer-service-rs-v2.2.2...indexer-service-rs-v3.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170))
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168))
+* **dips:** the DIPs migration deletes the old indexing_agreements table, and config loading is stricter for everyone, rejecting zero for the metrics port and size limits.
+
+### Features
+
+* **dips:** introduce recurring on-chain Direct Indexing Payments ([#1038](https://github.com/graphprotocol/indexer-rs/issues/1038)) ([85b6d86](https://github.com/graphprotocol/indexer-rs/commit/85b6d867786b603aceb5ce74a41d7677c18e4019))
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170)) ([199baf9](https://github.com/graphprotocol/indexer-rs/commit/199baf99c18523f22e5eb4553c61701bab57d1eb))
+* **service:** let DIPs read callers from trusted proxies ([#1166](https://github.com/graphprotocol/indexer-rs/issues/1166)) ([a9a13eb](https://github.com/graphprotocol/indexer-rs/commit/a9a13ebed9ca7a7c89f68ce6e4587a339ceb1e28))
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168)) ([605d242](https://github.com/graphprotocol/indexer-rs/commit/605d24206707152d987e690b8819757aa6e4154e))
+
+
+### Bug Fixes
+
+* **dips:** advertise only enabled and priced networks ([#1129](https://github.com/graphprotocol/indexer-rs/issues/1129)) ([e48bcb7](https://github.com/graphprotocol/indexer-rs/commit/e48bcb77afce88bf3730ba73cf7bc559cfa336a1))
+* **dips:** count only trusted proposals toward the DIPs limit ([#1164](https://github.com/graphprotocol/indexer-rs/issues/1164)) ([716a18b](https://github.com/graphprotocol/indexer-rs/commit/716a18b9218f444ef4a173423fba43a5219c78e6))
+* **service:** answer per-IP DIPs refusals with a gRPC error ([#1165](https://github.com/graphprotocol/indexer-rs/issues/1165)) ([77c834c](https://github.com/graphprotocol/indexer-rs/commit/77c834c015dff003e29768e3d16888676f74f700))
+* **service:** forget idle IPs in the DIPs per-IP rate limiter ([#1161](https://github.com/graphprotocol/indexer-rs/issues/1161)) ([16dff62](https://github.com/graphprotocol/indexer-rs/commit/16dff621f9eff54ad534ffdc1b0fb8fd8c683a26))
+* **service:** forget idle IPs in the HTTP rate limiters ([#1162](https://github.com/graphprotocol/indexer-rs/issues/1162)) ([c2060df](https://github.com/graphprotocol/indexer-rs/commit/c2060dfac6688ead9b9c3de44d9dff8c66c07ee7))
+* **service:** refuse receipts for another deployment ([#1176](https://github.com/graphprotocol/indexer-rs/issues/1176)) ([3152493](https://github.com/graphprotocol/indexer-rs/commit/315249313e911f689732c5ce3fbaa9776ed9cd3f))
+* **service:** stop huge request bodies exhausting memory ([#1174](https://github.com/graphprotocol/indexer-rs/issues/1174)) ([bb50e04](https://github.com/graphprotocol/indexer-rs/commit/bb50e048e0f7fa6b27172a748bb0d28b9fa4b3e8))
+
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-service-rs-v2.2.1...indexer-service-rs-v2.2.2) (2026-11-23)
 
 

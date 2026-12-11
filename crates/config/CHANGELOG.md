@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.0.0](https://github.com/graphprotocol/indexer-rs/compare/indexer-config-v2.2.2...indexer-config-v3.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170))
+* **dips:** the DIPs migration deletes the old indexing_agreements table, and config loading is stricter for everyone, rejecting zero for the metrics port and size limits.
+
+### Features
+
+* **dips:** introduce recurring on-chain Direct Indexing Payments ([#1038](https://github.com/graphprotocol/indexer-rs/issues/1038)) ([85b6d86](https://github.com/graphprotocol/indexer-rs/commit/85b6d867786b603aceb5ce74a41d7677c18e4019))
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170)) ([199baf9](https://github.com/graphprotocol/indexer-rs/commit/199baf99c18523f22e5eb4553c61701bab57d1eb))
+* **service:** let DIPs read callers from trusted proxies ([#1166](https://github.com/graphprotocol/indexer-rs/issues/1166)) ([a9a13eb](https://github.com/graphprotocol/indexer-rs/commit/a9a13ebed9ca7a7c89f68ce6e4587a339ceb1e28))
+
+
+### Bug Fixes
+
+* **config:** stop non-UTF-8 env variables crashing the agent ([#1173](https://github.com/graphprotocol/indexer-rs/issues/1173)) ([6d9eaff](https://github.com/graphprotocol/indexer-rs/commit/6d9eaffbfc0f0250955c73056b2c1759ec350a4c))
+* **dips:** check for revoked senders every 5 minutes, not daily ([#1158](https://github.com/graphprotocol/indexer-rs/issues/1158)) ([e19cc77](https://github.com/graphprotocol/indexer-rs/commit/e19cc77f64fdc7b3686d41ec85685fc7dd8ff40b))
+* **dips:** stop unknown senders from triggering subgraph reads ([#1160](https://github.com/graphprotocol/indexer-rs/issues/1160)) ([6f94cc5](https://github.com/graphprotocol/indexer-rs/commit/6f94cc54c49bd9bf707a1066f9601863b9da9f36))
+* **service:** stop huge request bodies exhausting memory ([#1174](https://github.com/graphprotocol/indexer-rs/issues/1174)) ([bb50e04](https://github.com/graphprotocol/indexer-rs/commit/bb50e048e0f7fa6b27172a748bb0d28b9fa4b3e8))
+
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-config-v2.2.0...indexer-config-v2.2.2) (2026-11-23)
 
 
