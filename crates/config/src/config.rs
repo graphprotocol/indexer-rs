@@ -102,8 +102,11 @@ impl Config {
 
         let prefixes = prefix.get_prefixes();
         if prefixes.contains(&LEGACY_TAP_AGENT_PREFIX)
-            && env::vars()
-                .any(|(key, value)| key.starts_with(LEGACY_TAP_AGENT_PREFIX) && !value.is_empty())
+            && env::vars_os().any(|(key, value)| {
+                key.to_str()
+                    .is_some_and(|key| key.starts_with(LEGACY_TAP_AGENT_PREFIX))
+                    && !value.is_empty()
+            })
         {
             tracing::warn!(
                 "The `{LEGACY_TAP_AGENT_PREFIX}` environment variable prefix is deprecated and \
@@ -1291,6 +1294,20 @@ mod tests {
         assert!(logs_contain(
             "The `TAP_AGENT_` environment variable prefix is deprecated"
         ));
+    }
+
+    #[cfg(unix)]
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_non_utf8_environment_variable_does_not_stop_config_parsing() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // An unrelated variable holding a Latin-1 path, which is not valid UTF-8.
+        env::set_var("UNRELATED_LATIN1_PATH", OsStr::from_bytes(b"/data/caf\xe9"));
+        Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
     }
 
     #[test]
