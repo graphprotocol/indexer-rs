@@ -70,7 +70,7 @@ pub fn init_metrics() {
     sender_accounts_manager::init_metrics();
 }
 
-/// This is the main entrypoint for starting up tap-agent
+/// This is the main entrypoint for starting up graph-tally-agent
 ///
 /// It uses the static [crate::CONFIG] to configure the agent.
 pub async fn start_agent(
@@ -104,10 +104,10 @@ pub async fn start_agent(
                         ref escrow_min_balance_grt_wei,
                         max_signers_per_payer,
                     },
-                indexing_payments: _, // DIPs only; not used by tap-agent
+                indexing_payments: _, // DIPs only; not used by graph-tally-agent
                 escrow: _,            // Deprecated and ignored
             },
-        tap: TapConfig {
+        graph_tally: TapConfig {
             sender_aggregator_endpoints,
             ..
         },

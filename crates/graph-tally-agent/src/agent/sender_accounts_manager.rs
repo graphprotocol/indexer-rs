@@ -476,13 +476,13 @@ impl State {
     ) -> anyhow::Result<()> {
         let Ok(args) = self.new_sender_account_args(&sender_id, allocation_ids) else {
             tracing::warn!(
-                "Sender {} is not on your [tap.sender_aggregator_endpoints] list. \
+                "Sender {} is not on your [graph_tally.sender_aggregator_endpoints] list. \
                         \
                         This means that you don't recognize this sender and don't want to \
                         provide queries for it.
                         \
                         If you do recognize and want to serve queries for it, \
-                        add a new entry to the config [tap.sender_aggregator_endpoints]",
+                        add a new entry to the config [graph_tally.sender_aggregator_endpoints]",
                 sender_id
             );
             bail!(

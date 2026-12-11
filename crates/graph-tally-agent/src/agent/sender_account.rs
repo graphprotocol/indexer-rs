@@ -402,19 +402,21 @@ impl SenderAccountConfig {
     /// Creates a [SenderAccountConfig] by getting a reference of [indexer_config::Config]
     pub fn from_config(config: &indexer_config::Config) -> Self {
         Self {
-            rav_request_buffer: config.tap.rav_request.timestamp_buffer_secs,
-            rav_request_receipt_limit: config.tap.rav_request.max_receipts_per_request,
+            rav_request_buffer: config.graph_tally.rav_request.timestamp_buffer_secs,
+            rav_request_receipt_limit: config.graph_tally.rav_request.max_receipts_per_request,
             indexer_address: config.indexer.indexer_address,
             escrow_polling_interval: config.subgraphs.network.config.syncing_interval_secs,
-            max_amount_willing_to_lose_grt: config.tap.max_amount_willing_to_lose_grt.wei(),
-            trigger_value: config.tap.get_trigger_value(),
-            rav_request_timeout: config.tap.rav_request.request_timeout_secs,
-            tap_sender_timeout: config.tap.sender_timeout_secs,
-            trusted_senders: config.tap.trusted_senders.clone(),
+            max_amount_willing_to_lose_grt: config.graph_tally.max_amount_willing_to_lose_grt.wei(),
+            trigger_value: config.graph_tally.get_trigger_value(),
+            rav_request_timeout: config.graph_tally.rav_request.request_timeout_secs,
+            tap_sender_timeout: config.graph_tally.sender_timeout_secs,
+            trusted_senders: config.graph_tally.trusted_senders.clone(),
 
             subgraph_service_address: config.blockchain.subgraph_service_address,
 
-            allocation_reconciliation_interval: config.tap.allocation_reconciliation_interval_secs,
+            allocation_reconciliation_interval: config
+                .graph_tally
+                .allocation_reconciliation_interval_secs,
         }
     }
 }
@@ -494,7 +496,7 @@ impl State {
             1. allocations have too much fees under their buffer\n
             2. allocations are blocked to be redeemed due to ongoing last rav. \n
             If you keep seeing this message try to increase your `amount_willing_to_lose` \
-            and restart your `tap-agent`\n
+            and restart your `graph-tally-agent`\n
             If this doesn't work, open an issue on our Github."
                 )
             })?;

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use indexer_tap_agent::{
+use graph_tally_agent::{
     agent::{sender_account::SenderAccountMessage, sender_accounts_manager::AllocationId},
     test::{create_received_receipt_v2, create_sender_account, store_receipt},
 };
