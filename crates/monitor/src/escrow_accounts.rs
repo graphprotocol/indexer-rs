@@ -118,7 +118,7 @@ pub async fn escrow_accounts_v2(
     min_balance_grt_wei: String,
     max_signers_per_payer: usize,
 ) -> Result<EscrowAccountsWatcher, anyhow::Error> {
-    indexer_watcher::new_watcher(interval, move || {
+    indexer_watcher::new_watcher_with_initial_retry(interval, move || {
         get_escrow_accounts_v2(
             escrow_subgraph,
             indexer_address,

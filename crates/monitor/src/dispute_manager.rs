@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Error;
 use indexer_query::dispute_manager::{self, DisputeManager};
-use indexer_watcher::new_watcher;
+use indexer_watcher::new_watcher_with_initial_retry;
 use thegraph_core::alloy::primitives::Address;
 use tokio::sync::watch::Receiver;
 
@@ -19,7 +19,7 @@ pub async fn dispute_manager(
     network_subgraph: &'static SubgraphClient,
     interval: Duration,
 ) -> anyhow::Result<DisputeManagerWatcher> {
-    new_watcher(interval, move || async move {
+    new_watcher_with_initial_retry(interval, move || async move {
         let response = network_subgraph
             .query::<DisputeManager, _>(dispute_manager::Variables {})
             .await?;
