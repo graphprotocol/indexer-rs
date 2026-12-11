@@ -254,8 +254,9 @@ impl MinimumValue {
         let Some(model) = subgraph_model.or(global_model.as_ref()) else {
             return Ok(MINIMAL_VALUE);
         };
-        let context = AgoraContext::new(&agora_query.query, &agora_query.variables)
+        let mut context = AgoraContext::new(&agora_query.query, &agora_query.variables)
             .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
+        apply_variable_defaults(&mut context);
         ensure_query_is_bounded_for_pricing(&context)?;
         let fee = model
             .cost_with_context(&context)
@@ -341,6 +342,31 @@ impl Check<TapReceipt> for MinimumValue {
                 "Query receipt does not have the minimum value. Expected value: {}. Received value: {}.",
                 expected_value, value,
             )));
+        }
+    }
+}
+
+/// Gives each variable the request leaves out the default its operation declares, as
+/// graph-node does when it runs the query. The cost model applies no defaults itself, so it
+/// could not price a query that relies on one.
+fn apply_variable_defaults(context: &mut AgoraContext) {
+    for operation in &context.operations {
+        let definitions = match operation {
+            q::OperationDefinition::SelectionSet(_) => continue,
+            q::OperationDefinition::Query(query) => &query.variable_definitions,
+            q::OperationDefinition::Mutation(mutation) => &mutation.variable_definitions,
+            q::OperationDefinition::Subscription(subscription) => {
+                &subscription.variable_definitions
+            }
+        };
+        for definition in definitions {
+            if let Some(default) = &definition.default_value {
+                context
+                    .variables
+                    .0
+                    .entry(definition.name.to_string())
+                    .or_insert_with(|| default.into_static());
+            }
         }
     }
 }
@@ -800,10 +826,18 @@ mod tests {
     }
 
     fn expected_value_of(check: &MinimumValue, query: &str) -> anyhow::Result<u128> {
+        expected_value_with_variables(check, query, "")
+    }
+
+    fn expected_value_with_variables(
+        check: &MinimumValue,
+        query: &str,
+        variables: &str,
+    ) -> anyhow::Result<u128> {
         check.expected_value(&AgoraQuery {
             deployment_id: test::test_data()[1].deployment,
             query: query.to_string(),
-            variables: String::new(),
+            variables: variables.to_string(),
         })
     }
 
@@ -942,6 +976,24 @@ mod tests {
         assert_eq!(
             expected_value_of(&check, "query { a @unknown }").unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn a_variable_the_request_leaves_out_takes_its_declared_default() {
+        let model = "query { a(first: $n) } => $n * 0.001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($n: Int = 100, $c: Boolean = false) { a(first: $n) c @include(if: $c) }";
+        // $n defaults to 100, so a costs 0.1 GRT, and $c defaults to false, so c is left out.
+        assert_eq!(
+            expected_value_of(&check, query).unwrap(),
+            100_000_000_000_000_000
+        );
+        // A value the request gives wins over the default.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"n": 10}"#).unwrap(),
+            10_000_000_000_000_000
         );
     }
 }
