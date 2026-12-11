@@ -4,6 +4,26 @@
 
 
 
+## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/graph-tally-agent-v2.2.2...graph-tally-agent-v2.2.2) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170))
+
+### Features
+
+* rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170)) ([199baf9](https://github.com/graphprotocol/indexer-rs/commit/199baf99c18523f22e5eb4553c61701bab57d1eb))
+
+
+### Bug Fixes
+
+* empty commit to trigger release pipeline for audit fixes ([#1011](https://github.com/graphprotocol/indexer-rs/issues/1011)) ([bc5f93f](https://github.com/graphprotocol/indexer-rs/commit/bc5f93f23deafea273d0097c008daa3a50a04271))
+* ship Debian trixie runtime images ([#1127](https://github.com/graphprotocol/indexer-rs/issues/1127)) ([e1df064](https://github.com/graphprotocol/indexer-rs/commit/e1df064c1657fad811580bd23d2dce43b5aa4161))
+* trigger release for recent dependency updates ([#730](https://github.com/graphprotocol/indexer-rs/issues/730)) ([f3ca43f](https://github.com/graphprotocol/indexer-rs/commit/f3ca43f9780f24e8b62c5478ccadfb2f6b10cc00))
+* trigger release-please after branch cleanup ([#794](https://github.com/graphprotocol/indexer-rs/issues/794)) ([400af6d](https://github.com/graphprotocol/indexer-rs/commit/400af6d4102f23a643f10778f01509f7d1f120dd))
+* trigger tap agent and service releases ([#809](https://github.com/graphprotocol/indexer-rs/issues/809)) ([2da2bd7](https://github.com/graphprotocol/indexer-rs/commit/2da2bd780c35cc5f71fe5aa509ce8378d296570a))
+
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.1...indexer-tap-agent-v2.2.2) (2026-11-23)
 
 
