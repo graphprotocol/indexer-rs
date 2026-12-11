@@ -819,4 +819,43 @@ mod tests {
             nested_rule_price
         );
     }
+
+    #[test]
+    fn a_query_the_cost_model_cannot_price_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // The cost model refuses directives it does not know.
+        let error = expected_value_of(&check, "query { a @unknown { b } }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_the_cost_model_has_no_price_for_is_refused() {
+        let check = check_with_global_model("query { a } => 0.001;");
+        let error = expected_value_of(&check, "query { b }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_read_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let error = expected_value_of(&check, "query { a").unwrap_err();
+        assert!(error.to_string().contains("could not read"), "{error}");
+    }
+
+    #[test]
+    fn a_price_too_large_for_a_receipt_is_never_met() {
+        // 10^22 GRT is 10^40 wei, more than the largest value a receipt can carry.
+        let check = check_with_global_model("default => 10000000000000000000000;");
+        assert_eq!(expected_value_of(&check, "query { a }").unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn a_query_without_a_cost_model_still_needs_1_wei() {
+        let check = check_with_global_model(NESTED_MODEL);
+        *check.global_model.write().unwrap() = None;
+        assert_eq!(
+            expected_value_of(&check, "query { a @unknown }").unwrap(),
+            1
+        );
+    }
 }
