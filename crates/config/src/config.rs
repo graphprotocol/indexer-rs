@@ -306,6 +306,15 @@ impl Config {
         if self.service.max_status_request_body_size == 0 {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
         }
+        if self.service.max_status_request_body_size > self.service.max_request_body_size {
+            tracing::warn!(
+                "`service.max_status_request_body_size` ({}) is larger than \
+                `service.max_request_body_size` ({}), which applies to every request, so status \
+                queries are limited to the smaller size.",
+                self.service.max_status_request_body_size,
+                self.service.max_request_body_size
+            );
+        }
 
         if self.tap.allocation_reconciliation_interval_secs < Duration::from_secs(60) {
             tracing::warn!(
@@ -1145,6 +1154,24 @@ mod tests {
             Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
         )
         .unwrap();
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_status_body_limit_above_the_overall_limit_warns() {
+        env::set_var(
+            "INDEXER_SERVICE_SERVICE__MAX_STATUS_REQUEST_BODY_SIZE",
+            "4194304",
+        );
+        Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert!(logs_contain(
+            "is larger than `service.max_request_body_size`"
+        ));
     }
 
     #[test]
