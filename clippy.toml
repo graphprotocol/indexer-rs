@@ -1,3 +1,4 @@
 disallowed-methods = [
     { path = "std::env::vars", reason = "panics if any environment variable is not valid UTF-8; use std::env::vars_os" },
+    { path = "std::env::args", reason = "panics if any argument is not valid UTF-8; use std::env::args_os" },
 ]
