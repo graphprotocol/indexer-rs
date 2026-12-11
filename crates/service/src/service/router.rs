@@ -11,7 +11,6 @@ use axum::{
     routing::{get, post, post_service},
     Json, Router,
 };
-use governor::{clock::QuantaInstant, middleware::NoOpMiddleware};
 use graph_tally_core::{manager::Manager, receipt::checks::CheckList};
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, ServiceConfig,
