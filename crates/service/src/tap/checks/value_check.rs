@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::cost_model::{Context as AgoraContext, CostModel};
+use ::cost_model::{Context as AgoraContext, CostModel, QueryVariables};
 use anyhow::{anyhow, bail};
 use bigdecimal::ToPrimitive;
 use graph_tally_core::receipt::{
@@ -257,6 +257,7 @@ impl MinimumValue {
         let mut context = AgoraContext::new(&agora_query.query, &agora_query.variables)
             .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
         apply_variable_defaults(&mut context);
+        drop_arguments_with_unset_variables(&mut context);
         ensure_query_is_bounded_for_pricing(&context)?;
         let fee = model
             .cost_with_context(&context)
@@ -368,6 +369,59 @@ fn apply_variable_defaults(context: &mut AgoraContext) {
                     .or_insert_with(|| default.into_static());
             }
         }
+    }
+}
+
+/// Leaves out each field argument that uses a variable the request does not set and that has
+/// no declared default. Graph-node leaves such an argument unset, while the cost model could
+/// not price a query that holds one.
+fn drop_arguments_with_unset_variables(context: &mut AgoraContext) {
+    let variables = &context.variables;
+    for operation in &mut context.operations {
+        let selection_set = match operation {
+            q::OperationDefinition::SelectionSet(selection_set) => selection_set,
+            q::OperationDefinition::Query(query) => &mut query.selection_set,
+            q::OperationDefinition::Mutation(mutation) => &mut mutation.selection_set,
+            q::OperationDefinition::Subscription(subscription) => &mut subscription.selection_set,
+        };
+        drop_unset_arguments(selection_set, variables);
+    }
+    for fragment in &mut context.fragments {
+        drop_unset_arguments(&mut fragment.selection_set, variables);
+    }
+}
+
+/// The query parser refuses nesting deeper than 50 levels, so this recursion stays shallow.
+fn drop_unset_arguments<'q>(
+    selection_set: &mut q::SelectionSet<'q, &'q str>,
+    variables: &QueryVariables,
+) {
+    for selection in &mut selection_set.items {
+        match selection {
+            q::Selection::Field(field) => {
+                field
+                    .arguments
+                    .retain(|(_, value)| uses_only_set_variables(value, variables));
+                drop_unset_arguments(&mut field.selection_set, variables);
+            }
+            q::Selection::InlineFragment(inline) => {
+                drop_unset_arguments(&mut inline.selection_set, variables)
+            }
+            q::Selection::FragmentSpread(_) => {}
+        }
+    }
+}
+
+fn uses_only_set_variables<'q>(value: &q::Value<'q, &'q str>, variables: &QueryVariables) -> bool {
+    match value {
+        q::Value::Variable(name) => variables.contains_key(*name),
+        q::Value::List(items) => items
+            .iter()
+            .all(|item| uses_only_set_variables(item, variables)),
+        q::Value::Object(fields) => fields
+            .values()
+            .all(|field| uses_only_set_variables(field, variables)),
+        _ => true,
     }
 }
 
@@ -993,6 +1047,24 @@ mod tests {
         // A value the request gives wins over the default.
         assert_eq!(
             expected_value_with_variables(&check, query, r#"{"n": 10}"#).unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn an_argument_whose_variable_is_left_unset_is_left_out() {
+        let model = "query { tokens(skip: $s) } => $s * 0.00001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($first: Int, $skip: Int) { tokens(first: $first, skip: $skip) { id } }";
+        // With $skip unset, tokens has no skip argument, so only the default price applies.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100}"#).unwrap(),
+            100_000_000_000_000
+        );
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100, "skip": 1000}"#)
+                .unwrap(),
             10_000_000_000_000_000
         );
     }
