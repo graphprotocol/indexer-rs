@@ -3,15 +3,20 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
+use caller_ip::CallerIpKeyExtractor;
 use clap::Parser;
+use governor::{middleware::NoOpMiddleware, Quota};
 use graph_networks_registry::NetworksRegistry;
-use indexer_config::{Config, DipsConfig, GraphNodeConfig, SubgraphConfig};
+use indexer_config::{
+    Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
+};
 use indexer_dips::{
     database::PsqlRcaStore,
     ipfs::IpfsClient,
@@ -19,22 +24,20 @@ use indexer_dips::{
     proto::indexer::graphprotocol::indexer::dips::indexer_dips_service_server::{
         IndexerDipsService, IndexerDipsServiceServer,
     },
-    server::{DipsServer, DipsServerContext},
+    server::{DipsServer, DipsServerContext, ProposalLimiter},
     trusted_signers::{SubgraphTrustedSigners, TrustedSignerSource},
 };
 use indexer_monitor::{DeploymentDetails, EscrowAccountsWatcher, SubgraphClient};
+use ipnet::IpNet;
 use release::IndexerServiceRelease;
 use reqwest::Url;
 use tap_core::tap_eip712_domain;
 use thegraph_core::alloy::primitives::{Address, U256};
-use tokio::{net::TcpListener, signal};
+use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tonic::transport::server::TcpConnectInfo;
+use tonic::transport::server::TcpIncoming;
 use tower::ServiceBuilder;
-use tower_governor::{
-    errors::GovernorError, governor::GovernorConfigBuilder, key_extractor::KeyExtractor,
-    GovernorLayer,
-};
+use tower_governor::GovernorLayer;
 use tower_http::normalize_path::NormalizePath;
 use tracing::info;
 
@@ -42,11 +45,13 @@ use crate::{
     cli::Cli,
     constants::HTTP_CLIENT_TIMEOUT,
     database,
-    metrics::{serve_metrics, DIPS_ENABLED},
+    metrics::{serve_metrics, DIPS_ENABLED, DIPS_REQUESTS_REFUSED},
     routes::DipsInfoState,
 };
 
+mod caller_ip;
 mod grpc_error_to_response;
+mod rate_limit;
 mod release;
 mod router;
 mod tap_receipt_header;
@@ -56,13 +61,8 @@ use grpc_error_to_response::GrpcErrorToResponseLayer;
 pub use router::ServiceRouter;
 pub use tap_receipt_header::TapHeader;
 
-/// Format a wei value as a human-readable GRT string.
-///
-/// Converts wei (10^-18 GRT) to GRT with up to 18 decimal places,
-/// trimming trailing zeros. For example:
-/// - 1_000_000_000_000_000_000 wei -> "1"
-/// - 1_500_000_000_000_000_000 wei -> "1.5"
-/// - 500_000_000_000_000_000 wei -> "0.5"
+/// Format a wei value (10^-18 GRT) as GRT with up to 18 decimal places and no trailing
+/// zeros, so 1_500_000_000_000_000_000 wei becomes "1.5".
 fn format_grt(wei: u128) -> String {
     let whole = wei / 10u128.pow(18);
     let frac = wei % 10u128.pow(18);
@@ -113,30 +113,11 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await;
 
-    // DIPs reads the agreement-manager role set from the indexing-payments
-    // subgraph; build its client before the router consumes graph_node.
-    let indexing_payments_subgraph = if config.dips.is_some() {
-        let subgraph_config = config.subgraphs.indexing_payments.as_ref().ok_or_else(|| {
-            anyhow!("subgraphs.indexing_payments must be set when DIPs is enabled")
-        })?;
-        Some(create_subgraph_client(http_client.clone(), &config.graph_node, subgraph_config).await)
-    } else {
-        None
-    };
-
     // V2 escrow accounts are in the network subgraph, not a separate escrow_v2 subgraph
 
-    // Establish Database connection necessary for serving indexer management
-    // requests with defined schema.
-    //
-    // This binary does not run migrations. By convention, the indexer-agent
-    // (graphprotocol/indexer, TypeScript) owns schema migrations to avoid
-    // conflicting DDL from two processes sharing one database. The SQL files
-    // in indexer-rs/migrations/ exist for local development (`sqlx migrate
-    // run`) and tests only -- they are not executed by any production binary.
-    //
-    // For new tables (e.g. pending_rca_proposals), a corresponding migration
-    // must be added to the agent before the feature ships to production.
+    // This binary runs no migrations: indexer-agent owns the schema, and migrations/ here is for
+    // local development and tests only. A new table (e.g. pending_rca_proposals) needs an agent
+    // migration before it ships.
     let database =
         database::connect(config.database.clone().get_formated_postgres_url().as_ref()).await;
 
@@ -185,47 +166,62 @@ pub async fn run() -> anyhow::Result<()> {
     // Create a cancellation token for coordinated graceful shutdown
     let shutdown_token = CancellationToken::new();
 
-    // DIPS: RecurringCollectionAgreement validation and storage. An init
-    // failure here must not take down query serving: log it loudly and run
-    // without DIPs instead. /dips/info and the metric reflect the outcome.
-    let dips_info_state = match config.dips.as_ref() {
-        Some(dips) => match start_dips(
-            dips,
-            blockchain_chain_id,
-            indexing_payments_subgraph
-                .expect("indexing_payments client is built whenever DIPs is enabled"),
-            v2_watcher.clone(),
-            &ipfs_url,
-            database.clone(),
-            indexer_address,
-            &shutdown_token,
-        )
-        .await
-        {
-            Ok(()) => {
-                DIPS_ENABLED.set(1);
-                Some(DipsInfoState::Available {
-                    min_grt_per_30_days: dips
-                        .min_grt_per_30_days
-                        .iter()
-                        .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
-                        .collect(),
-                    min_grt_per_billion_entities_per_30_days: format_grt(
-                        dips.min_grt_per_billion_entities_per_30_days.wei(),
-                    ),
-                })
+    // DIPS: RecurringCollectionAgreement validation and storage. A settings problem or init
+    // failure must not take down query serving: log it loudly and run without DIPs instead.
+    // /dips/info and the metric reflect the outcome.
+    let dips_info_state = match (config.dips.as_ref(), config.validate_dips()) {
+        (Some(dips), Some(settings)) => {
+            let started = match settings {
+                Ok(settings) => {
+                    // Built only once the settings pass, so a DIPs that stays off watches nothing.
+                    let indexing_payments_subgraph = create_subgraph_client(
+                        http_client.clone(),
+                        &config.graph_node,
+                        settings.indexing_payments,
+                    )
+                    .await;
+                    start_dips(
+                        settings,
+                        blockchain_chain_id,
+                        indexing_payments_subgraph,
+                        v2_watcher.clone(),
+                        &ipfs_url,
+                        database.clone(),
+                        indexer_address,
+                        &shutdown_token,
+                    )
+                    .await
+                }
+                Err(problems) => Err(anyhow!(problems)),
+            };
+            match started {
+                Ok(server) => {
+                    DIPS_ENABLED.set(1);
+                    let (state_tx, state_rx) = watch::channel(DipsInfoState::Available {
+                        min_grt_per_30_days: dips
+                            .min_grt_per_30_days
+                            .iter()
+                            .map(|(network, grt)| (network.clone(), format_grt(grt.wei())))
+                            .collect(),
+                        min_grt_per_billion_entities_per_30_days: format_grt(
+                            dips.min_grt_per_billion_entities_per_30_days.wei(),
+                        ),
+                    });
+                    tokio::spawn(watch_dips_server(server, state_tx, shutdown_token.clone()));
+                    Some(state_rx)
+                }
+                Err(err) => {
+                    DIPS_ENABLED.set(0);
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        "DIPs initialization failed; the service is running WITHOUT DIPs \
+                         and will not receive indexing agreement proposals until restarted"
+                    );
+                    Some(watch::channel(DipsInfoState::Failed).1)
+                }
             }
-            Err(err) => {
-                DIPS_ENABLED.set(0);
-                tracing::error!(
-                    error = format!("{err:#}"),
-                    "DIPs initialization failed; the service is running WITHOUT DIPs \
-                     and will not receive indexing agreement proposals until restarted"
-                );
-                Some(DipsInfoState::Failed)
-            }
-        },
-        None => None,
+        }
+        _ => None,
     };
 
     let router = ServiceRouter::builder()
@@ -268,7 +264,7 @@ pub async fn run() -> anyhow::Result<()> {
 /// subsystem take down query serving.
 #[allow(clippy::too_many_arguments)]
 async fn start_dips(
-    dips: &DipsConfig,
+    settings: DipsSettings<'_>,
     blockchain_chain_id: u64,
     indexing_payments_subgraph: &'static SubgraphClient,
     v2_watcher: EscrowAccountsWatcher,
@@ -276,28 +272,29 @@ async fn start_dips(
     database: sqlx::PgPool,
     indexer_address: Address,
     shutdown_token: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<DipsServerTask> {
+    let DipsSettings {
+        dips,
+        recurring_collector,
+        indexing_payments: _,
+        trusted_proxies,
+    } = settings;
     let DipsConfig {
         host,
-        port,
+        port: _,
         supported_networks,
         min_grt_per_30_days,
         min_grt_per_billion_entities_per_30_days,
         additional_networks,
-        recurring_collector,
+        recurring_collector: _,
         rpc_url,
         role_refresh_interval_secs,
         role_failopen_grace_secs,
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
+        trusted_proxies: _,
         min_escrow_grt,
     } = dips;
-
-    // The RecurringCollector address is the EIP-712 verifying contract used to
-    // recover RCA signers; without it DIPs cannot authenticate proposals.
-    let recurring_collector = (*recurring_collector).ok_or_else(|| {
-        anyhow::anyhow!("dips.recurring_collector must be set when DIPs is enabled")
-    })?;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
     // upgrades; without an RPC endpoint, fall back to built-in constants.
@@ -341,9 +338,18 @@ async fn start_dips(
         "DIPs entity pricing"
     );
 
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .with_context(|| format!("Invalid DIPS host:port '{host}:{port}'"))?;
+    let addr = dips_addr(host)?;
+
+    // Warn rather than fail: a loopback bind is a legitimate choice when a reverse proxy
+    // forwards the port to it, and the service cannot tell whether one is in front of it.
+    if addr.ip().is_loopback() {
+        tracing::warn!(
+            address = %addr,
+            "DIPs gRPC server is bound to a loopback address, which the payer cannot reach \
+             directly. No agreement proposals will arrive unless a proxy forwards this port \
+             to it, and the failure is silent on this side."
+        );
+    }
 
     // Shared counter of in-flight gRPC requests. The IPFS client reads
     // it to decide whether to use the full retry budget or fall back to
@@ -385,7 +391,7 @@ async fn start_dips(
         indexing_payments_subgraph,
         Duration::from_secs(*role_refresh_interval_secs),
         Duration::from_secs(*role_failopen_grace_secs),
-        Duration::from_secs(*role_subgraph_max_lag_secs),
+        Duration::from_secs(role_subgraph_max_lag_secs.get()),
     )
     .await;
 
@@ -403,6 +409,9 @@ async fn start_dips(
         rca_domain,
         trusted_signers,
         max_new_agreements_per_24h: *max_new_agreements_per_24h,
+        proposal_limiter: Arc::new(ProposalLimiter::new(Quota::per_second(
+            DIPS_PROPOSAL_LIMIT_PER_SEC,
+        ))),
         // Untrusted senders fall back to the same V2 escrow snapshot the
         // query-fee path already watches; no extra subgraph query.
         escrow_source: Arc::new(v2_watcher),
@@ -420,101 +429,136 @@ async fn start_dips(
 
     info!(
         address = %addr,
+        ?trusted_proxies,
         "Starting DIPS gRPC server (RecurringCollectionAgreement validation)"
     );
 
+    let incoming = bind_dips_port(addr)?;
     let dips_shutdown_token = shutdown_token.clone();
-    tokio::spawn(async move {
-        start_dips_server(addr, server, dips_shutdown_token.cancelled()).await;
-    });
-    Ok(())
+    Ok(tokio::spawn(async move {
+        start_dips_server(
+            incoming,
+            server,
+            dips_shutdown_token.cancelled(),
+            trusted_proxies.into(),
+        )
+        .await
+    }))
 }
 
-/// Per-request timeout across the whole gRPC handler. Long enough to cover
-/// the worst-case IPFS retry budget (190s) with headroom; short enough that
-/// a hung handler doesn't pin a worker indefinitely.
+/// The address the DIPs gRPC server binds: `dips.host`, which may be IPv4 or IPv6 (bare or in
+/// square brackets, as `[::]`), on the fixed DIPs port.
+fn dips_addr(host: &str) -> anyhow::Result<SocketAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: IpAddr = bare
+        .parse()
+        .with_context(|| format!("Invalid DIPS host '{host}'"))?;
+    Ok(SocketAddr::new(ip, DIPS_GRPC_PORT))
+}
+
+/// The running DIPs gRPC server, which ends when the server stops.
+type DipsServerTask = JoinHandle<Result<(), tonic::transport::Error>>;
+
+/// Opens the DIPs port at the end of startup, just before serving it: a port in use turns DIPs
+/// off instead of leaving it advertised, and no connection is accepted before it can be served.
+fn bind_dips_port(addr: SocketAddr) -> anyhow::Result<TcpIncoming> {
+    let incoming = TcpIncoming::bind(addr)
+        .with_context(|| format!("Failed to open the DIPs gRPC port at {addr}"))?;
+    // tonic's own bind turns on TCP_NODELAY; keep that.
+    Ok(incoming.with_nodelay(Some(true)))
+}
+
+/// Marks DIPs unavailable once its gRPC server stops, so /dips/info stops advertising it. The
+/// metric drops to 0 only outside shutdown, so a routine restart does not read as a failure.
+async fn watch_dips_server(
+    server: DipsServerTask,
+    state: watch::Sender<DipsInfoState>,
+    shutdown_token: CancellationToken,
+) {
+    let outcome = server.await;
+    state.send_replace(DipsInfoState::Failed);
+    let failure = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(e) => Some(format!("its task ended abnormally: {e}")),
+    };
+    if shutdown_token.is_cancelled() {
+        if let Some(reason) = failure {
+            tracing::warn!(
+                reason,
+                "DIPs gRPC server failed while the service was shutting down"
+            );
+        }
+        return;
+    }
+    DIPS_ENABLED.set(0);
+    tracing::error!(
+        reason = failure.as_deref().unwrap_or("it exited"),
+        "DIPs gRPC server stopped; the service is running WITHOUT DIPs and will not receive \
+         indexing agreement proposals until restarted"
+    );
+}
+
+/// Per-request timeout, counted from when a request arrives until the handler answers.
+/// Long enough to cover the worst-case IPFS retry budget (190s) with headroom; short enough
+/// that a hung handler doesn't pin a worker indefinitely.
 const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
-/// Global token-bucket rate limit shared across all callers. Bounds the
-/// total proposal throughput regardless of per-IP behaviour. Sized to
-/// accommodate burst traffic from a single trusted dipper.
-const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
+/// Proposals a second the indexer starts working on, across all callers. Only a proposal from a
+/// trusted sender, addressed to this indexer and still open counts; one past it is refused at once
+/// with `RESOURCE_EXHAUSTED`.
+const DIPS_PROPOSAL_LIMIT_PER_SEC: NonZeroU32 = NonZeroU32::new(50).unwrap();
 
-/// Per-IP rate limit replenishment interval. 200ms per token gives a
-/// sustained 5 requests per second per source IP, which is comfortable
-/// headroom for a real dipper but quickly cuts off any single misbehaving
-/// caller.
+/// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
+/// source IP: room for a real dipper, while a misbehaving caller is cut off quickly.
 const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 
 /// Burst allowance for the per-IP limiter. Lets a caller send a brief
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
 
-/// Channel depth of the outer Buffer wrapper. The wrapper makes the layer
-/// chain Clone-able so tonic's `Server::layer` accepts it; the actual
-/// timeout/rate-limit/per-IP layers run inside the buffered task. Requests
-/// beyond this depth are rejected with `BufferError` until earlier ones
-/// drain. Sized comfortably above the global rate-limit-per-second so a
-/// healthy burst never bumps the channel.
-const DIPS_BUFFER_DEPTH: usize = 1024;
-
-/// Key extractor for tonic that reads the peer IP from `TcpConnectInfo`,
-/// which the tonic server adds to request extensions for non-TLS TCP
-/// connections. The `tower_governor` defaults look for axum's
-/// `ConnectInfo<SocketAddr>` extension instead, which tonic does not add.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TonicPeerIpKeyExtractor;
-
-impl KeyExtractor for TonicPeerIpKeyExtractor {
-    type Key = IpAddr;
-
-    fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<Self::Key, GovernorError> {
-        req.extensions()
-            .get::<TcpConnectInfo>()
-            .and_then(|ci| ci.remote_addr())
-            .map(|addr| addr.ip())
-            .ok_or(GovernorError::UnableToExtractKey)
-    }
-}
-
 async fn start_dips_server(
-    addr: SocketAddr,
+    incoming: TcpIncoming,
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
-) {
-    let per_ip_config = Arc::new(
-        GovernorConfigBuilder::default()
-            .per_millisecond(DIPS_PER_IP_REPLENISH_MS)
-            .burst_size(DIPS_PER_IP_BURST)
-            .key_extractor(TonicPeerIpKeyExtractor)
-            .finish()
-            .expect("per-IP governor config invariants"),
-    );
-    let per_ip_layer = GovernorLayer {
-        config: per_ip_config,
-    };
+    trusted_proxies: Arc<[IpNet]>,
+) -> Result<(), tonic::transport::Error> {
+    // Shows the refusal counts as 0 from the start, so a rate over them also counts the first flood.
+    for limit in ["global", "per_ip"] {
+        DIPS_REQUESTS_REFUSED.with_label_values(&[limit]);
+    }
+    let per_ip_layer = dips_per_ip_layer(trusted_proxies);
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
-        .buffer(DIPS_BUFFER_DEPTH)
         .timeout(DIPS_REQUEST_TIMEOUT)
+        // The overall limit is checked in the handler, once a proposal is known to be trusted.
         .layer(per_ip_layer)
-        .rate_limit(DIPS_RATE_LIMIT_PER_SEC, Duration::from_secs(1))
-        // tonic's Routes returns Response<tonic::body::Body>, but tower_governor
-        // hardcodes Response<axum::body::Body>. Convert the inner body before
-        // the rate-limit layers see it. tonic's Server is happy to serve any
-        // http_body::Body for the response, so axum's body works end-to-end.
+        // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
+        // tonic's body, so convert it before the per-IP limit layer. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
-    if let Err(e) = tonic::transport::Server::builder()
+    tonic::transport::Server::builder()
         .layer(layer)
         .add_service(IndexerDipsServiceServer::new(service))
-        .serve_with_shutdown(addr, shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await
-    {
-        tracing::error!(error = %e, "DIPS gRPC server error");
-    }
+}
+
+fn dips_per_ip_layer(
+    trusted_proxies: Arc<[IpNet]>,
+) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware> {
+    rate_limit::per_ip_rate_limit_refusing_with(
+        "dips",
+        Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
+        DIPS_PER_IP_BURST,
+        CallerIpKeyExtractor { trusted_proxies },
+        grpc_error_to_response::per_ip_refusal,
+    )
 }
 
 async fn create_subgraph_client(
@@ -541,11 +585,8 @@ async fn create_subgraph_client(
     ))
 }
 
-/// Creates an HTTP client with the specified timeout configuration.
-///
-/// # Arguments
-/// * `timeout` - Maximum duration to wait for a response
-/// * `tcp_nodelay` - If true, disables Nagle's algorithm for lower latency
+/// Creates an HTTP client that waits at most `timeout` for a response. `tcp_nodelay` turns
+/// off Nagle's algorithm for lower latency.
 fn create_http_client(
     timeout: Duration,
     tcp_nodelay: bool,
@@ -582,7 +623,223 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
+    use indexer_dips::proto::indexer::graphprotocol::indexer::dips::{
+        indexer_dips_service_client::IndexerDipsServiceClient, SubmitAgreementProposalRequest,
+        SubmitAgreementProposalResponse,
+    };
+    use tonic::{transport::Channel, Code};
+
     use super::*;
+
+    /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
+    struct AcceptAll;
+
+    #[tonic::async_trait]
+    impl IndexerDipsService for AcceptAll {
+        async fn submit_agreement_proposal(
+            &self,
+            _request: tonic::Request<SubmitAgreementProposalRequest>,
+        ) -> Result<tonic::Response<SubmitAgreementProposalResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                SubmitAgreementProposalResponse::default(),
+            ))
+        }
+    }
+
+    /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
+    fn start_accept_all(trusted_proxies: &[&str]) -> SocketAddr {
+        let trusted_proxies: Vec<IpNet> = trusted_proxies
+            .iter()
+            .map(|net| net.parse().unwrap())
+            .collect();
+        let incoming = bind_dips_port(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = incoming.local_addr().unwrap();
+        tokio::spawn(start_dips_server(
+            incoming,
+            AcceptAll,
+            std::future::pending(),
+            trusted_proxies.into(),
+        ));
+        addr
+    }
+
+    /// Opens a new connection to the DIPs server at `addr`.
+    async fn connect(addr: SocketAddr) -> IndexerDipsServiceClient<Channel> {
+        IndexerDipsServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+    }
+
+    /// Sends `count` proposals at once and returns the status code each one got back.
+    async fn send_proposals(client: &IndexerDipsServiceClient<Channel>, count: usize) -> Vec<Code> {
+        let calls = (0..count).map(|_| {
+            let mut client = client.clone();
+            async move {
+                match client
+                    .submit_agreement_proposal(SubmitAgreementProposalRequest::default())
+                    .await
+                {
+                    Ok(_) => Code::Ok,
+                    Err(status) => status.code(),
+                }
+            }
+        });
+        futures::future::join_all(calls).await
+    }
+
+    /// Behind a trusted proxy, each caller it forwards must get its own per-IP limit. Otherwise
+    /// they all share the proxy's, and 1 busy caller gets everyone else refused.
+    #[tokio::test]
+    async fn test_dips_per_ip_limit_counts_each_caller_a_trusted_proxy_forwards() {
+        // Arrange: the test client connects from 127.0.0.1, listed here as a trusted proxy.
+        let client = connect(start_accept_all(&["127.0.0.1/32"])).await;
+
+        // Act: 15 callers, together over the per-IP burst of 10 but each well under it.
+        let calls = (1..=15).map(|n| {
+            let mut client = client.clone();
+            async move {
+                let mut request = tonic::Request::new(SubmitAgreementProposalRequest::default());
+                let caller = format!("203.0.113.{n}").parse().unwrap();
+                request.metadata_mut().insert("x-forwarded-for", caller);
+                match client.submit_agreement_proposal(request).await {
+                    Ok(_) => Code::Ok,
+                    Err(status) => status.code(),
+                }
+            }
+        });
+        let codes = futures::future::join_all(calls).await;
+
+        // Assert
+        assert!(
+            codes.iter().all(|code| *code == Code::Ok),
+            "forwarded callers were refused: {codes:?}"
+        );
+    }
+
+    /// A caller over its per-IP limit must get a gRPC status it can read. A plain HTTP 429 reads as
+    /// a protocol error to gRPC clients, and some of them retry it straight away.
+    #[tokio::test]
+    async fn test_dips_refuses_a_caller_over_its_per_ip_limit_with_a_grpc_status() {
+        // Arrange: 15 at once, over the per-IP burst of 10.
+        let client = connect(start_accept_all(&[])).await;
+        let counted_before = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get();
+
+        // Act
+        let codes = send_proposals(&client, 15).await;
+
+        // Assert
+        let accepted = codes.iter().filter(|code| **code == Code::Ok).count();
+        let refused = codes
+            .iter()
+            .filter(|code| **code == Code::ResourceExhausted)
+            .count();
+        assert_eq!(accepted + refused, 15, "unexpected codes: {codes:?}");
+        assert!(refused > 0, "15 at once got past a burst of 10: {codes:?}");
+        let counted = DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).get() - counted_before;
+        assert_eq!(counted, refused as u64, "every refusal should be counted");
+    }
+
+    /// With the overall limit moved into the handler, the middleware lets through every proposal
+    /// under the per-IP limit.
+    #[tokio::test]
+    async fn test_dips_middleware_has_no_overall_limit() {
+        // Arrange: 9 proposals over 3 connections, under the per-IP burst of 10.
+        let addr = start_accept_all(&[]);
+        let clients = [
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        ];
+
+        // Act
+        let sent = futures::future::join_all(clients.iter().map(|c| send_proposals(c, 3))).await;
+        let codes: Vec<Code> = sent.into_iter().flatten().collect();
+
+        // Assert
+        assert_eq!(codes, vec![Code::Ok; 9]);
+    }
+
+    fn available() -> DipsInfoState {
+        DipsInfoState::Available {
+            min_grt_per_30_days: Default::default(),
+            min_grt_per_billion_entities_per_30_days: "0".to_string(),
+        }
+    }
+
+    /// Without a cleanup, every IP the DIPs limiter sees would stay in memory until restart.
+    #[tokio::test]
+    async fn test_dips_per_ip_limiter_has_a_cleanup() {
+        // Arrange & Act
+        let layer = dips_per_ip_layer(Arc::from(Vec::new()));
+
+        // Assert: the cleanup task holds the only weak handle to the limiter.
+        assert_eq!(Arc::weak_count(layer.config.limiter()), 1);
+    }
+
+    /// A port already in use must fail DIPs startup, rather than leave DIPs advertised with
+    /// nothing listening.
+    #[tokio::test]
+    async fn test_dips_port_in_use_is_a_startup_error() {
+        // Arrange
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+
+        // Act
+        let result = bind_dips_port(addr);
+
+        // Assert
+        let err = format!(
+            "{:#}",
+            result.expect_err("binding a taken port should fail")
+        );
+        assert!(err.contains("DIPs gRPC port"), "got: {err}");
+    }
+
+    #[test]
+    fn test_dips_addr_accepts_ipv6_host() {
+        // Arrange
+        let hosts = ["::", "[::]"];
+
+        // Act
+        let addrs: Vec<String> = hosts
+            .iter()
+            .map(|host| dips_addr(host).unwrap().to_string())
+            .collect();
+
+        // Assert
+        for addr in addrs {
+            assert_eq!(addr, format!("[::]:{DIPS_GRPC_PORT}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dips_marked_unavailable_when_its_server_stops() {
+        // Arrange
+        let (state_tx, state_rx) = watch::channel(available());
+        let server = tokio::spawn(async { Ok::<(), tonic::transport::Error>(()) });
+
+        // Act
+        watch_dips_server(server, state_tx, CancellationToken::new()).await;
+
+        // Assert
+        assert!(matches!(*state_rx.borrow(), DipsInfoState::Failed));
+    }
+
+    /// During shutdown DIPs can no longer take proposals, so it must stop being advertised.
+    #[tokio::test]
+    async fn test_dips_marked_unavailable_when_the_service_shuts_down() {
+        // Arrange
+        let (state_tx, state_rx) = watch::channel(available());
+        let shutdown_token = CancellationToken::new();
+        shutdown_token.cancel();
+        let server = tokio::spawn(async { Ok::<(), tonic::transport::Error>(()) });
+
+        // Act
+        watch_dips_server(server, state_tx, shutdown_token).await;
+
+        // Assert
+        assert!(matches!(*state_rx.borrow(), DipsInfoState::Failed));
+    }
 
     #[test]
     fn test_format_grt_zero() {

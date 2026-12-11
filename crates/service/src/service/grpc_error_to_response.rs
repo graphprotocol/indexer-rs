@@ -1,19 +1,9 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Catches errors from inner tower layers and turns them into gRPC
-//! error responses.
-//!
-//! Tonic's `Server::add_service` requires its routed service to declare
-//! `Error = Infallible` — a promise that the service never fails. Tower
-//! layers like `RateLimit`, `Timeout`, the per-IP `GovernorLayer`, and
-//! `Buffer` all return real errors, so wrapping them around tonic's
-//! `Routes` would break that promise.
-//!
-//! This wrapper sits outside the inner stack, intercepts any inner
-//! error, and emits a successful HTTP response carrying an appropriate
-//! gRPC status code. The wrapper's own error type is `Infallible`,
-//! restoring tonic's expected bound.
+//! Turns failures in the DIPs middleware into gRPC error responses. Tonic needs its routed
+//! service never to fail (`Error = Infallible`), so a wrapper outside the timeout answers its
+//! errors with a status, as does the per-IP limit's refusal handler.
 
 use std::{
     convert::Infallible,
@@ -27,6 +17,9 @@ use axum::http::{Request, Response};
 use pin_project::pin_project;
 use tonic::Status;
 use tower::{BoxError, Layer, Service};
+use tower_governor::errors::GovernorError;
+
+use crate::metrics::DIPS_REQUESTS_REFUSED;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GrpcErrorToResponseLayer;
@@ -58,11 +51,9 @@ where
         match self.inner.poll_ready(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            // The inner stack's `poll_ready` should not error in practice
-            // — buffer/timeout/rate-limit/governor surface errors through
-            // the response future, not through readiness. If it does, log
-            // and report ready; the next `call` will return an error that
-            // we then map to a status.
+            // The inner layers report errors through the response future, not readiness. If
+            // readiness does fail, log it and report ready: the next `call` returns an error,
+            // which is then mapped to a status.
             Poll::Ready(Err(e)) => {
                 let boxed: BoxError = e.into();
                 tracing::error!(
@@ -116,10 +107,8 @@ where
     }
 }
 
-/// Walk the error chain looking for known inner-stack failures and
-/// map each to the closest matching gRPC status code. Falls back to
-/// `Internal` when nothing matches, which mirrors tonic's default for
-/// unhandled service failures.
+/// Walks the error chain for known middleware failures and maps each to the closest gRPC status
+/// code. Anything else becomes `Internal`, as tonic does for unhandled service failures.
 fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = current {
@@ -129,16 +118,64 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
         {
             return Status::deadline_exceeded("request exceeded the DIPs handler timeout");
         }
-        if err
-            .downcast_ref::<tower_governor::errors::GovernorError>()
-            .is_some()
-        {
-            return Status::resource_exhausted("per-IP rate limit exceeded");
-        }
-        if err.downcast_ref::<tower::buffer::error::Closed>().is_some() {
-            return Status::unavailable("DIPs handler queue closed");
-        }
         current = err.source();
     }
     Status::internal("DIPs handler internal error")
+}
+
+/// Answers a request the DIPs per-IP limit refused with a gRPC status, which gRPC clients can
+/// read, instead of the limiter's default plain HTTP 429.
+pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body> {
+    let status = match error {
+        // The limiter's wait is in whole seconds rounded down, always 0 at the DIPs per-IP pace,
+        // so it is left out rather than tell the caller to retry in 0 seconds.
+        GovernorError::TooManyRequests { .. } => {
+            DIPS_REQUESTS_REFUSED.with_label_values(&["per_ip"]).inc();
+            tracing::debug!("DIPs request refused at its caller's per-IP limit");
+            Status::resource_exhausted("per-IP rate limit exceeded, retry shortly")
+        }
+        GovernorError::UnableToExtractKey => {
+            tracing::warn!("DIPs request refused: its caller's IP address could not be read");
+            Status::internal("could not read the caller's address")
+        }
+        GovernorError::Other { code, msg, .. } => {
+            tracing::warn!(%code, ?msg, "DIPs per-IP limit failed on a request");
+            Status::internal("DIPs per-IP limit failed")
+        }
+    };
+    status.into_http()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+    use tonic::Code;
+
+    use super::*;
+
+    /// The limiter rounds its wait down to whole seconds, which is 0 at the DIPs per-IP pace, so
+    /// the answer must not tell the caller to retry in 0 seconds.
+    #[test]
+    fn test_per_ip_refusal_does_not_promise_a_wait_of_0_seconds() {
+        // Arrange
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", 0.into());
+        let error = GovernorError::TooManyRequests {
+            wait_time: 0,
+            headers: Some(headers),
+        };
+
+        // Act
+        let response = per_ip_refusal(error);
+
+        // Assert
+        let status = Status::from_header_map(response.headers()).expect("a gRPC status");
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert!(
+            !status.message().contains("0 s"),
+            "got: {}",
+            status.message()
+        );
+        assert!(response.headers().get("retry-after").is_none());
+    }
 }

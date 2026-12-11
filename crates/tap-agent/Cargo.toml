@@ -1,6 +1,6 @@
 [package]
 name = "indexer-tap-agent"
-version = "2.1.0"
+version = "2.2.2"
 edition = "2021"
 publish = false
 
@@ -42,7 +42,6 @@ bigdecimal = { workspace = true, features = ["serde"] }
 graphql_client.workspace = true
 ruint.workspace = true
 futures-util.workspace = true
-jsonrpsee.workspace = true
 ractor.workspace = true
 tap_aggregator.workspace = true
 futures.workspace = true

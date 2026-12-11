@@ -11,10 +11,8 @@ use prometheus::{
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
 
-/// Metric registered in global registry for
-/// indexer query handler
-///
-/// Labels: "deployment", "allocation", "sender"
+/// Indexer query handler latency, in the global registry.
+/// Labels: "deployment", "allocation", "sender", "status_code"
 pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
         "indexer_query_handler_seconds",
@@ -24,9 +22,7 @@ pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Metric registered in global registry for
-/// Failed receipt checks
-///
+/// Failed receipt checks, in the global registry.
 /// Labels: "deployment", "allocation", "sender"
 pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
     register_counter_vec!(
@@ -37,16 +33,19 @@ pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Set to 1 when the DIPs gRPC server started, 0 when DIPs was configured but
-/// failed to initialize (the service then runs without DIPs). Not exported
-/// when DIPs is not configured, so alerting on 0 is safe for DIPs operators.
+/// 1 once the DIPs gRPC server is listening; 0 when DIPs is configured but failed to start or
+/// its server stopped (the service then runs without DIPs). Not exported when DIPs is not
+/// configured, so alerting on 0 is safe for DIPs operators.
 pub static DIPS_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "indexer_dips_enabled",
-        "1 if the DIPs gRPC server is running; 0 if DIPs is configured but failed to initialize"
+        "1 if the DIPs gRPC server is running; 0 if DIPs is configured but is not running"
     )
     .unwrap()
 });
+
+/// Counted in the dips crate, which refuses proposals over the overall limit itself.
+pub use indexer_dips::metrics::DIPS_REQUESTS_REFUSED;
 
 pub fn serve_metrics(host_and_port: SocketAddr) {
     tracing::info!(address = %host_and_port, "Serving prometheus metrics");

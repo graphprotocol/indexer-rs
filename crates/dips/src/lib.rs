@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! DIPS (Direct Indexer Payments) for The Graph.
+//! DIPS (Direct Indexing Payments) for The Graph.
 //!
 //! This crate implements the indexer-side handling of RecurringCollectionAgreement (RCA)
 //! proposals. When a payer wants indexing services, the Dipper service creates and signs
@@ -10,43 +10,63 @@
 //! # Architecture
 //!
 //! ```text
-//! Payer (user) ──deposits──> PaymentsEscrow contract
-//!       │                           │
-//!       │ authorizes signer         │ escrow data indexed
-//!       ▼                           ▼
-//!    Dipper ───SignedRCA───> indexer-rs (this crate)
-//!       │                           │
-//!       │                           │ validates & stores
-//!       │                           ▼
-//!       │                    pending_rca_proposals table
-//!       │                           │
-//!       │                           │ agent queries & decides
-//!       │                           ▼
-//!       └──────────────────> on-chain acceptance
+//! AGREEMENT_MANAGER_ROLE (on-chain) ──indexed by──> indexing-payments subgraph
+//!           │                                              │
+//!           │ granted to Dipper's signing key              │ role holders read
+//!           ▼                                              ▼
+//!        Dipper ──────────SignedRCA───────────────> indexer-rs (this crate)
+//!                                                          │
+//!                                                          │ validates & stores
+//!                                                          ▼
+//!                                             pending_rca_proposals table
+//!                                                          │
+//!                                                          │ agent queries & decides
+//!                                                          ▼
+//!                                                 on-chain acceptance
 //! ```
 //!
 //! # Validation Flow
 //!
 //! When an RCA arrives, this crate validates:
-//! 1. **Service provider** - RCA is addressed to this indexer
-//! 2. **Timestamps** - Deadline and end time haven't passed
-//! 3. **IPFS manifest** - Subgraph deployment exists and is parseable
-//! 4. **Network** - Subgraph's network is supported by this indexer
-//! 5. **Pricing** - Offered price meets indexer's minimum
+//! 1. **Signer** - The EIP-712 signature recovers to an address that holds the
+//!    agreement-manager role; this runs before anything in the agreement is
+//!    validated. The role set is read from the indexing-payments subgraph on an
+//!    interval and cached rather than read from chain per proposal, so subgraph
+//!    outages and lag change the answer (see [`trusted_signers`])
+//! 2. **Service provider** - RCA is addressed to this indexer
+//! 3. **Timestamps** - Deadline and end time haven't passed
+//! 4. **Replay/idempotency** - Once the deterministic agreement id is derived,
+//!    a re-sent proposal is resolved against the store before any IPFS fetch
+//! 5. **Capacity** - When a cap is configured, live agreements (pending or
+//!    accepted) from the last 24 hours must stay under it
+//! 6. **Terms version** - The agreement metadata declares V1 terms
+//! 7. **IPFS manifest** - Subgraph deployment exists and is parseable
+//! 8. **Network** - Subgraph's network is supported by this indexer
+//! 9. **Pricing** - Offered price meets indexer's minimum
+//! 10. **Linked files** - Every file the manifest links (schema, mappings,
+//!     ABIs) is retrievable on IPFS, so graph-node can actually deploy it
 //!
-//! Signature and signer-authorization checks are NOT performed here. With the
-//! switch to offer-based authorization, the on-chain `acceptIndexingAgreement`
-//! call verifies the signer (via either an ECDSA signature or a pre-stored
-//! payer offer) when the indexer-agent submits the acceptance transaction.
+//! A proposal that passes steps 1 to 3 counts toward the overall limit on proposals a second,
+//! shared by every connection. One over it is answered with a `RESOURCE_EXHAUSTED` status, which
+//! the sender retries, and nothing after step 3 runs for it.
+//!
+//! Authorization is decided on the recovered signer, not on the payer address
+//! carried in the proposal. On-chain offer existence is not checked here: the
+//! offer does not exist yet at proposal time, so the contract enforces it when
+//! the indexer-agent submits the `acceptIndexingAgreement` transaction.
 //!
 //! # Modules
 //!
 //! - [`server`] - gRPC server handling RCA proposals
 //! - [`store`] - Storage trait for RCA proposals
 //! - [`database`] - PostgreSQL implementation
-//! - [`signers`] - Signer authorization via escrow accounts
+//! - [`trusted_signers`] - Signer authorization against the on-chain role holders
+//! - [`eip5267`] - EIP-5267 discovery of the RCA signing domain from RecurringCollector
 //! - [`ipfs`] - IPFS client for subgraph manifests
 //! - [`price`] - Minimum price enforcement
+//! - [`inflight`] - Shared counter of in-flight proposal requests
+//! - [`metrics`] - Prometheus metrics for the proposal path
+//! - [`proto`] - Generated protobuf types for the gRPC service
 
 use std::sync::Arc;
 
@@ -211,6 +231,13 @@ pub enum DipsError {
     TrustVerificationUnavailable(String),
     #[error("indexer is at its DIPs agreement capacity ({limit} per 24h)")]
     CapacityExceeded { limit: u64 },
+    #[error("DIPs server is at its overall proposal limit, retry shortly")]
+    ProposalLimitReached,
+    // Replay detection (early dedup, before the IPFS fetch).
+    #[error("agreement {agreement_id} was already rejected")]
+    ReplayRejected { agreement_id: Uuid },
+    #[error("agreement id {agreement_id} already stored with a different payload")]
+    ReplayConflict { agreement_id: Uuid },
     #[error("sender {signer} has insufficient escrow to send agreement proposals")]
     InsufficientEscrow { signer: Address },
     #[error("could not verify sender escrow: {0}")]
@@ -244,7 +271,8 @@ impl RecurringCollectionAgreement {
 impl SignedRecurringCollectionAgreement {
     /// Recover the EIP-712 signer of the RCA over the RecurringCollector domain.
     /// An empty, malformed, or non-recovering signature is rejected as
-    /// InvalidSignature. The recovered address is what PR B gates on.
+    /// InvalidSignature. The recovered address is what the trusted-signer check
+    /// is applied to, in `validate_and_create_rca`.
     pub fn recover_signer(&self, domain: &Eip712Domain) -> Result<Address, DipsError> {
         if self.signature.is_empty() {
             return Err(DipsError::InvalidSignature("missing signature".to_string()));
@@ -259,7 +287,7 @@ impl SignedRecurringCollectionAgreement {
     /// Validate proposal-time fields.
     ///
     /// Checks that the service provider matches the expected indexer
-    /// address. On-chain offer existence is NOT checked here — the offer
+    /// address. On-chain offer existence is NOT checked here: the offer
     /// does not exist yet at proposal time. The contract enforces offer
     /// existence when the indexer-agent calls `acceptIndexingAgreement`.
     pub fn validate(&self, expected_service_provider: &Address) -> Result<(), DipsError> {
@@ -324,13 +352,10 @@ fn verify_escrow(
 
 /// Validate and create a RecurringCollectionAgreement.
 ///
-/// Performs validation:
-/// - Service provider match
-/// - Deadline and expiry checks
-/// - IPFS manifest fetching and network validation
-/// - Price minimum enforcement
+/// Runs the 10 validation steps in the order the crate-level docs list them, from
+/// the signer check through to the linked-file verification.
 ///
-/// On-chain offer existence is NOT checked here — the offer doesn't exist
+/// On-chain offer existence is NOT checked here: the offer doesn't exist
 /// yet at proposal time. The contract enforces it at `acceptIndexingAgreement`.
 ///
 /// Returns the agreement ID if successful, stores in database.
@@ -348,6 +373,7 @@ pub async fn validate_and_create_rca(
         rca_domain,
         trusted_signers,
         max_new_agreements_per_24h,
+        proposal_limiter,
         escrow_source,
         min_escrow_wei,
     } = ctx.as_ref();
@@ -390,6 +416,42 @@ pub async fn validate_and_create_rca(
         return Err(DipsError::AgreementExpired { ends_at, now });
     }
 
+    // Only here, once the proposal is from an admitted sender, for this indexer and still open, so
+    // other senders cannot use up the limit. Before the store lookup and IPFS, which it protects.
+    if !proposal_limiter.admit() {
+        return Err(DipsError::ProposalLimitReached);
+    }
+
+    // Derive agreement ID deterministically from the RCA fields
+    let agreement_id = derive_agreement_id(&signed_rca.agreement);
+
+    // Early replay/idempotency check, ahead of the capacity cap and the IPFS
+    // fetch: a recorded proposal's retry is resolved from the store, never
+    // capacity-rejected or charged for the download. Failing open is best-effort.
+    match rca_store.lookup(agreement_id).await {
+        Ok(None) => {}
+        Ok(Some(prior)) => {
+            // A different payload reusing the same id is the only true conflict.
+            if prior.signed_payload != rca_bytes {
+                tracing::warn!(
+                    %agreement_id,
+                    "replay conflict: agreement id re-sent with a different payload"
+                );
+                return Err(DipsError::ReplayConflict { agreement_id });
+            }
+            // Byte-identical re-send: return the stored outcome, skipping the fetch.
+            // A rejected proposal stays rejected; any other status
+            // (pending/accepted/completed/future) resolves to an accept.
+            if prior.status == crate::store::STATUS_REJECTED {
+                return Err(DipsError::ReplayRejected { agreement_id });
+            }
+            return Ok(agreement_id);
+        }
+        Err(error) => {
+            tracing::warn!(%agreement_id, %error, "replay lookup failed, continuing validation");
+        }
+    }
+
     // Capacity safeguard: cap live agreements (pending or accepted) per rolling
     // 24h, checked before the IPFS fetch so an over-cap proposal costs no download.
     // Count-then-store isn't atomic, so concurrent proposals may overshoot slightly.
@@ -404,9 +466,6 @@ pub async fn validate_and_create_rca(
             Err(e) => tracing::warn!(error = %e, "DIPs capacity check failed; allowing proposal"),
         }
     }
-
-    // Derive agreement ID deterministically from the RCA fields
-    let agreement_id = derive_agreement_id(&signed_rca.agreement);
 
     // Decode metadata
     let metadata =
@@ -430,8 +489,18 @@ pub async fn validate_and_create_rca(
     // Convert bytes32 deployment ID to IPFS hash
     let deployment_id = bytes32_to_ipfs_hash(&metadata.subgraphDeploymentId.0);
 
-    // Fetch IPFS manifest
-    let manifest = ipfs_fetcher.fetch(&deployment_id).await?;
+    // Fetch IPFS manifest. The clock starts here because the manifest fetch and
+    // the linked-file verification further down share one IPFS time budget.
+    let ipfs_phase_start = std::time::Instant::now();
+    let manifest =
+        tokio::time::timeout(ipfs::IPFS_PHASE_BUDGET, ipfs_fetcher.fetch(&deployment_id))
+            .await
+            .map_err(|_| {
+                DipsError::SubgraphManifestUnavailable(format!(
+                    "{deployment_id}: manifest not fetched within the {}s IPFS budget",
+                    ipfs::IPFS_PHASE_BUDGET.as_secs()
+                ))
+            })??;
 
     // Get network from manifest; an empty network field is a malformed manifest.
     let network_name = manifest
@@ -508,6 +577,31 @@ pub async fn validate_and_create_rca(
         });
     }
 
+    // Files graph-node resolves at deploy time must be retrievable now, or accepting
+    // creates an agreement the indexer can never serve. Checked last so cheaper
+    // rejections come first; in parallel, within what remains of the IPFS budget.
+    let linked_files = manifest.linked_files();
+    if !linked_files.is_empty() {
+        let remaining = ipfs::IPFS_PHASE_BUDGET
+            .saturating_sub(ipfs_phase_start.elapsed())
+            .max(ipfs::IPFS_FILE_PHASE_FLOOR);
+        tokio::time::timeout(
+            remaining,
+            futures::future::try_join_all(
+                linked_files
+                    .iter()
+                    .map(|file| ipfs_fetcher.verify_file(file)),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            DipsError::SubgraphManifestUnavailable(format!(
+                "{deployment_id}: linked files not verified within the {}s IPFS budget",
+                ipfs::IPFS_PHASE_BUDGET.as_secs()
+            ))
+        })??;
+    }
+
     tracing::debug!(
         agreement_id = %agreement_id,
         network = %network_name,
@@ -528,7 +622,7 @@ pub async fn validate_and_create_rca(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
 
@@ -538,8 +632,8 @@ mod test {
         ipfs::{EmptyNetworkIpfsFetcher, FailingIpfsFetcher, MockIpfsFetcher},
         price::PriceCalculator,
         rca_eip712_domain,
-        server::DipsServerContext,
-        store::{FailingRcaStore, InMemoryRcaStore, RcaStore},
+        server::{DipsServerContext, ProposalLimiter},
+        store::{FailingRcaStore, InMemoryRcaStore, LookupFailsStore, RcaStore},
         trusted_signers::{StaticTrustedSigners, TrustedSignerSource},
         AcceptIndexingAgreementMetadata, DipsError, IndexingAgreementTermsV1,
         RecurringCollectionAgreement, SignedRecurringCollectionAgreement,
@@ -553,13 +647,13 @@ mod test {
     // Fixed signer and domain for round-tripping RCA signatures in tests. The
     // recovered address equals `test_signer().address()`; the domain must match
     // the one stored in the test context so recovery succeeds.
-    fn test_signer() -> PrivateKeySigner {
+    pub(crate) fn test_signer() -> PrivateKeySigner {
         "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
             .parse()
             .unwrap()
     }
 
-    fn test_rca_domain() -> Eip712Domain {
+    pub(crate) fn test_rca_domain() -> Eip712Domain {
         rca_eip712_domain(1337, Address::repeat_byte(0xCC))
     }
 
@@ -570,6 +664,12 @@ mod test {
     }
 
     fn create_test_context() -> Arc<DipsServerContext> {
+        create_test_context_with(ProposalLimiter::unlimited())
+    }
+
+    pub(crate) fn create_test_context_with(
+        proposal_limiter: Arc<ProposalLimiter>,
+    ) -> Arc<DipsServerContext> {
         Arc::new(DipsServerContext {
             rca_store: Arc::new(InMemoryRcaStore::default()),
             ipfs_fetcher: Arc::new(MockIpfsFetcher::default()),
@@ -583,6 +683,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter,
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         })
@@ -605,6 +706,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: Arc::new(StaticTrustedSigners::default()),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(escrow),
             min_escrow_wei,
         })
@@ -701,13 +803,13 @@ mod test {
     /// Sign an RCA with the fixed test key over the test domain and ABI-encode
     /// the wrapper, producing the wire bytes `validate_and_create_rca` decodes
     /// and recovers the signer from.
-    fn rca_to_wire_bytes(rca: RecurringCollectionAgreement) -> Vec<u8> {
+    pub(crate) fn rca_to_wire_bytes(rca: RecurringCollectionAgreement) -> Vec<u8> {
         rca.sign(&test_rca_domain(), test_signer())
             .expect("signing test RCA")
             .abi_encode()
     }
 
-    fn create_test_rca(
+    pub(crate) fn create_test_rca(
         payer: Address,
         service_provider: Address,
         tokens_per_second: U256,
@@ -739,6 +841,140 @@ mod test {
             nonce: U256::from(1),
             metadata: metadata.abi_encode().into(),
         }
+    }
+
+    /// A limit of 1 proposal that does not refill while a test runs.
+    pub(crate) fn one_proposal() -> Arc<ProposalLimiter> {
+        Arc::new(ProposalLimiter::new(governor::Quota::per_hour(
+            std::num::NonZeroU32::MIN,
+        )))
+    }
+
+    fn test_rca_with_nonce(service_provider: Address, nonce: u64) -> RecurringCollectionAgreement {
+        let mut rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        rca.nonce = U256::from(nonce);
+        rca
+    }
+
+    /// Panics on any call, for a proposal that must be refused before the store is reached.
+    #[derive(Debug)]
+    struct UnreachableStore;
+
+    #[async_trait::async_trait]
+    impl RcaStore for UnreachableStore {
+        async fn store_rca(&self, _: uuid::Uuid, _: Vec<u8>, _: u64) -> Result<(), DipsError> {
+            panic!("the store must not be reached");
+        }
+        async fn lookup(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<Option<crate::store::StoredProposal>, DipsError> {
+            panic!("the store must not be reached");
+        }
+        async fn count_since(&self, _: std::time::Duration) -> Result<u64, DipsError> {
+            panic!("the store must not be reached");
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Past the overall limit a proposal is refused before the store lookup, and so before the
+    /// IPFS fetch that follows it, which are the work the limit protects.
+    #[tokio::test]
+    async fn test_validate_and_create_rca_over_the_overall_limit_refused() {
+        // Arrange: the limit's only place is already taken.
+        let service_provider = Address::repeat_byte(0x11);
+        let proposal_limiter = one_proposal();
+        assert!(proposal_limiter.admit());
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: Arc::new(UnreachableStore),
+            proposal_limiter,
+            ..(*create_test_context()).clone()
+        });
+        let proposal = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 1));
+
+        // Act
+        let refused = super::validate_and_create_rca(ctx, &service_provider, proposal).await;
+
+        // Assert
+        assert!(
+            matches!(refused, Err(DipsError::ProposalLimitReached)),
+            "got: {refused:?}"
+        );
+    }
+
+    /// Only a proposal from an admitted sender, addressed to this indexer and still open, uses the
+    /// overall limit, so other senders' requests cannot use up its share.
+    #[tokio::test]
+    async fn test_validate_and_create_rca_only_trusted_proposals_use_the_overall_limit() {
+        // Arrange
+        let service_provider = Address::repeat_byte(0x11);
+        // The escrow snapshot holds only another payer, so the random signer below is unfunded.
+        let ctx = Arc::new(DipsServerContext {
+            escrow_source: Arc::new(StaticEscrow(
+                [(Address::repeat_byte(0xEE), U256::from(1))]
+                    .into_iter()
+                    .collect(),
+            )),
+            ..(*create_test_context_with(one_proposal())).clone()
+        });
+        let untrusted = test_rca_with_nonce(service_provider, 1)
+            .sign(&test_rca_domain(), PrivateKeySigner::random())
+            .unwrap()
+            .abi_encode();
+        let mut unreadable = test_rca_with_nonce(service_provider, 2)
+            .sign(&test_rca_domain(), test_signer())
+            .unwrap();
+        unreadable.signature = vec![0xAB; 10].into();
+        let mut for_another_indexer = test_rca_with_nonce(service_provider, 3);
+        for_another_indexer.serviceProvider = Address::repeat_byte(0x22);
+        let mut expired = test_rca_with_nonce(service_provider, 4);
+        expired.deadline = 1;
+        let refused_first = [
+            untrusted,
+            unreadable.abi_encode(),
+            rca_to_wire_bytes(for_another_indexer),
+            rca_to_wire_bytes(expired),
+        ];
+
+        // Act
+        let mut errors = Vec::new();
+        for proposal in refused_first {
+            errors.push(
+                super::validate_and_create_rca(ctx.clone(), &service_provider, proposal).await,
+            );
+        }
+        let trusted = rca_to_wire_bytes(test_rca_with_nonce(service_provider, 5));
+        let accepted = super::validate_and_create_rca(ctx, &service_provider, trusted).await;
+
+        // Assert
+        assert!(
+            matches!(errors[0], Err(DipsError::InsufficientEscrow { .. })),
+            "got: {:?}",
+            errors[0]
+        );
+        assert!(
+            matches!(errors[1], Err(DipsError::InvalidSignature(_))),
+            "got: {:?}",
+            errors[1]
+        );
+        assert!(
+            matches!(errors[2], Err(DipsError::UnexpectedServiceProvider { .. })),
+            "got: {:?}",
+            errors[2]
+        );
+        assert!(
+            matches!(errors[3], Err(DipsError::DeadlineExpired { .. })),
+            "got: {:?}",
+            errors[3]
+        );
+        assert!(accepted.is_ok(), "got: {accepted:?}");
     }
 
     #[test]
@@ -778,7 +1014,7 @@ mod test {
     /// Shared test vector with dipper (dipper-rpc/src/indexer.rs).
     /// Both repos must produce the same bytes16 for this input.
     /// If this test fails, the derivation has drifted from the on-chain
-    /// contract and/or from dipper -- cancellations and agreement
+    /// contract and/or from dipper: cancellations and agreement
     /// matching will break silently.
     #[test]
     fn test_derive_agreement_id_shared_vector() {
@@ -1032,6 +1268,7 @@ mod test {
             rca_store: Arc::new(InMemoryRcaStore::default()),
             ipfs_fetcher: Arc::new(MockIpfsFetcher {
                 network: "unsupported-network".to_string(),
+                ..Default::default()
             }),
             price_calculator: Arc::new(PriceCalculator::new(
                 HashSet::from(["mainnet".to_string()]),
@@ -1043,6 +1280,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         });
@@ -1221,6 +1459,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         });
@@ -1236,6 +1475,87 @@ mod test {
             "Expected SubgraphManifestUnavailable error, got: {:?}",
             result
         );
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_create_rca_missing_linked_file() {
+        // Arrange: manifest resolves, but one file it links is gone from IPFS.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: Arc::new(InMemoryRcaStore::default()),
+            ipfs_fetcher: Arc::new(MockIpfsFetcher {
+                linked_files: vec!["QmSchema".to_string(), "QmMapping".to_string()],
+                missing_files: vec!["QmMapping".to_string()],
+                ..Default::default()
+            }),
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
+        });
+
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert
+        assert!(
+            matches!(result, Err(DipsError::SubgraphManifestUnavailable(_))),
+            "Expected SubgraphManifestUnavailable error, got: {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_create_rca_all_linked_files_resolve() {
+        // Arrange: manifest links files and every one is retrievable.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: Arc::new(InMemoryRcaStore::default()),
+            ipfs_fetcher: Arc::new(MockIpfsFetcher {
+                linked_files: vec!["QmSchema".to_string(), "QmMapping".to_string()],
+                ..Default::default()
+            }),
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
+        });
+
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert
+        assert!(result.is_ok(), "Expected acceptance, got: {:?}", result);
     }
 
     #[tokio::test]
@@ -1260,6 +1580,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         });
@@ -1299,6 +1620,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         });
@@ -1338,6 +1660,7 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
             escrow_source: Arc::new(StaticEscrow::default()),
             min_escrow_wei: U256::ZERO,
         });
@@ -1429,6 +1752,283 @@ mod test {
         );
     }
 
+    // =========================================================================
+    // Early replay / idempotency check (before the IPFS fetch)
+    // =========================================================================
+
+    use crate::{ipfs::GraphManifest, ipfs::IpfsFetcher, PROTOCOL_VERSION};
+
+    /// IPFS fetcher that fails the test if reached. Proves the replay
+    /// short-circuit returns before any manifest download.
+    #[derive(Debug)]
+    struct PanicIpfsFetcher;
+
+    #[async_trait::async_trait]
+    impl IpfsFetcher for PanicIpfsFetcher {
+        async fn fetch(&self, _file: &str) -> Result<GraphManifest, DipsError> {
+            panic!("IPFS fetch must not run on the replay short-circuit path");
+        }
+
+        async fn verify_file(&self, _file: &str) -> Result<(), DipsError> {
+            panic!("IPFS verification must not run on the replay short-circuit path");
+        }
+    }
+
+    /// Build a context whose store is the supplied seeded one and whose IPFS
+    /// fetcher panics if called, so a reached download surfaces as a test panic.
+    fn context_with_store_and_panic_fetcher(
+        store: Arc<InMemoryRcaStore>,
+    ) -> Arc<DipsServerContext> {
+        Arc::new(DipsServerContext {
+            rca_store: store,
+            ipfs_fetcher: Arc::new(PanicIpfsFetcher),
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
+        })
+    }
+
+    /// Overwrite the status of the single seeded row, for the accepted/rejected cases.
+    async fn set_status(store: &InMemoryRcaStore, status: &str) {
+        let mut data = store.data.write().await;
+        data[0].3 = status.to_string();
+    }
+
+    #[tokio::test]
+    async fn test_replay_first_time_runs_full_pipeline() {
+        // Arrange: empty store, real mock fetcher; this is the non-replay path.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let ctx = create_test_context();
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
+    #[tokio::test]
+    async fn test_replay_identical_pending_accepts_without_fetch() {
+        // Arrange: seed the identical bytes as a pending row.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, rca_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let ctx = context_with_store_and_panic_fetcher(store);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert: replays the prior accept, panicking fetcher proves no download.
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
+    #[tokio::test]
+    async fn test_replay_identical_accepted_accepts_without_fetch() {
+        // Arrange: seed identical bytes, then promote the row to accepted.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, rca_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        set_status(&store, "accepted").await;
+        let ctx = context_with_store_and_panic_fetcher(store);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
+    #[tokio::test]
+    async fn test_replay_identical_completed_accepts_without_fetch() {
+        // Arrange: seed identical bytes, then mark the row completed (the status
+        // the agent sets when an agreement goes live on-chain and is retired).
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, rca_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        set_status(&store, "completed").await;
+        let ctx = context_with_store_and_panic_fetcher(store);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert: a completed proposal replays Ok, not a ReplayConflict.
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
+    #[tokio::test]
+    async fn test_replay_identical_rejected_rerejects_without_fetch() {
+        // Arrange: seed identical bytes, then mark the row rejected.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, rca_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        set_status(&store, "rejected").await;
+        let ctx = context_with_store_and_panic_fetcher(store);
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert
+        assert!(matches!(result, Err(DipsError::ReplayRejected { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_replay_same_id_different_bytes_conflicts_without_fetch() {
+        // Arrange: seed one payload, then submit a different payload sharing the id.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+
+        // Same id preimage (payer, dataService, serviceProvider, deadline, nonce),
+        // different terms so the wire bytes differ.
+        let seeded = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let conflicting =
+            create_test_rca(payer, service_provider, U256::from(999), U256::from(100));
+        let agreement_id = derive_agreement_id(&seeded);
+        assert_eq!(agreement_id, derive_agreement_id(&conflicting));
+
+        let seeded_bytes = rca_to_wire_bytes(seeded);
+        let conflicting_bytes = rca_to_wire_bytes(conflicting);
+        assert_ne!(seeded_bytes, conflicting_bytes);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, seeded_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let ctx = context_with_store_and_panic_fetcher(store.clone());
+
+        // Act
+        let result =
+            super::validate_and_create_rca(ctx, &service_provider, conflicting_bytes).await;
+
+        // Assert: conflict reported and the stored row is left unchanged.
+        assert!(matches!(result, Err(DipsError::ReplayConflict { .. })));
+        let stored = store.lookup(agreement_id).await.unwrap().unwrap();
+        assert_eq!(stored.signed_payload, seeded_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_replay_lookup_error_fails_open_and_validates() {
+        // Arrange: a store whose lookup errors but whose write succeeds, paired
+        // with a real fetcher so validation can run to completion.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: Arc::new(LookupFailsStore),
+            ipfs_fetcher: Arc::new(MockIpfsFetcher::default()),
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
+        });
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert: the swallowed lookup error still lets validation run to an
+        // accept, rather than surfacing as a rejection.
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
+    #[tokio::test]
+    async fn test_replay_accepts_even_when_at_capacity() {
+        // Arrange: a recorded pending proposal with the per-24h cap already at
+        // one, so the capacity check alone would reject. The panicking fetcher
+        // proves the replay short-circuits before any manifest download.
+        let payer = Address::repeat_byte(0x42);
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let agreement_id = derive_agreement_id(&rca);
+        let rca_bytes = rca_to_wire_bytes(rca);
+
+        let store = Arc::new(InMemoryRcaStore::default());
+        store
+            .store_rca(agreement_id, rca_bytes.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let ctx = Arc::new(DipsServerContext {
+            rca_store: store,
+            ipfs_fetcher: Arc::new(PanicIpfsFetcher),
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: Some(1),
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
+        });
+
+        // Act
+        let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
+
+        // Assert: the prior accept comes back rather than CapacityExceeded.
+        assert_eq!(result.unwrap(), agreement_id);
+    }
+
     /// Build a context backed by `store` with the per-24h cap set to `max`.
     fn capacity_ctx(store: Arc<dyn RcaStore>, max: Option<u64>) -> Arc<DipsServerContext> {
         Arc::new(DipsServerContext {
@@ -1444,6 +2044,9 @@ mod test {
             rca_domain: test_rca_domain(),
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: max,
+            proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            min_escrow_wei: U256::ZERO,
         })
     }
 
@@ -1471,6 +2074,13 @@ mod test {
             version: u64,
         ) -> Result<(), DipsError> {
             self.0.store_rca(agreement_id, signed_rca, version).await
+        }
+
+        async fn lookup(
+            &self,
+            agreement_id: uuid::Uuid,
+        ) -> Result<Option<crate::store::StoredProposal>, DipsError> {
+            self.0.lookup(agreement_id).await
         }
 
         async fn count_since(&self, _window: std::time::Duration) -> Result<u64, DipsError> {

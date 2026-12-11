@@ -13,7 +13,7 @@ jobs:
     container:
       image: rust:1.90-bookworm
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup component add rustfmt
       - run: cargo fmt --all -- --check
 
@@ -25,7 +25,7 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres@postgres:5432
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install libsasl2-dev
         run: apt-get update && apt-get install -y libsasl2-dev
       - name: Install protobuf compiler
@@ -39,7 +39,7 @@ jobs:
           echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Run sccache-cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - run: rustup component add clippy
       - run: cargo clippy --all-features --all-targets -- -A dead-code -D warnings
@@ -54,7 +54,7 @@ jobs:
       CI: true
       DOCKER_HOST: unix:///var/run/docker.sock
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Docker CLI and verify
         run: |
           curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.2.1.tgz | tar xz --strip-components=1 -C /usr/local/bin docker/docker
@@ -74,14 +74,14 @@ jobs:
           echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Run sccache-cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Run tests and generate coverage report
         run: cargo llvm-cov test --all-features --workspace --lcov --output-path lcov.info
       - name: Upload coverage to Coveralls
-        uses: coverallsapp/github-action@648a8eb78e6d50909eff900e4ec85cab4524a45b # v2.3.6
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
         with:
           file: ./lcov.info
 
@@ -95,7 +95,7 @@ jobs:
     env:
       DOCKER_HOST: unix:///var/run/docker.sock
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Docker CLI and verify
         run: |
           curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.2.1.tgz | tar xz --strip-components=1 -C /usr/local/bin docker/docker
@@ -115,7 +115,7 @@ jobs:
           echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Run sccache-cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Test documentation code snippets
         run: cargo test --doc --all-features --workspace

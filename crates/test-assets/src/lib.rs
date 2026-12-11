@@ -38,7 +38,7 @@ macro_rules! assert_while_retry {
             "Assertion was not true while retrying every 50 milliseconds up to 1 second.",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(50)
-        );
+        )
     };
     ($assertion:expr, $msg:expr, $timeout:expr, $sleep:expr) => {
         if tokio::time::timeout($timeout, async {

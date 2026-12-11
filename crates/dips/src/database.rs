@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! PostgreSQL implementation of [`RcaStore`](crate::store::RcaStore).
+//! PostgreSQL implementation of [`RcaStore`].
 //!
 //! This module provides [`PsqlRcaStore`], which persists validated RCA proposals
 //! to the `pending_rca_proposals` table. The indexer-agent queries this table
@@ -22,6 +22,14 @@
 //! 2. indexer-agent queries pending proposals
 //! 3. Agent validates allocation availability, accepts on-chain
 //! 4. Agent updates status to "accepted" or "rejected"
+//! 5. Once an accepted agreement finishes, the agent marks it "completed"
+//!
+//! Steps 2 to 5 are the indexer-agent's side of the contract and live in that
+//! separate repository; the only status this crate ever writes is "pending".
+//!
+//! The optional `max_new_agreements_per_24h` cap counts only "pending" and
+//! "accepted" rows from the last 24 hours, so reaching "completed" or "rejected"
+//! frees capacity again.
 //!
 //! # Idempotency
 //!
@@ -35,10 +43,13 @@
 use std::{any::Any, time::Duration};
 
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{store::RcaStore, DipsError};
+use crate::{
+    store::{RcaStore, StoredProposal},
+    DipsError,
+};
 
 /// PostgreSQL implementation of RcaStore for RecurringCollectionAgreement.
 #[derive(Debug)]
@@ -71,10 +82,25 @@ impl RcaStore for PsqlRcaStore {
         Ok(())
     }
 
+    async fn lookup(&self, agreement_id: Uuid) -> Result<Option<StoredProposal>, DipsError> {
+        let row =
+            sqlx::query("SELECT status, signed_payload FROM pending_rca_proposals WHERE id = $1")
+                .bind(agreement_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| DipsError::UnknownError(e.into()))?;
+
+        Ok(row.map(|row| StoredProposal {
+            status: row.get("status"),
+            signed_payload: row.get("signed_payload"),
+        }))
+    }
+
     async fn count_since(&self, window: Duration) -> Result<u64, DipsError> {
         // Count live agreements only: 'pending' (awaiting the agent) and 'accepted'.
-        // The agent records rejected and expired proposals as 'rejected', so they
-        // drop out. NOW() is the DB clock, so the window ignores host clock skew.
+        // The agent records rejected and expired proposals as 'rejected' and finished
+        // ones as 'completed', so neither counts. NOW() is the DB clock, so the window
+        // ignores host clock skew.
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pending_rca_proposals
              WHERE status IN ('pending', 'accepted')
@@ -98,6 +124,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::PROTOCOL_VERSION;
 
     /// Insert a proposal row with `status`, created `hours_ago` before the DB clock.
     async fn insert_at(pool: &PgPool, id: Uuid, hours_ago: i64, status: &str) {
@@ -112,6 +139,35 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    // Needs Docker; skipped locally, runs on CI.
+    #[tokio::test]
+    async fn test_lookup_roundtrip() {
+        // Arrange
+        let test_db = test_assets::setup_shared_test_db().await;
+        let store = PsqlRcaStore {
+            pool: test_db.pool.clone(),
+        };
+        let id = Uuid::now_v7();
+        let payload = vec![1u8, 2, 3, 4, 5];
+
+        // Act + Assert: absent id resolves to None.
+        assert!(store.lookup(id).await.unwrap().is_none());
+
+        // Act + Assert: after store_rca the row is found with default status.
+        store
+            .store_rca(id, payload.clone(), PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let found = store.lookup(id).await.unwrap();
+        assert_eq!(
+            found,
+            Some(StoredProposal {
+                status: "pending".to_string(),
+                signed_payload: payload,
+            })
+        );
     }
 
     // Exercises the rolling-window SQL against a real Postgres (testcontainers);

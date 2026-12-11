@@ -4,6 +4,33 @@
 
 
 
+## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.1...indexer-tap-agent-v2.2.2) (2026-11-23)
+
+
+### Bug Fixes
+
+* ship Debian trixie runtime images ([#1127](https://github.com/graphprotocol/indexer-rs/issues/1127)) ([e1df064](https://github.com/graphprotocol/indexer-rs/commit/e1df064c1657fad811580bd23d2dce43b5aa4161))
+
+## [2.2.1](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.0...indexer-tap-agent-v2.2.1) (2026-07-16)
+
+
+### Bug Fixes
+
+* stop losing invalid payment receipts on a failed write ([#1047](https://github.com/graphprotocol/indexer-rs/issues/1047)) ([1947b18](https://github.com/graphprotocol/indexer-rs/commit/1947b18c934d3b9de91b734c413fd01c3154f341))
+* **tap:** wait for RAV processing to finish before counting receipts ([#1046](https://github.com/graphprotocol/indexer-rs/issues/1046)) ([b8a5b04](https://github.com/graphprotocol/indexer-rs/commit/b8a5b04bda7b448002033880420a7baf23f94bdc))
+
+## [2.2.0](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.1.0...indexer-tap-agent-v2.2.0) (2026-06-03)
+
+
+### Features
+
+* advertise DIPs prices via /dips/info endpoint ([#1037](https://github.com/graphprotocol/indexer-rs/issues/1037)) ([6abdf97](https://github.com/graphprotocol/indexer-rs/commit/6abdf97f949a23d91fa890c082417f7d17cc9b3d))
+
+
+### Performance Improvements
+
+* explicitly cast char(n) types in tap receipts table queries ([#1022](https://github.com/graphprotocol/indexer-rs/issues/1022)) ([e5c6b62](https://github.com/graphprotocol/indexer-rs/commit/e5c6b62bde468602f6b077c931aec9e9b26494d4))
+
 ## [2.1.0](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.0.2...indexer-tap-agent-v2.1.0) (2026-04-20)
 
 

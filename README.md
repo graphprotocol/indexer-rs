@@ -150,6 +150,13 @@ We follow semantic versioning to ensure backward compatibility and minimize brea
 
 By following these steps, you can take advantage of new features and improvements while maintaining the stability of your system.
 
+### Settings that no longer accept 0
+
+Older example configs set `max_signers_per_payer = 0` for no limit, and `max_data_staleness_mins = 0` to turn off the check on how old the network subgraph's data is. Both settings now refuse 0, so indexer-service and tap-agent will not start until the setting is changed, whether it is a line in the config file or an environment variable:
+
+- `max_signers_per_payer`: remove the setting for no limit, or set a positive cap.
+- `max_data_staleness_mins`: remove the setting for the default of 30 minutes, or set a positive number of minutes. The check can no longer be turned off.
+
 ## Contributing
 
 We welcome contributions to `indexer-rs`!
@@ -240,7 +247,7 @@ The TAP Agent is an actor-based system powered by [ractor](https://crates.io/cra
 | `indexer-allocation`     | Shared structs and logic related to subgraph allocations in The Graph.                       |
 | `indexer-attestation`    | Provides tools for generating and verifying attestations for requests and responses.         |
 | `indexer-config`         | Parses shared configuration used by both `indexer-service-rs` and `indexer-tap-agent`.       |
-| `indexer-dips`           | (WIP) Library for managing DIPS (Distributed Indexing Payment System).                       |
+| `indexer-dips`           | (WIP) Library for managing DIPs (Direct Indexing Payments).                       |
 | `indexer-monitor`        | Monitors subgraphs through polling and updates shared state with reactive components.        |
 | `indexer-query`          | Type-safe GraphQL queries, leveraging [graphql-client](https://github.com/graphql-rust/graphql-client). |
 | `indexer-service-rs`     | Subgraph service application that handles payments, routes queries to graph-node, and creates attestations. |
