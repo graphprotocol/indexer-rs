@@ -3,7 +3,7 @@
 
 //! # tracker
 //!
-//! This is the heart of tap-agent, every decision depends on these trackers.
+//! This is the heart of graph-tally-agent, every decision depends on these trackers.
 //!
 //! There are two main trackers: [SimpleFeeTracker] [SenderFeeTracker].
 //! Each of them enable certain methods that allows fine-grained control over what are the

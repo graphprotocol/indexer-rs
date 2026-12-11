@@ -6,6 +6,6 @@
   "packages": {
     "crates/config": {},
     "crates/service": {},
-    "crates/tap-agent": {}
+    "crates/graph-tally-agent": {}
   }
 }

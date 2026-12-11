@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-use indexer_tap_agent::{agent, metrics, CONFIG};
+use graph_tally_agent::{agent, metrics, CONFIG};
 use ractor::ActorStatus;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -14,7 +14,7 @@ async fn main() -> anyhow::Result<()> {
         "/opt/profiling/tap-agent".to_string(),
         150,
         120,
-        Some("Tap-agent service".to_string()),
+        Some("graph-tally-agent service".to_string()),
     ) {
         // If profiling fails, log the error
         // but continue running the application
@@ -35,9 +35,9 @@ async fn main() -> anyhow::Result<()> {
 
     let (manager, handler) = agent::start_agent()
         .await
-        .with_context(|| "Failed to start TAP agent")?;
+        .with_context(|| "Failed to start graph-tally-agent")?;
 
-    tracing::info!("TAP Agent started.");
+    tracing::info!("graph-tally-agent started.");
 
     tokio::spawn(metrics::run_server(CONFIG.metrics.port));
     tracing::info!("Metrics port opened");

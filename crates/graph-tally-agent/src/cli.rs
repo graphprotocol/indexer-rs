@@ -19,7 +19,7 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 #[command(version)]
 pub struct Cli {
     /// Path to the configuration file.
-    /// See https://github.com/graphprotocol/indexer-rs/tree/main/tap-agent for examples.
+    /// See https://github.com/graphprotocol/indexer-rs/tree/main/crates/config for examples.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub config: Option<PathBuf>,
 }

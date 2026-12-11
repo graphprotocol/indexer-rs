@@ -3,8 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use indexer_monitor::EscrowAccounts;
-use indexer_tap_agent::{
+use graph_tally_agent::{
     agent::{
         sender_account::SenderAccountMessage,
         sender_accounts_manager::{AllocationId, SenderAccountsManagerMessage},
@@ -15,6 +14,7 @@ use indexer_tap_agent::{
         ESCROW_VALUE,
     },
 };
+use indexer_monitor::EscrowAccounts;
 use ractor::{ActorRef, ActorStatus};
 use serde_json::json;
 use test_assets::{assert_while_retry, flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};

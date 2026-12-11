@@ -33,7 +33,7 @@ With the following typical configuration values:
 - `trigger_value_divisor` = 10
 - Resulting `trigger_value` = 2 GRT
 
-When the total accumulated receipt value outside the buffer period exceeds this `trigger_value` (2 GRT in this example), a RAV request is triggered. This is defined in the [condition](https://github.com/graphprotocol/indexer-rs/blob/main/crates/tap-agent/src/agent/sender_account.rs#L1114-L1123):
+When the total accumulated receipt value outside the buffer period exceeds this `trigger_value` (2 GRT in this example), a RAV request is triggered. This is defined in the [condition](https://github.com/graphprotocol/indexer-rs/blob/main/crates/graph-tally-agent/src/agent/sender_account.rs#L1114-L1123):
 
 ```rust
 if !state.backoff_info.in_backoff() && total_fee_outside_buffer >= state.config.trigger_value {
@@ -137,11 +137,11 @@ The TAP Agent configuration determines when RAVs are requested. The most critica
 # Maximum value allowed in a single receipt (in GRT)
 max_receipt_value_grt = "0.001"
 
-[tap]
+[graph_tally]
 # Maximum amount willing to lose (in GRT)
 max_amount_willing_to_lose_grt = 1000  # Can be 20 or 1000 depending on config
 
-[tap.rav_request]
+[graph_tally.rav_request]
 # Determines the trigger threshold: max_amount_willing_to_lose_grt / trigger_value_divisor
 trigger_value_divisor = 500_000  # With max_amount_willing_to_lose_grt=1000, gives 0.002 GRT trigger
 
@@ -174,10 +174,10 @@ For practical testing purposes, adjust these values:
 Example test-friendly configuration:
 
 ```toml
-[tap]
+[graph_tally]
 max_amount_willing_to_lose_grt = 1000
 
-[tap.rav_request]
+[graph_tally.rav_request]
 trigger_value_divisor = 500_000  # Makes trigger_value = 0.002 GRT
 timestamp_buffer_secs = 60       # Receipts must be 60 seconds old to count
 ```

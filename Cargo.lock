@@ -3647,6 +3647,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-tally-agent"
+version = "2.2.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bigdecimal",
+ "bon 3.9.3",
+ "clap",
+ "educe",
+ "futures",
+ "futures-util",
+ "graph-tally-agent",
+ "graph_tally_aggregator",
+ "graph_tally_core",
+ "graph_tally_graph",
+ "graphql_client",
+ "indexer-allocation",
+ "indexer-config",
+ "indexer-monitor",
+ "indexer-query",
+ "indexer-receipt",
+ "indexer-watcher",
+ "insta",
+ "itertools 0.14.0",
+ "profiler",
+ "prometheus 0.13.4",
+ "ractor",
+ "rand 0.9.5",
+ "reqwest 0.12.24",
+ "rstest",
+ "ruint",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sqlx",
+ "stdext",
+ "tempfile",
+ "test-assets",
+ "test-log",
+ "thegraph-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic 0.14.6",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+ "wiremock-grpc",
+]
+
+[[package]]
 name = "graph_tally_aggregator"
 version = "0.8.0"
 source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
@@ -4631,57 +4682,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
-]
-
-[[package]]
-name = "indexer-tap-agent"
-version = "2.2.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bigdecimal",
- "bon 3.9.3",
- "clap",
- "educe",
- "futures",
- "futures-util",
- "graph_tally_aggregator",
- "graph_tally_core",
- "graph_tally_graph",
- "graphql_client",
- "indexer-allocation",
- "indexer-config",
- "indexer-monitor",
- "indexer-query",
- "indexer-receipt",
- "indexer-tap-agent",
- "indexer-watcher",
- "insta",
- "itertools 0.14.0",
- "profiler",
- "prometheus 0.13.4",
- "ractor",
- "rand 0.9.5",
- "reqwest 0.12.24",
- "rstest",
- "ruint",
- "serde",
- "serde_json",
- "serial_test",
- "sqlx",
- "stdext",
- "tempfile",
- "test-assets",
- "test-log",
- "thegraph-core",
- "thiserror 2.0.21",
- "tokio",
- "tonic 0.14.6",
- "tracing",
- "tracing-subscriber",
- "wiremock",
- "wiremock-grpc",
 ]
 
 [[package]]
