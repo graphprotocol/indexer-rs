@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQL;
 use axum::{
-    extract::MatchedPath,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::Request,
     middleware::{from_fn, from_fn_with_state},
     routing::{get, post, post_service},
@@ -396,8 +396,10 @@ impl ServiceRouter {
             .merge(misc_routes)
             .merge(subgraphs_route)
             .merge(extra_routes)
-            // The /cost GraphQL route reads its body directly, which skips axum's own limit.
+            // The /cost GraphQL route reads its body directly, which skips axum's own limit. So
+            // both are set: this layer for routes like it, axum's for routes that read via axum.
             .layer(RequestBodyLimitLayer::new(max_request_body_size))
+            .layer(DefaultBodyLimit::max(max_request_body_size))
             .layer(cors_layer)
             .layer(tracing_layer);
 
