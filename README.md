@@ -150,6 +150,13 @@ We follow semantic versioning to ensure backward compatibility and minimize brea
 
 By following these steps, you can take advantage of new features and improvements while maintaining the stability of your system.
 
+### Settings that no longer accept 0
+
+Older example configs set `max_signers_per_payer = 0` for no limit, and `max_data_staleness_mins = 0` to turn off the check on how old the network subgraph's data is. Both settings now refuse 0, so indexer-service and tap-agent will not start until the setting is changed, whether it is a line in the config file or an environment variable:
+
+- `max_signers_per_payer`: remove the setting for no limit, or set a positive cap.
+- `max_data_staleness_mins`: remove the setting for the default of 30 minutes, or set a positive number of minutes. The check can no longer be turned off.
+
 ## Contributing
 
 We welcome contributions to `indexer-rs`!

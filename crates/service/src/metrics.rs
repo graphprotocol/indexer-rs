@@ -5,15 +5,14 @@ use std::{net::SocketAddr, sync::LazyLock};
 
 use axum::{routing::get, serve, Router};
 use prometheus::{
-    register_counter_vec, register_histogram_vec, CounterVec, HistogramVec, TextEncoder,
+    register_counter_vec, register_histogram_vec, register_int_gauge, CounterVec, HistogramVec,
+    IntGauge, TextEncoder,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
 
-/// Metric registered in global registry for
-/// indexer query handler
-///
-/// Labels: "deployment", "allocation", "sender"
+/// Indexer query handler latency, in the global registry.
+/// Labels: "deployment", "allocation", "sender", "status_code"
 pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
         "indexer_query_handler_seconds",
@@ -23,15 +22,24 @@ pub static HANDLER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Metric registered in global registry for
-/// Failed receipt checks
-///
+/// Failed receipt checks, in the global registry.
 /// Labels: "deployment", "allocation", "sender"
 pub static FAILED_RECEIPT: LazyLock<CounterVec> = LazyLock::new(|| {
     register_counter_vec!(
         "indexer_receipt_failed_total",
         "Failed receipt checks",
         &["deployment", "allocation", "sender"]
+    )
+    .unwrap()
+});
+
+/// 1 once the DIPs gRPC server is listening; 0 when DIPs is configured but failed to start or
+/// its server stopped (the service then runs without DIPs). Not exported when DIPs is not
+/// configured, so alerting on 0 is safe for DIPs operators.
+pub static DIPS_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "indexer_dips_enabled",
+        "1 if the DIPs gRPC server is running; 0 if DIPs is configured but is not running"
     )
     .unwrap()
 });
