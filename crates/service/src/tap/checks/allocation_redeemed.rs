@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use sqlx::{postgres::PgListener, PgPool, Row};
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::{alloy::primitives::Address, CollectionId};
 
 use crate::{
@@ -225,7 +225,7 @@ impl AllocationRedeemedCheck {
 impl Check<TapReceipt> for AllocationRedeemedCheck {
     async fn check(
         &self,
-        ctx: &tap_core::receipt::Context,
+        ctx: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let Sender(sender) = ctx
@@ -254,8 +254,8 @@ impl Drop for AllocationRedeemedCheck {
 
 #[cfg(test)]
 mod tests {
+    use graph_tally_core::receipt::{checks::Check, Context};
     use sqlx::PgPool;
-    use tap_core::receipt::{checks::Check, Context};
     use test_assets::{
         create_signed_receipt_v2, COLLECTION_ID_0, INDEXER_ADDRESS, TAP_SENDER, VERIFIER_ADDRESS,
     };

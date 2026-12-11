@@ -3124,7 +3124,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3644,6 +3644,142 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "graph-tally-agent"
+version = "2.2.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bigdecimal",
+ "bon 3.9.3",
+ "clap",
+ "educe",
+ "futures",
+ "futures-util",
+ "graph-tally-agent",
+ "graph_tally_aggregator",
+ "graph_tally_core",
+ "graph_tally_graph",
+ "graphql_client",
+ "indexer-allocation",
+ "indexer-config",
+ "indexer-monitor",
+ "indexer-query",
+ "indexer-receipt",
+ "indexer-watcher",
+ "insta",
+ "itertools 0.14.0",
+ "profiler",
+ "prometheus 0.13.4",
+ "ractor",
+ "rand 0.9.5",
+ "reqwest 0.12.24",
+ "rstest",
+ "ruint",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sqlx",
+ "stdext",
+ "tempfile",
+ "test-assets",
+ "test-log",
+ "thegraph-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic 0.14.6",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+ "wiremock-grpc",
+]
+
+[[package]]
+name = "graph_tally_aggregator"
+version = "0.8.0"
+source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "futures-util",
+ "graph_tally_core",
+ "graph_tally_graph",
+ "hyper 1.7.0",
+ "jsonrpsee",
+ "lazy_static",
+ "log",
+ "prometheus 0.14.0",
+ "prost 0.14.4",
+ "rayon",
+ "rdkafka 0.37.0",
+ "serde",
+ "serde_json",
+ "strum 0.27.2",
+ "thegraph-core",
+ "tokio",
+ "tonic 0.14.6",
+ "tonic-build",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tower-http",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "graph_tally_core"
+version = "7.0.0"
+source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "graph_tally_eip712_message",
+ "graph_tally_graph",
+ "graph_tally_receipt",
+ "rand 0.9.5",
+ "thegraph-core",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "graph_tally_eip712_message"
+version = "1.0.0"
+source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
+dependencies = [
+ "serde",
+ "thegraph-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "graph_tally_graph"
+version = "1.0.0"
+source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
+dependencies = [
+ "graph_tally_eip712_message",
+ "graph_tally_receipt",
+ "rand 0.9.5",
+ "serde",
+ "thegraph-core",
+]
+
+[[package]]
+name = "graph_tally_receipt"
+version = "2.0.0"
+source = "git+https://github.com/graphprotocol/graph-tally?rev=acc465b865bda96b5655d948187f59248ea5912a#acc465b865bda96b5655d948187f59248ea5912a"
+dependencies = [
+ "anyhow",
+ "anymap3",
+ "async-trait",
+ "graph_tally_eip712_message",
+ "serde",
+ "thegraph-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4177,7 +4313,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.1",
+ "socket2 0.5.10",
  "system-configuration 0.6.1",
  "tokio",
  "tower-service",
@@ -4477,8 +4613,8 @@ name = "indexer-receipt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "tap_core",
- "tap_graph",
+ "graph_tally_core",
+ "graph_tally_graph",
  "thegraph-core",
 ]
 
@@ -4504,6 +4640,9 @@ dependencies = [
  "futures",
  "governor",
  "graph-networks-registry",
+ "graph_tally_aggregator",
+ "graph_tally_core",
+ "graph_tally_graph",
  "graphql 0.3.0",
  "graphql_client",
  "hex-literal",
@@ -4526,9 +4665,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "tap_aggregator",
- "tap_core",
- "tap_graph",
  "test-assets",
  "test-log",
  "thegraph-core",
@@ -4546,57 +4682,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
-]
-
-[[package]]
-name = "indexer-tap-agent"
-version = "2.2.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bigdecimal",
- "bon 3.9.3",
- "clap",
- "educe",
- "futures",
- "futures-util",
- "graphql_client",
- "indexer-allocation",
- "indexer-config",
- "indexer-monitor",
- "indexer-query",
- "indexer-receipt",
- "indexer-tap-agent",
- "indexer-watcher",
- "insta",
- "itertools 0.14.0",
- "profiler",
- "prometheus 0.13.4",
- "ractor",
- "rand 0.9.5",
- "reqwest 0.12.24",
- "rstest",
- "ruint",
- "serde",
- "serde_json",
- "serial_test",
- "sqlx",
- "stdext",
- "tap_aggregator",
- "tap_core",
- "tap_graph",
- "tempfile",
- "test-assets",
- "test-log",
- "thegraph-core",
- "thiserror 2.0.21",
- "tokio",
- "tonic 0.14.6",
- "tracing",
- "tracing-subscriber",
- "wiremock",
- "wiremock-grpc",
 ]
 
 [[package]]
@@ -4675,6 +4760,9 @@ dependencies = [
  "base64 0.22.1",
  "bigdecimal",
  "clap",
+ "graph_tally_aggregator",
+ "graph_tally_core",
+ "graph_tally_graph",
  "num_cpus",
  "prost 0.14.4",
  "rand 0.9.5",
@@ -4684,9 +4772,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "tap_aggregator",
- "tap_core",
- "tap_graph",
  "thegraph-core",
  "tokio",
  "toml 0.8.23",
@@ -4743,9 +4828,9 @@ checksum = "469fb0b9cefa57e3ef31275ee7cacb78f2fdca44e4765491884a2b119d4eb130"
 
 [[package]]
 name = "iri-string"
-version = "0.7.8"
+version = "0.7.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc5ebe9c3a1a7a5127f920a418f7585e9e758e911d0466ed004f393b0e380b2"
+checksum = "63dd64ed620602c31575791a8799dec37451f7787ac6c191be72d74719caa4b4"
 dependencies = [
  "memchr",
  "serde",
@@ -4759,7 +4844,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5646,7 +5731,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5957,7 +6042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -6794,7 +6879,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.34",
- "socket2 0.6.1",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6831,7 +6916,7 @@ dependencies = [
  "cfg_aliases 0.2.1",
  "libc",
  "once_cell",
- "socket2 0.6.1",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.52.0",
 ]
@@ -7475,7 +7560,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8791,95 +8876,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
-name = "tap_aggregator"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcbc66b55cef7e0950840444891ee13ab7d6102f19d77454f8634f4c0d61a3fa"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "futures-util",
- "hyper 1.7.0",
- "jsonrpsee",
- "lazy_static",
- "log",
- "prometheus 0.14.0",
- "prost 0.14.4",
- "rayon",
- "rdkafka 0.37.0",
- "serde",
- "serde_json",
- "strum 0.27.2",
- "tap_core",
- "tap_graph",
- "thegraph-core",
- "tokio",
- "tonic 0.14.6",
- "tonic-build",
- "tonic-prost",
- "tonic-prost-build",
- "tower",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "tap_core"
-version = "6.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee580051c083d026d65249338e04641d52926943f4534ec15f153db6d88fb012"
-dependencies = [
- "anyhow",
- "async-trait",
- "rand 0.9.5",
- "tap_eip712_message",
- "tap_graph",
- "tap_receipt",
- "thegraph-core",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "tap_eip712_message"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45dffcbafc7523222372c1a19903bfd92e4850bc7dae1b7ef5c47aa64678ed1c"
-dependencies = [
- "serde",
- "thegraph-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tap_graph"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8e7675a0dbc2fb3304bf0571c29e4a27dc0fd4cdaaad6d40f9bd5d43d6b919a"
-dependencies = [
- "rand 0.9.5",
- "serde",
- "tap_eip712_message",
- "tap_receipt",
- "thegraph-core",
-]
-
-[[package]]
-name = "tap_receipt"
-version = "1.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dd4af81d35ff55d8acdb87568606c25c7ebe7a4b4b26fa727724bcc83c34dec"
-dependencies = [
- "anyhow",
- "anymap3",
- "async-trait",
- "serde",
- "tap_eip712_message",
- "thegraph-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8889,7 +8885,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8898,12 +8894,12 @@ version = "0.1.0"
 dependencies = [
  "bip39",
  "bon 3.9.3",
+ "graph_tally_core",
+ "graph_tally_graph",
  "indexer-allocation",
  "rstest",
  "sqlx",
  "stdext",
- "tap_core",
- "tap_graph",
  "testcontainers-modules",
  "thegraph-core",
  "tokio",
@@ -9488,9 +9484,9 @@ dependencies = [
 
 [[package]]
 name = "tower-http"
-version = "0.6.6"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adc82fd73de2a9722ac5da747f12383d2bfdb93591ee6c58486e0097890f05f2"
+checksum = "d4e6559d53cc268e5031cd8429d05415bc4cb4aefc4aa5d6cc35fbf5b924a1f8"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.10.0",
@@ -9502,6 +9498,7 @@ dependencies = [
  "iri-string",
  "mime",
  "pin-project-lite",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -10122,7 +10119,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

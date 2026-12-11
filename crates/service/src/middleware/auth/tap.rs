@@ -16,7 +16,7 @@ use axum::{
     http::{Request, Response},
     response::IntoResponse,
 };
-use tap_core::{
+use graph_tally_core::{
     manager::{adapters::ReceiptStore, Manager},
     receipt::Context,
 };
@@ -104,14 +104,14 @@ mod tests {
         body::Body,
         http::{Request, Response},
     };
+    use graph_tally_core::{
+        manager::Manager,
+        receipt::checks::{Check, CheckError, CheckList, CheckResult},
+    };
     use prometheus::core::Collector;
     use reqwest::StatusCode;
     use rstest::*;
     use sqlx::PgPool;
-    use tap_core::{
-        manager::Manager,
-        receipt::checks::{Check, CheckError, CheckList, CheckResult},
-    };
     use test_assets::{assert_while_retry, create_signed_receipt_v2, TAP_EIP712_DOMAIN_V2};
     use tower::{Service, ServiceBuilder, ServiceExt};
     use tower_http::auth::AsyncRequireAuthorizationLayer;
@@ -150,7 +150,7 @@ mod tests {
         impl Check<TapReceipt> for MyCheck {
             async fn check(
                 &self,
-                _: &tap_core::receipt::Context,
+                _: &graph_tally_core::receipt::Context,
                 receipt: &CheckingReceipt,
             ) -> CheckResult {
                 if receipt.signed_receipt().nonce() == FAILED_NONCE {

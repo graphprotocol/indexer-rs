@@ -6,8 +6,8 @@
 use std::str::FromStr;
 
 use anyhow::Result;
-use tap_core::{signed_message::Eip712SignedMessage, tap_eip712_domain};
-use tap_graph::v2::Receipt as V2Receipt;
+use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
+use graph_tally_graph::Receipt as V2Receipt;
 use thegraph_core::{
     alloy::{primitives::Address, signers::local::PrivateKeySigner},
     CollectionId,
@@ -25,11 +25,8 @@ pub async fn test_v2_signature_recovery() -> Result<()> {
     println!("Wallet address: {wallet_address:?}");
 
     // Create EIP-712 domain - V2 uses GraphTally
-    let domain = tap_eip712_domain(
-        CHAIN_ID,
-        Address::from_str(GRAPH_TALLY_COLLECTOR_CONTRACT)?,
-        tap_core::TapVersion::V2,
-    );
+    let domain =
+        graph_tally_eip712_domain(CHAIN_ID, Address::from_str(GRAPH_TALLY_COLLECTOR_CONTRACT)?);
     println!("Using domain: chain_id={CHAIN_ID}, verifier={GRAPH_TALLY_COLLECTOR_CONTRACT}");
 
     // Create a V2 receipt

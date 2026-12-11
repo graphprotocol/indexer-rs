@@ -6,8 +6,8 @@ edition = "2021"
 [dependencies]
 indexer-allocation = { path = "../allocation" }
 bip39.workspace = true
-tap_core.workspace = true
-tap_graph.workspace = true
+graph_tally_core.workspace = true
+graph_tally_graph.workspace = true
 thegraph-core.workspace = true
 bon.workspace = true
 sqlx.workspace = true

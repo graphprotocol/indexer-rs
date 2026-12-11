@@ -44,9 +44,9 @@ mod tests {
     };
     use axum_extra::headers::Header;
     use base64::prelude::*;
+    use graph_tally_aggregator::grpc::graph_tally::SignedReceipt;
     use prost::Message;
     use reqwest::StatusCode;
-    use tap_aggregator::grpc::v2::SignedReceipt;
     use test_assets::create_signed_receipt_v2;
     use tower::ServiceExt;
 

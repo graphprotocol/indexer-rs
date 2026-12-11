@@ -417,6 +417,6 @@ just reload
 
 ### Key Files for TAP Processing
 
-- `crates/tap-agent/src/agent/sender_accounts_manager.rs`: Notification handling
+- `crates/graph-tally-agent/src/agent/sender_accounts_manager.rs`: Notification handling
 - Database triggers: `tap_horizon_receipt_notify()` and `scalar_tap_receipt_notify()`
 - Metrics endpoint: <http://localhost:7300/metrics>
