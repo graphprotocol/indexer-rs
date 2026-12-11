@@ -148,6 +148,19 @@ pub const TAP_RECEIPT_STORAGE_BATCH_SIZE: usize = 100;
 pub const STATUS_QUERY_MAX_SELECTION_DEPTH: usize = 10;
 
 // =============================================================================
+// QUERY PRICING
+// =============================================================================
+
+/// Most fragment spreads a query may expand to before the cost model prices it.
+///
+/// The cost model follows every spread with no limit, on the request's own thread.
+/// A spread counts once for each place it is reached, so fragments that spread each
+/// other repeatedly count every copy.
+///
+/// 1,000 is far more than real queries use, and keeps pricing quick.
+pub const MAX_QUERY_FRAGMENT_SPREADS: usize = 1_000;
+
+// =============================================================================
 // MONITORING AND BACKGROUND TASKS
 // =============================================================================
 

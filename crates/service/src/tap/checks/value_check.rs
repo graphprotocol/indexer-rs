@@ -8,13 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::cost_model::CostModel;
-use anyhow::anyhow;
+use ::cost_model::{Context as AgoraContext, CostModel};
+use anyhow::{anyhow, bail};
 use bigdecimal::ToPrimitive;
 use graph_tally_core::receipt::{
     checks::{Check, CheckError, CheckResult},
     Context, WithValueAndTimestamp,
 };
+use graphql::graphql_parser::query as q;
 use sqlx::Row;
 use sqlx::{
     postgres::{PgListener, PgNotification},
@@ -25,6 +26,7 @@ use thegraph_core::DeploymentId;
 use tokio::sync::mpsc;
 
 use crate::{
+    constants::MAX_QUERY_FRAGMENT_SPREADS,
     database::cost_model,
     tap::{CheckingReceipt, TapReceipt},
 };
@@ -250,11 +252,19 @@ impl MinimumValue {
         let global_model = self.global_model.read().unwrap();
 
         let expected_value = match (subgraph_model, global_model.as_ref()) {
-            (Some(model), _) | (_, Some(model)) => model
-                .cost(&agora_query.query, &agora_query.variables)
-                .map(|fee| fee.to_u128())
-                .ok()
-                .flatten(),
+            (Some(model), _) | (_, Some(model)) => {
+                match AgoraContext::new(&agora_query.query, &agora_query.variables) {
+                    Ok(context) => {
+                        ensure_fragment_spreads_are_bounded(&context)?;
+                        model
+                            .cost_with_context(&context)
+                            .map(|fee| fee.to_u128())
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                }
+            }
             _ => None,
         };
 
@@ -338,6 +348,99 @@ impl Check<TapReceipt> for MinimumValue {
                 "Query receipt does not have the minimum value. Expected value: {}. Received value: {}.",
                 expected_value, value,
             )));
+        }
+    }
+}
+
+/// Refuses a query whose fragments spread each other in a loop, or that expands to more than
+/// [`MAX_QUERY_FRAGMENT_SPREADS`] spreads in all.
+///
+/// The cost model follows every fragment spread with no limit, on the request's own thread. A
+/// loop overflows the stack and aborts the whole service, and fragments that spread each other
+/// repeatedly keep it busy for minutes.
+fn ensure_fragment_spreads_are_bounded(context: &AgoraContext) -> anyhow::Result<()> {
+    let fragments = &context.fragments;
+    // The cost model uses the first fragment with a given name, so this does too.
+    let mut by_name = HashMap::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        by_name.entry(fragment.name).or_insert(index);
+    }
+    let spreads: Vec<Vec<usize>> = fragments
+        .iter()
+        .map(|fragment| {
+            let mut found = Vec::new();
+            collect_spreads(&fragment.selection_set, &by_name, &mut found);
+            found
+        })
+        .collect();
+
+    // Count a fragment once every fragment it spreads is counted, starting from those that
+    // spread none, so a long chain never recurses. A fragment left uncounted spreads itself,
+    // directly or through others.
+    let mut spread_by = vec![Vec::new(); fragments.len()];
+    for (fragment, targets) in spreads.iter().enumerate() {
+        for &target in targets {
+            spread_by[target].push(fragment);
+        }
+    }
+    let mut uncounted_targets: Vec<usize> = spreads.iter().map(Vec::len).collect();
+    let mut ready: Vec<usize> = (0..fragments.len())
+        .filter(|&fragment| uncounted_targets[fragment] == 0)
+        .collect();
+    let mut expansion = vec![0; fragments.len()];
+    let mut counted = 0;
+    while let Some(fragment) = ready.pop() {
+        expansion[fragment] = expanded_spreads(&spreads[fragment], &expansion);
+        counted += 1;
+        for &parent in &spread_by[fragment] {
+            uncounted_targets[parent] -= 1;
+            if uncounted_targets[parent] == 0 {
+                ready.push(parent);
+            }
+        }
+    }
+    if counted < fragments.len() {
+        bail!("The query's fragments spread each other in a loop");
+    }
+
+    let mut operation_spreads = Vec::new();
+    for operation in &context.operations {
+        let selection_set = match operation {
+            q::OperationDefinition::SelectionSet(selection_set) => selection_set,
+            q::OperationDefinition::Query(query) => &query.selection_set,
+            q::OperationDefinition::Mutation(mutation) => &mutation.selection_set,
+            q::OperationDefinition::Subscription(subscription) => &subscription.selection_set,
+        };
+        collect_spreads(selection_set, &by_name, &mut operation_spreads);
+    }
+    if expanded_spreads(&operation_spreads, &expansion) > MAX_QUERY_FRAGMENT_SPREADS {
+        bail!("The query expands to more than {MAX_QUERY_FRAGMENT_SPREADS} fragment spreads");
+    }
+    Ok(())
+}
+
+/// Counts these spreads and every spread inside the fragments they name.
+fn expanded_spreads(spreads: &[usize], expansion: &[usize]) -> usize {
+    spreads.iter().fold(0, |total, &fragment| {
+        total.saturating_add(1).saturating_add(expansion[fragment])
+    })
+}
+
+/// Adds the fragments a selection set spreads, at any depth, once per spread. The query parser
+/// refuses nesting deeper than 50 levels, so this recursion stays shallow.
+fn collect_spreads<'q>(
+    selection_set: &q::SelectionSet<'q, &'q str>,
+    by_name: &HashMap<&'q str, usize>,
+    found: &mut Vec<usize>,
+) {
+    for selection in &selection_set.items {
+        match selection {
+            q::Selection::Field(field) => collect_spreads(&field.selection_set, by_name, found),
+            q::Selection::InlineFragment(inline) => {
+                collect_spreads(&inline.selection_set, by_name, found)
+            }
+            // A spread of a fragment the query never defines leads nowhere, so it is left out.
+            q::Selection::FragmentSpread(spread) => found.extend(by_name.get(spread.fragment_name)),
         }
     }
 }
