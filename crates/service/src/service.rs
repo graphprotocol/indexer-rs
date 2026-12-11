@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -10,6 +11,7 @@ use std::{
 use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
 use clap::Parser;
+use governor::middleware::NoOpMiddleware;
 use graph_networks_registry::NetworksRegistry;
 use indexer_config::{
     Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
@@ -34,7 +36,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::server::{TcpConnectInfo, TcpIncoming};
 use tower::ServiceBuilder;
 use tower_governor::{
-    errors::GovernorError, governor::GovernorConfigBuilder, key_extractor::KeyExtractor,
+    errors::GovernorError,
+    governor::{GovernorConfigBuilder, SharedRateLimiter},
+    key_extractor::KeyExtractor,
     GovernorLayer,
 };
 use tower_http::normalize_path::NormalizePath;
@@ -495,6 +499,10 @@ const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
 
+/// How often the per-IP limiter forgets IPs that have stopped sending. Without this, every IP
+/// that ever connected keeps an entry until the service restarts.
+const DIPS_PER_IP_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Channel depth of the outer Buffer, which makes the layer chain Clone so tonic accepts it.
 /// Requests past this depth get `BufferError` until earlier ones drain; sized well above the
 /// global rate limit so a healthy burst never reaches it.
@@ -523,17 +531,7 @@ async fn start_dips_server(
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    let per_ip_config = Arc::new(
-        GovernorConfigBuilder::default()
-            .per_millisecond(DIPS_PER_IP_REPLENISH_MS)
-            .burst_size(DIPS_PER_IP_BURST)
-            .key_extractor(TonicPeerIpKeyExtractor)
-            .finish()
-            .expect("per-IP governor config invariants"),
-    );
-    let per_ip_layer = GovernorLayer {
-        config: per_ip_config,
-    };
+    let (per_ip_layer, forget_idle) = dips_per_ip_limit(DIPS_PER_IP_PRUNE_INTERVAL);
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
@@ -546,11 +544,59 @@ async fn start_dips_server(
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
-    tonic::transport::Server::builder()
+    let serve = tonic::transport::Server::builder()
         .layer(layer)
         .add_service(IndexerDipsServiceServer::new(service))
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await
+        .serve_with_incoming_shutdown(incoming, shutdown);
+    // The cleanup shares the server's task, so it stops when the server does.
+    tokio::select! {
+        served = serve => served,
+        never = forget_idle => match never {},
+    }
+}
+
+/// The per-IP limit layer and the cleanup that stops its record of IPs growing. Both come from
+/// 1 config, so the cleanup always prunes the limiter the layer checks.
+fn dips_per_ip_limit(
+    prune_every: Duration,
+) -> (
+    GovernorLayer<TonicPeerIpKeyExtractor, NoOpMiddleware>,
+    impl std::future::Future<Output = Infallible>,
+) {
+    let config = Arc::new(
+        GovernorConfigBuilder::default()
+            .per_millisecond(DIPS_PER_IP_REPLENISH_MS)
+            .burst_size(DIPS_PER_IP_BURST)
+            .key_extractor(TonicPeerIpKeyExtractor)
+            .finish()
+            .expect("per-IP governor config invariants"),
+    );
+    let forget_idle = forget_idle_ips(config.limiter().clone(), prune_every);
+    (GovernorLayer { config }, forget_idle)
+}
+
+/// Every `every`, drop the record of each IP whose allowance has fully refilled, which takes
+/// at most about 2 s after its last request. Memory goes back once a pass removes half or more.
+async fn forget_idle_ips(
+    limiter: SharedRateLimiter<IpAddr, NoOpMiddleware>,
+    every: Duration,
+) -> Infallible {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let before = limiter.len();
+        limiter.retain_recent();
+        let after = limiter.len();
+        if after <= before / 2 && after < before {
+            limiter.shrink_to_fit();
+        }
+        tracing::debug!(
+            before,
+            after,
+            "forgot idle IPs in the DIPs per-IP rate limiter"
+        );
+    }
 }
 
 async fn create_subgraph_client(
@@ -622,6 +668,38 @@ mod tests {
             min_grt_per_30_days: Default::default(),
             min_grt_per_billion_entities_per_30_days: "0".to_string(),
         }
+    }
+
+    /// An IP that stops sending must not keep an entry in the DIPs per-IP limiter until restart.
+    #[tokio::test]
+    async fn test_dips_per_ip_limiter_forgets_idle_ips() {
+        // Arrange
+        let (layer, forget_idle) = dips_per_ip_limit(Duration::from_millis(50));
+        let limiter = layer.config.limiter().clone();
+        for last in 1..=3u8 {
+            assert!(limiter.check_key(&IpAddr::from([10, 0, 0, last])).is_ok());
+        }
+        assert_eq!(limiter.len(), 3);
+
+        // Act: the limiter keeps its own clock, so this waits in real time.
+        let emptied = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                never = forget_idle => match never {},
+                () = async {
+                    while !limiter.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => {}
+            }
+        })
+        .await;
+
+        // Assert
+        assert!(
+            emptied.is_ok(),
+            "{} idle IPs were still held after 5 s",
+            limiter.len()
+        );
     }
 
     /// A port already in use must fail DIPs startup, rather than leave DIPs advertised with
