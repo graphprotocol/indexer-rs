@@ -22,7 +22,7 @@
 //! Receipts pass through a series of validation checks before being stored:
 //!
 //! 1. [`AllocationEligible`](checks::allocation_eligible::AllocationEligible) -
-//!    Verifies the allocation/collection exists and is active
+//!    Verifies the allocation/collection exists, is active and is on the queried deployment
 //! 2. [`AllocationRedeemedCheck`](checks::allocation_redeemed::AllocationRedeemedCheck) -
 //!    Ensures the allocation hasn't been closed/redeemed
 //! 3. [`SenderBalanceCheck`](checks::sender_balance_check::SenderBalanceCheck) -

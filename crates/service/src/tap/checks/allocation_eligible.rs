@@ -9,7 +9,7 @@ use indexer_allocation::Allocation;
 use thegraph_core::{alloy::primitives::Address, AllocationId, CollectionId};
 use tokio::sync::watch::Receiver;
 
-use crate::tap::{CheckingReceipt, TapReceipt};
+use crate::tap::{AgoraQuery, CheckingReceipt, TapReceipt};
 
 pub struct AllocationEligible {
     indexer_allocations: Receiver<HashMap<Address, Allocation>>,
@@ -26,7 +26,7 @@ impl AllocationEligible {
 impl Check<TapReceipt> for AllocationEligible {
     async fn check(
         &self,
-        _: &graph_tally_core::receipt::Context,
+        ctx: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         // This is the sole enforcement point for canonical collection_id encoding.
@@ -42,14 +42,28 @@ impl Check<TapReceipt> for AllocationEligible {
 
         let allocation_id = AllocationId::from(CollectionId::from(collection_id_bytes));
         let allocation_address = allocation_id.into_inner();
-        if !self
+        let Some(allocation_deployment) = self
             .indexer_allocations
             .borrow()
-            .contains_key(&allocation_address)
-        {
+            .get(&allocation_address)
+            .map(|allocation| allocation.subgraph_deployment.id)
+        else {
             return Err(CheckError::Failed(anyhow!(
                 "Receipt allocation ID `{}` is not eligible for this indexer",
                 allocation_id
+            )));
+        };
+
+        // The attestation names the allocation's deployment, so a receipt for an allocation on
+        // another deployment would get this response signed as that deployment's.
+        let queried_deployment = ctx
+            .get::<AgoraQuery>()
+            .ok_or_else(|| CheckError::Failed(anyhow!("Could not find the queried deployment")))?
+            .deployment_id;
+        if allocation_deployment != queried_deployment {
+            return Err(CheckError::Failed(anyhow!(
+                "Receipt allocation ID `{allocation_id}` is on deployment \
+                `{allocation_deployment}`, not the queried deployment `{queried_deployment}`"
             )));
         }
         Ok(())
