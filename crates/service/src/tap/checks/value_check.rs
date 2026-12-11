@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::cost_model::{Context as AgoraContext, CostModel};
+use ::cost_model::{Context as AgoraContext, CostModel, QueryVariables};
 use anyhow::{anyhow, bail};
 use bigdecimal::ToPrimitive;
 use graph_tally_core::receipt::{
@@ -251,24 +251,19 @@ impl MinimumValue {
         let subgraph_model = model.get(&agora_query.deployment_id);
         let global_model = self.global_model.read().unwrap();
 
-        let expected_value = match (subgraph_model, global_model.as_ref()) {
-            (Some(model), _) | (_, Some(model)) => {
-                match AgoraContext::new(&agora_query.query, &agora_query.variables) {
-                    Ok(context) => {
-                        ensure_query_is_bounded_for_pricing(&context)?;
-                        model
-                            .cost_with_context(&context)
-                            .map(|fee| fee.to_u128())
-                            .ok()
-                            .flatten()
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
+        let Some(model) = subgraph_model.or(global_model.as_ref()) else {
+            return Ok(MINIMAL_VALUE);
         };
-
-        Ok(expected_value.unwrap_or(MINIMAL_VALUE))
+        let mut context = AgoraContext::new(&agora_query.query, &agora_query.variables)
+            .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
+        apply_variable_defaults(&mut context);
+        drop_arguments_with_unset_variables(&mut context);
+        ensure_query_is_bounded_for_pricing(&context)?;
+        let fee = model
+            .cost_with_context(&context)
+            .map_err(|error| anyhow!("The cost model could not price the query: {error}"))?;
+        // A fee too large for a u128 is more than any receipt can carry, so no receipt meets it.
+        Ok(fee.to_u128().unwrap_or(u128::MAX))
     }
 
     async fn value_check_reload(
@@ -349,6 +344,84 @@ impl Check<TapReceipt> for MinimumValue {
                 expected_value, value,
             )));
         }
+    }
+}
+
+/// Gives each variable the request leaves out the default its operation declares, as
+/// graph-node does when it runs the query. The cost model applies no defaults itself, so it
+/// could not price a query that relies on one.
+fn apply_variable_defaults(context: &mut AgoraContext) {
+    for operation in &context.operations {
+        let definitions = match operation {
+            q::OperationDefinition::SelectionSet(_) => continue,
+            q::OperationDefinition::Query(query) => &query.variable_definitions,
+            q::OperationDefinition::Mutation(mutation) => &mutation.variable_definitions,
+            q::OperationDefinition::Subscription(subscription) => {
+                &subscription.variable_definitions
+            }
+        };
+        for definition in definitions {
+            if let Some(default) = &definition.default_value {
+                context
+                    .variables
+                    .0
+                    .entry(definition.name.to_string())
+                    .or_insert_with(|| default.into_static());
+            }
+        }
+    }
+}
+
+/// Leaves out each field argument that uses a variable the request does not set and that has
+/// no declared default. Graph-node leaves such an argument unset, while the cost model could
+/// not price a query that holds one.
+fn drop_arguments_with_unset_variables(context: &mut AgoraContext) {
+    let variables = &context.variables;
+    for operation in &mut context.operations {
+        let selection_set = match operation {
+            q::OperationDefinition::SelectionSet(selection_set) => selection_set,
+            q::OperationDefinition::Query(query) => &mut query.selection_set,
+            q::OperationDefinition::Mutation(mutation) => &mut mutation.selection_set,
+            q::OperationDefinition::Subscription(subscription) => &mut subscription.selection_set,
+        };
+        drop_unset_arguments(selection_set, variables);
+    }
+    for fragment in &mut context.fragments {
+        drop_unset_arguments(&mut fragment.selection_set, variables);
+    }
+}
+
+/// The query parser refuses nesting deeper than 50 levels, so this recursion stays shallow.
+fn drop_unset_arguments<'q>(
+    selection_set: &mut q::SelectionSet<'q, &'q str>,
+    variables: &QueryVariables,
+) {
+    for selection in &mut selection_set.items {
+        match selection {
+            q::Selection::Field(field) => {
+                field
+                    .arguments
+                    .retain(|(_, value)| uses_only_set_variables(value, variables));
+                drop_unset_arguments(&mut field.selection_set, variables);
+            }
+            q::Selection::InlineFragment(inline) => {
+                drop_unset_arguments(&mut inline.selection_set, variables)
+            }
+            q::Selection::FragmentSpread(_) => {}
+        }
+    }
+}
+
+fn uses_only_set_variables<'q>(value: &q::Value<'q, &'q str>, variables: &QueryVariables) -> bool {
+    match value {
+        q::Value::Variable(name) => variables.contains_key(*name),
+        q::Value::List(items) => items
+            .iter()
+            .all(|item| uses_only_set_variables(item, variables)),
+        q::Value::Object(fields) => fields
+            .values()
+            .all(|field| uses_only_set_variables(field, variables)),
+        _ => true,
     }
 }
 
@@ -807,10 +880,18 @@ mod tests {
     }
 
     fn expected_value_of(check: &MinimumValue, query: &str) -> anyhow::Result<u128> {
+        expected_value_with_variables(check, query, "")
+    }
+
+    fn expected_value_with_variables(
+        check: &MinimumValue,
+        query: &str,
+        variables: &str,
+    ) -> anyhow::Result<u128> {
         check.expected_value(&AgoraQuery {
             deployment_id: test::test_data()[1].deployment,
             query: query.to_string(),
-            variables: String::new(),
+            variables: variables.to_string(),
         })
     }
 
@@ -910,6 +991,81 @@ mod tests {
         assert_eq!(
             expected_value_of(&check, "query { a { b } }").unwrap(),
             nested_rule_price
+        );
+    }
+
+    #[test]
+    fn a_query_the_cost_model_cannot_price_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // The cost model refuses directives it does not know.
+        let error = expected_value_of(&check, "query { a @unknown { b } }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_the_cost_model_has_no_price_for_is_refused() {
+        let check = check_with_global_model("query { a } => 0.001;");
+        let error = expected_value_of(&check, "query { b }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_read_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let error = expected_value_of(&check, "query { a").unwrap_err();
+        assert!(error.to_string().contains("could not read"), "{error}");
+    }
+
+    #[test]
+    fn a_price_too_large_for_a_receipt_is_never_met() {
+        // 10^22 GRT is 10^40 wei, more than the largest value a receipt can carry.
+        let check = check_with_global_model("default => 10000000000000000000000;");
+        assert_eq!(expected_value_of(&check, "query { a }").unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn a_query_without_a_cost_model_still_needs_1_wei() {
+        let check = check_with_global_model(NESTED_MODEL);
+        *check.global_model.write().unwrap() = None;
+        assert_eq!(
+            expected_value_of(&check, "query { a @unknown }").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_variable_the_request_leaves_out_takes_its_declared_default() {
+        let model = "query { a(first: $n) } => $n * 0.001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($n: Int = 100, $c: Boolean = false) { a(first: $n) c @include(if: $c) }";
+        // $n defaults to 100, so a costs 0.1 GRT, and $c defaults to false, so c is left out.
+        assert_eq!(
+            expected_value_of(&check, query).unwrap(),
+            100_000_000_000_000_000
+        );
+        // A value the request gives wins over the default.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"n": 10}"#).unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn an_argument_whose_variable_is_left_unset_is_left_out() {
+        let model = "query { tokens(skip: $s) } => $s * 0.00001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($first: Int, $skip: Int) { tokens(first: $first, skip: $skip) { id } }";
+        // With $skip unset, tokens has no skip argument, so only the default price applies.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100}"#).unwrap(),
+            100_000_000_000_000
+        );
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100, "skip": 1000}"#)
+                .unwrap(),
+            10_000_000_000_000_000
         );
     }
 }
