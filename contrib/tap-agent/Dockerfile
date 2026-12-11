@@ -1,4 +1,4 @@
-FROM rust:1.90-bookworm as build
+FROM rust:1.91-bookworm as build
 WORKDIR /root
 COPY . .
 RUN apt-get update && apt-get install -y --no-install-recommends \

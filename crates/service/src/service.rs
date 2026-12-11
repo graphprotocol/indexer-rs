@@ -14,6 +14,7 @@ use caller_ip::CallerIpKeyExtractor;
 use clap::Parser;
 use governor::{middleware::NoOpMiddleware, Quota};
 use graph_networks_registry::NetworksRegistry;
+use graph_tally_core::graph_tally_eip712_domain;
 use indexer_config::{
     Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
 };
@@ -31,7 +32,6 @@ use indexer_monitor::{DeploymentDetails, SubgraphClient};
 use ipnet::IpNet;
 use release::IndexerServiceRelease;
 use reqwest::Url;
-use tap_core::tap_eip712_domain;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -121,10 +121,9 @@ pub async fn run() -> anyhow::Result<()> {
     let database =
         database::connect(config.database.clone().get_formated_postgres_url().as_ref()).await;
 
-    let domain_separator_v2 = tap_eip712_domain(
+    let domain_separator_v2 = graph_tally_eip712_domain(
         config.blockchain.chain_id as u64,
         config.blockchain.horizon_receipts_verifier_address(),
-        tap_core::TapVersion::V2,
     );
     let host_and_port = config.service.host_and_port;
     let indexer_address = config.indexer.indexer_address;

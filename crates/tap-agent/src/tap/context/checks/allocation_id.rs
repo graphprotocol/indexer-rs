@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_monitor::SubgraphClient;
 use indexer_query::payments_escrow_transactions_redeem;
 use indexer_watcher::new_watcher;
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::{
     alloy::{hex::ToHexExt, primitives::Address},
     CollectionId,
@@ -57,7 +57,7 @@ impl AllocationId {
 impl Check<TapReceipt> for AllocationId {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let collection_id = receipt.signed_receipt().collection_id();

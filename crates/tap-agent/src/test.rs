@@ -5,19 +5,19 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use actors::TestableActor;
 use bigdecimal::num_bigint::BigInt;
+use graph_tally_aggregator::{server::run_server, signers::SignerRegistry};
+use graph_tally_core::signed_message::Eip712SignedMessage;
 use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use ractor::{concurrency::JoinHandle, Actor, ActorRef};
 use rand::{distr::Alphanumeric, rng, Rng};
 use reqwest::Url;
 use sqlx::{types::BigDecimal, PgPool, Row};
-use tap_aggregator::server::run_server;
-use tap_core::signed_message::Eip712SignedMessage;
 use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
 use thegraph_core::alloy::{
     primitives::{hex::ToHexExt, Address, Bytes, FixedBytes, U256},
@@ -278,10 +278,10 @@ pub fn create_rav_v2(
     signer_wallet: PrivateKeySigner,
     timestamp_ns: u64,
     value_aggregate: u128,
-) -> tap_graph::v2::SignedRav {
+) -> graph_tally_graph::SignedRav {
     Eip712SignedMessage::new(
         &TAP_EIP712_DOMAIN_SEPARATOR_V2,
-        tap_graph::v2::ReceiptAggregateVoucher {
+        graph_tally_graph::ReceiptAggregateVoucher {
             collectionId: collection_id,
             timestampNs: timestamp_ns,
             valueAggregate: value_aggregate,
@@ -322,7 +322,7 @@ impl CreateReceipt for Horizon {
         let collection_id = *CollectionId::from(allocation_id);
         let receipt = Eip712SignedMessage::new(
             &TAP_EIP712_DOMAIN_SEPARATOR_V2,
-            tap_graph::v2::Receipt {
+            graph_tally_graph::Receipt {
                 collection_id,
                 payer: SENDER.1,
                 service_provider: INDEXER.1,
@@ -349,7 +349,7 @@ pub fn create_received_receipt_v2(
     let collection_id = *thegraph_core::CollectionId::from(*allocation_id);
     let receipt = Eip712SignedMessage::new(
         &TAP_EIP712_DOMAIN_SEPARATOR_V2,
-        tap_graph::v2::Receipt {
+        graph_tally_graph::Receipt {
             collection_id,
             payer: SENDER.1,
             service_provider: INDEXER.1,
@@ -366,7 +366,7 @@ pub fn create_received_receipt_v2(
 
 pub async fn store_receipt(
     pgpool: &PgPool,
-    signed_receipt: &tap_graph::v2::SignedReceipt,
+    signed_receipt: &graph_tally_graph::SignedReceipt,
 ) -> anyhow::Result<u64> {
     let encoded_signature = signed_receipt.signature.as_bytes().to_vec();
 
@@ -423,7 +423,7 @@ pub fn wallet(index: u32) -> (PrivateKeySigner, Address) {
 
 pub async fn store_rav_v2(
     pgpool: &PgPool,
-    signed_rav: tap_graph::v2::SignedRav,
+    signed_rav: graph_tally_graph::SignedRav,
     sender: Address,
 ) -> anyhow::Result<()> {
     store_rav_v2_with_options()
@@ -444,24 +444,23 @@ pub async fn get_grpc_url() -> String {
 
 /// Function to start a aggregator server for testing
 async fn create_grpc_aggregator() -> (JoinHandle<()>, SocketAddr) {
-    let wallet = SIGNER.0.clone();
-    let accepted_addresses = vec![SIGNER.1].into_iter().collect();
+    // Receipts are signed by SIGNER on behalf of SENDER; the signing key is always accepted.
+    let signers = SignerRegistry::build([(SENDER.1, SIGNER.0.clone())], []).unwrap();
     let domain_separator = TAP_EIP712_DOMAIN_SEPARATOR_V2.clone();
-    let domain_separator_v2 = TAP_EIP712_DOMAIN_SEPARATOR_V2.clone();
     let max_request_body_size = 1024 * 1024; // 1 MB
     let max_response_body_size = 1024 * 1024; // 1 MB
     let max_concurrent_connections = 255;
+    let request_timeout = Duration::from_secs(60);
     let port = 0;
 
     run_server(
         port,
-        wallet,
-        accepted_addresses,
+        Arc::new(signers),
         domain_separator,
-        domain_separator_v2,
         max_request_body_size,
         max_response_body_size,
         max_concurrent_connections,
+        request_timeout,
         None,
     )
     .await
@@ -471,7 +470,7 @@ async fn create_grpc_aggregator() -> (JoinHandle<()>, SocketAddr) {
 #[bon::builder]
 pub async fn store_rav_v2_with_options(
     pgpool: &PgPool,
-    signed_rav: tap_graph::v2::SignedRav,
+    signed_rav: graph_tally_graph::SignedRav,
     sender: Address,
     last: bool,
     final_rav: bool,

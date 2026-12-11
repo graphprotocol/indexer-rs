@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use anyhow::anyhow;
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_allocation::Allocation;
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::{alloy::primitives::Address, AllocationId, CollectionId};
 use tokio::sync::watch::Receiver;
 
@@ -26,7 +26,7 @@ impl AllocationEligible {
 impl Check<TapReceipt> for AllocationEligible {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         // This is the sole enforcement point for canonical collection_id encoding.
@@ -58,7 +58,7 @@ impl Check<TapReceipt> for AllocationEligible {
 
 #[cfg(test)]
 mod tests {
-    use tap_core::receipt::{checks::Check, state::Checking, Context, ReceiptWithState};
+    use graph_tally_core::receipt::{checks::Check, state::Checking, Context, ReceiptWithState};
     use test_assets::{create_signed_receipt_v2, COLLECTION_ID_0, INDEXER_ALLOCATIONS};
     use thegraph_core::collection_id;
     use tokio::sync::watch;

@@ -4,11 +4,11 @@
 //! # tap
 //!
 //! This module implements all traits and functions necessary for a context in a
-//! [tap_core::manager::Manager] as well as receipt checks used to verify if receipts are valid.
+//! [graph_tally_core::manager::Manager] as well as receipt checks used to verify if receipts are valid.
 
 pub use ::indexer_receipt::TapReceipt;
+use graph_tally_core::receipt::{state::Checking, ReceiptWithState};
 use indexer_monitor::EscrowAccounts;
-use tap_core::receipt::{state::Checking, ReceiptWithState};
 use thegraph_core::alloy::{hex::ToHexExt, primitives::Address};
 use tokio::sync::watch::Receiver;
 

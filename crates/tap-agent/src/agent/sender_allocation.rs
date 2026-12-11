@@ -10,11 +10,7 @@ use std::{
 
 use anyhow::{anyhow, ensure};
 use bigdecimal::{num_bigint::BigInt, ToPrimitive};
-use indexer_monitor::{EscrowAccounts, SubgraphClient};
-use prometheus::{register_counter_vec, register_histogram_vec, CounterVec, HistogramVec};
-use ractor::{Actor, ActorProcessingErr, ActorRef};
-use sqlx::{types::BigDecimal, PgPool, Row};
-use tap_core::{
+use graph_tally_core::{
     manager::adapters::{RavRead, RavStore, ReceiptDelete, ReceiptRead},
     rav_request::RavRequest,
     receipt::{
@@ -25,6 +21,10 @@ use tap_core::{
     },
     signed_message::Eip712SignedMessage,
 };
+use indexer_monitor::{EscrowAccounts, SubgraphClient};
+use prometheus::{register_counter_vec, register_histogram_vec, CounterVec, HistogramVec};
+use ractor::{Actor, ActorProcessingErr, ActorRef};
+use sqlx::{types::BigDecimal, PgPool, Row};
 use thegraph_core::alloy::{hex::ToHexExt, primitives::Address, sol_types::Eip712Domain};
 use thiserror::Error;
 use tokio::sync::watch::Receiver;
@@ -99,7 +99,7 @@ pub enum RavError {
 
     /// Tap Core lib errors
     #[error(transparent)]
-    TapCore(#[from] tap_core::Error),
+    TapCore(#[from] graph_tally_core::Error),
 
     /// Errors while aggregating
     #[error(transparent)]
@@ -118,7 +118,7 @@ pub enum RavError {
     Other(#[from] anyhow::Error),
 }
 
-type TapManager<T> = tap_core::manager::Manager<TapAgentContext<T>, TapReceipt>;
+type TapManager<T> = graph_tally_core::manager::Manager<TapAgentContext<T>, TapReceipt>;
 
 const TAP_VERSION: &str = "v2";
 
@@ -701,7 +701,7 @@ where
                     Ok(_) => {}
 
                     // Adapter errors are local software errors. Shouldn't be a problem with the sender.
-                    Err(tap_core::Error::AdapterError { source_error: e }) => {
+                    Err(graph_tally_core::Error::AdapterError { source_error: e }) => {
                         return Err(
                             anyhow::anyhow!("TAP Adapter error while storing RAV: {:?}", e).into(),
                         )
@@ -710,12 +710,12 @@ where
                     // The 3 errors below signal an invalid RAV, which should be about problems with the
                     // sender. The sender could be malicious.
                     Err(
-                        e @ tap_core::Error::InvalidReceivedRav {
+                        e @ graph_tally_core::Error::InvalidReceivedRav {
                             expected_rav: _,
                             received_rav: _,
                         }
-                        | e @ tap_core::Error::SignatureError(_)
-                        | e @ tap_core::Error::InvalidRecoveredSigner { address: _ },
+                        | e @ graph_tally_core::Error::SignatureError(_)
+                        | e @ graph_tally_core::Error::InvalidRecoveredSigner { address: _ },
                     ) => {
                         Self::store_failed_rav(self, &expected_rav, &signed_rav, &e.to_string())
                             .await?;
@@ -835,7 +835,7 @@ where
 
     async fn store_v2_invalid_receipts(
         &self,
-        receipts: Vec<(tap_graph::v2::SignedReceipt, String)>,
+        receipts: Vec<(graph_tally_graph::SignedReceipt, String)>,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> anyhow::Result<()> {
         let receipts_len = receipts.len();
@@ -1211,10 +1211,10 @@ mod tests {
     use std::collections::HashMap;
 
     use futures::future::join_all;
+    use graph_tally_aggregator::grpc::graph_tally::graph_tally_aggregator_client::GraphTallyAggregatorClient;
     use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
     use ractor::{call, ActorStatus};
     use serde_json::json;
-    use tap_aggregator::grpc::v2::tap_aggregator_client::TapAggregatorClient;
     use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
     use thegraph_core::{alloy::primitives::U256, CollectionId};
     use tokio::sync::watch;
@@ -1266,7 +1266,7 @@ mod tests {
             .unwrap();
 
         let aggregator_url = get_grpc_url().await;
-        let sender_aggregator = TapAggregatorClient::connect(aggregator_url)
+        let sender_aggregator = GraphTallyAggregatorClient::connect(aggregator_url)
             .await
             .expect("Failed to connect to test aggregator");
 
@@ -1320,12 +1320,12 @@ mod tests {
         impl Check<TapReceipt> for FailingCheck {
             async fn check(
                 &self,
-                _: &tap_core::receipt::Context,
+                _: &graph_tally_core::receipt::Context,
                 _receipt: &CheckingReceipt,
-            ) -> tap_core::receipt::checks::CheckResult {
-                Err(tap_core::receipt::checks::CheckError::Failed(anyhow!(
-                    "Failing check"
-                )))
+            ) -> graph_tally_core::receipt::checks::CheckResult {
+                Err(graph_tally_core::receipt::checks::CheckError::Failed(
+                    anyhow!("Failing check"),
+                ))
             }
         }
 

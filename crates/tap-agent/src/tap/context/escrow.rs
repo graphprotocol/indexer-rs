@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_trait::async_trait;
-use tap_core::manager::adapters::SignatureChecker;
+use graph_tally_core::manager::adapters::SignatureChecker;
 use thegraph_core::alloy::primitives::Address;
 
 use super::{error::AdapterError, NetworkVersion, TapAgentContext};
@@ -38,8 +38,8 @@ impl<T: NetworkVersion + Send + Sync> SignatureChecker for TapAgentContext<T> {
 mod tests {
     use std::collections::HashMap;
 
+    use graph_tally_core::manager::adapters::SignatureChecker;
     use indexer_monitor::EscrowAccounts;
-    use tap_core::manager::adapters::SignatureChecker;
     use thegraph_core::alloy::primitives::{Address, U256};
     use tokio::sync::watch;
 
