@@ -251,24 +251,17 @@ impl MinimumValue {
         let subgraph_model = model.get(&agora_query.deployment_id);
         let global_model = self.global_model.read().unwrap();
 
-        let expected_value = match (subgraph_model, global_model.as_ref()) {
-            (Some(model), _) | (_, Some(model)) => {
-                match AgoraContext::new(&agora_query.query, &agora_query.variables) {
-                    Ok(context) => {
-                        ensure_fragment_spreads_are_bounded(&context)?;
-                        model
-                            .cost_with_context(&context)
-                            .map(|fee| fee.to_u128())
-                            .ok()
-                            .flatten()
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
+        let Some(model) = subgraph_model.or(global_model.as_ref()) else {
+            return Ok(MINIMAL_VALUE);
         };
-
-        Ok(expected_value.unwrap_or(MINIMAL_VALUE))
+        let context = AgoraContext::new(&agora_query.query, &agora_query.variables)
+            .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
+        ensure_fragment_spreads_are_bounded(&context)?;
+        let fee = model
+            .cost_with_context(&context)
+            .map_err(|error| anyhow!("The cost model could not price the query: {error}"))?;
+        // A fee too large for a u128 is more than any receipt can carry, so no receipt meets it.
+        Ok(fee.to_u128().unwrap_or(u128::MAX))
     }
 
     async fn value_check_reload(
