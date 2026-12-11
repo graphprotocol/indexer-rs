@@ -417,7 +417,9 @@ fn ensure_query_is_bounded_for_pricing(context: &AgoraContext) -> anyhow::Result
         bail!("The query nests over {MAX_PRICED_QUERY_DEPTH} levels deep, counting its fragments");
     }
     if query.selections > MAX_PRICED_QUERY_SELECTIONS {
-        bail!("The query holds over {MAX_PRICED_QUERY_SELECTIONS} selections, counting its fragments");
+        bail!(
+            "The query holds over {MAX_PRICED_QUERY_SELECTIONS} selections, counting its fragments"
+        );
     }
     Ok(())
 }
