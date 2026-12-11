@@ -5,8 +5,8 @@ services:
       context: .
       dockerfile: Dockerfile.indexer-service-rs
 
-  indexer-tap-agent:
-    image: ghcr.io/graphprotocol/indexer-tap-agent:${TAG:-local}
+  graph-tally-agent:
+    image: ghcr.io/graphprotocol/graph-tally-agent:${TAG:-local}
     build:
       context: .
-      dockerfile: Dockerfile.indexer-tap-agent
+      dockerfile: Dockerfile.graph-tally-agent

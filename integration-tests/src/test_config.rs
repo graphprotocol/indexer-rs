@@ -213,9 +213,11 @@ impl TestConfig {
         let parsed: toml::Value = toml::from_str(config_content)?;
 
         // Extract the values we need
+        // `[tap]` is the deprecated name for `[graph_tally]`; the running agent may use either.
         let tap_section = parsed
-            .get("tap")
-            .ok_or_else(|| anyhow::anyhow!("No [tap] section found in config"))?;
+            .get("graph_tally")
+            .or_else(|| parsed.get("tap"))
+            .ok_or_else(|| anyhow::anyhow!("No [graph_tally] section found in config"))?;
 
         let max_amount_willing_to_lose_grt = tap_section
             .get("max_amount_willing_to_lose_grt")
@@ -224,7 +226,7 @@ impl TestConfig {
 
         let rav_request_section = tap_section
             .get("rav_request")
-            .ok_or_else(|| anyhow::anyhow!("No [tap.rav_request] section found"))?;
+            .ok_or_else(|| anyhow::anyhow!("No [graph_tally.rav_request] section found"))?;
 
         let trigger_value_divisor = rav_request_section
             .get("trigger_value_divisor")

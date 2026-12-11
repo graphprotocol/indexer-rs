@@ -13,7 +13,8 @@ use std::{
 use bigdecimal::{BigDecimal, ToPrimitive};
 use bip39::Mnemonic;
 use figment::{
-    providers::{Env, Format, Toml},
+    providers::{Env, Format, Serialized, Toml},
+    value::Dict,
     Figment,
 };
 use ipnet::{IpNet, Ipv4Net};
@@ -30,6 +31,8 @@ use url::Url;
 use crate::{NonZeroGRT, GRT};
 
 const SHARED_PREFIX: &str = "INDEXER_";
+/// Deprecated name of the `GRAPH_TALLY_AGENT_` prefix, from when the agent was tap-agent.
+const LEGACY_TAP_AGENT_PREFIX: &str = "TAP_AGENT_";
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -41,7 +44,7 @@ pub struct Config {
     pub subgraphs: SubgraphsConfig,
     pub blockchain: BlockchainConfig,
     pub service: ServiceConfig,
-    pub tap: TapConfig,
+    pub graph_tally: TapConfig,
     pub dips: Option<DipsConfig>,
     #[serde(default)]
     pub horizon: HorizonConfig,
@@ -68,15 +71,16 @@ impl<'de> Deserialize<'de> for ConfigWrapper {
 }
 
 pub enum ConfigPrefix {
-    Tap,
+    GraphTallyAgent,
     Service,
 }
 
 impl ConfigPrefix {
-    fn get_prefix(&self) -> &'static str {
+    /// Environment variable prefixes for this component, lowest precedence first.
+    fn get_prefixes(&self) -> &'static [&'static str] {
         match self {
-            Self::Tap => "TAP_AGENT_",
-            Self::Service => "INDEXER_SERVICE_",
+            Self::GraphTallyAgent => &[LEGACY_TAP_AGENT_PREFIX, "GRAPH_TALLY_AGENT_"],
+            Self::Service => &["INDEXER_SERVICE_"],
         }
     }
 }
@@ -85,23 +89,73 @@ impl Config {
     pub fn parse(prefix: ConfigPrefix, filename: Option<&PathBuf>) -> Result<Self, String> {
         let config_defaults = include_str!("../default_values.toml");
 
-        let mut figment_config = Figment::new().merge(Toml::string(config_defaults));
+        // User-provided values are collected apart from the defaults so a legacy `[tap]` section
+        // can be told apart from the `[graph_tally]` defaults before the two are merged.
+        let mut user_config = Figment::new();
 
         if let Some(path) = filename {
             let mut config_content = std::fs::read_to_string(path)
                 .map_err(|e| format!("Failed to read config file: {e}"))?;
             config_content = Self::substitute_env_vars(config_content)?;
-            figment_config = figment_config.merge(Toml::string(&config_content));
+            user_config = user_config.merge(Toml::string(&config_content));
         }
 
-        let config: ConfigWrapper = figment_config
-            .merge(Self::from_env_ignore_empty(prefix.get_prefix()))
-            .merge(Self::from_env_ignore_empty(SHARED_PREFIX))
+        let prefixes = prefix.get_prefixes();
+        if prefixes.contains(&LEGACY_TAP_AGENT_PREFIX)
+            && Env::prefixed(LEGACY_TAP_AGENT_PREFIX)
+                .iter()
+                .any(|(_, value)| !value.is_empty())
+        {
+            tracing::warn!(
+                "The `{LEGACY_TAP_AGENT_PREFIX}` environment variable prefix is deprecated and \
+                 will be removed in a future release. Use `GRAPH_TALLY_AGENT_` instead; it takes \
+                 precedence when both set the same field."
+            );
+        }
+
+        // Later merges win, so each prefix overrides the ones before it.
+        let mut user_config = prefixes.iter().fold(user_config, |config, prefix| {
+            config.merge(Self::from_env_ignore_empty(prefix))
+        });
+        user_config = user_config.merge(Self::from_env_ignore_empty(SHARED_PREFIX));
+
+        let config: ConfigWrapper = Figment::new()
+            .merge(Toml::string(config_defaults))
+            .merge(Self::migrate_tap_section(user_config)?)
             .extract()
             .map_err(|e| e.to_string())?;
 
         config.0.validate()?;
         Ok(config.0)
+    }
+
+    /// Move a deprecated `[tap]` section, from the file or `*_TAP__*` environment variables, to
+    /// `[graph_tally]`.
+    ///
+    /// A serde alias is not enough: the defaults already fill `[graph_tally]`, so a user `[tap]`
+    /// would arrive as a second copy of the same field and fail to deserialize.
+    fn migrate_tap_section(user_config: Figment) -> Result<Figment, String> {
+        if !user_config.contains("tap") {
+            return Ok(user_config);
+        }
+        if user_config.contains("graph_tally") {
+            return Err(
+                "Both `[tap]` and `[graph_tally]` are configured. `[tap]` is a deprecated name \
+                 for `[graph_tally]`: move its settings there and remove it."
+                    .to_string(),
+            );
+        }
+        tracing::warn!(
+            "The `[tap]` configuration section is deprecated and will be removed in a future \
+             release. Rename it to `[graph_tally]`, and rename `*_TAP__*` environment variables \
+             to `*_GRAPH_TALLY__*`."
+        );
+
+        let mut values: Dict = user_config.extract().map_err(|e| e.to_string())?;
+        if let Some(tap) = values.remove("tap") {
+            values.insert("graph_tally".to_string(), tap);
+        }
+        Ok(Figment::from(Serialized::defaults(values)))
     }
 
     fn from_env_ignore_empty(prefix: &str) -> Env {
@@ -183,7 +237,7 @@ impl Config {
             }
         }
 
-        match &self.tap.rav_request.trigger_value_divisor {
+        match &self.graph_tally.rav_request.trigger_value_divisor {
             x if *x <= 1.into() => {
                 return Err("trigger_value_divisor must be greater than 1".to_string())
             }
@@ -195,7 +249,7 @@ impl Config {
         }
         // 0.1 GRT in wei = 0.1 * 10^18 = 100_000_000_000_000_000
         const MINIMUM_TRIGGER_VALUE_WEI: u128 = 100_000_000_000_000_000;
-        if self.tap.get_trigger_value() < MINIMUM_TRIGGER_VALUE_WEI {
+        if self.graph_tally.get_trigger_value() < MINIMUM_TRIGGER_VALUE_WEI {
             tracing::warn!(
                 "Trigger value is too low, currently below 0.1 GRT. \
                 Please modify `max_amount_willing_to_lose_grt` or `trigger_value_divisor`. \
@@ -209,7 +263,7 @@ impl Config {
         // 0.001 GRT in wei = 0.001 * 10^18 = 1_000_000_000_000_000
         // This represents approximately 100x a typical query price (0.00001 GRT)
         const MINIMUM_MAX_WILLING_TO_LOSE_WEI: u128 = 1_000_000_000_000_000;
-        if self.tap.max_amount_willing_to_lose_grt.wei() < MINIMUM_MAX_WILLING_TO_LOSE_WEI {
+        if self.graph_tally.max_amount_willing_to_lose_grt.wei() < MINIMUM_MAX_WILLING_TO_LOSE_WEI {
             tracing::warn!(
                 "Your `max_amount_willing_to_lose_grt` value is too close to zero. \
                 This may deny the sender too often or even break the whole system. \
@@ -240,7 +294,7 @@ impl Config {
             );
         }
 
-        if self.tap.rav_request.timestamp_buffer_secs < Duration::from_secs(10) {
+        if self.graph_tally.rav_request.timestamp_buffer_secs < Duration::from_secs(10) {
             tracing::warn!(
                 "Your `tap.rav_request.timestamp_buffer_secs` value it too low. \
                 You may discart receipts in case of any synchronization issues, \
@@ -249,12 +303,12 @@ impl Config {
         }
 
         // Validate request_timeout_secs is not zero
-        if self.tap.rav_request.request_timeout_secs == Duration::ZERO {
+        if self.graph_tally.rav_request.request_timeout_secs == Duration::ZERO {
             return Err("tap.rav_request.request_timeout_secs must be greater than 0".to_string());
         }
 
         // Validate sender_timeout_secs is not zero
-        if self.tap.sender_timeout_secs == Duration::ZERO {
+        if self.graph_tally.sender_timeout_secs == Duration::ZERO {
             return Err("tap.sender_timeout_secs must be greater than 0".to_string());
         }
 
@@ -271,7 +325,7 @@ impl Config {
             );
         }
 
-        if self.tap.allocation_reconciliation_interval_secs == Duration::ZERO {
+        if self.graph_tally.allocation_reconciliation_interval_secs == Duration::ZERO {
             return Err(
                 "tap.allocation_reconciliation_interval_secs must be greater than 0".to_string(),
             );
@@ -306,8 +360,17 @@ impl Config {
         if self.service.max_status_request_body_size == 0 {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
         }
+        if self.service.max_status_request_body_size > self.service.max_request_body_size {
+            tracing::warn!(
+                "`service.max_status_request_body_size` ({}) is larger than \
+                `service.max_request_body_size` ({}), which applies to every request, so status \
+                queries are limited to the smaller size.",
+                self.service.max_status_request_body_size,
+                self.service.max_request_body_size
+            );
+        }
 
-        if self.tap.allocation_reconciliation_interval_secs < Duration::from_secs(60) {
+        if self.graph_tally.allocation_reconciliation_interval_secs < Duration::from_secs(60) {
             tracing::warn!(
                 "Your `tap.allocation_reconciliation_interval_secs` value is too low. \
                 This may cause unnecessary load on the system. \
@@ -316,7 +379,7 @@ impl Config {
         }
 
         // `validate_dips` checks the DIPs settings when the service starts DIPs, so a DIPs
-        // problem turns DIPs off instead of also stopping tap-agent, which shares this.
+        // problem turns DIPs off instead of also stopping graph-tally-agent, which shares this.
 
         // Warn about auth tokens over cleartext HTTP (TRST-L-3)
         // This is a security risk as tokens can be intercepted
@@ -641,7 +704,7 @@ pub struct ServiceConfig {
     /// Default: 200
     #[serde(default = "default_max_cost_model_batch_size")]
     pub max_cost_model_batch_size: usize,
-    /// Maximum request body size in bytes for query endpoints.
+    /// Maximum request body size in bytes for every HTTP endpoint.
     /// Prevents DoS attacks via unbounded request buffering (TRST-M-6).
     /// Default: 2MB (2_097_152 bytes)
     #[serde(default = "default_max_request_body_size")]
@@ -1147,6 +1210,172 @@ mod tests {
         .unwrap();
     }
 
+    /// Writes the minimal example with its `[graph_tally.*]` tables renamed to `[tap.*]`.
+    fn write_legacy_tap_config() -> PathBuf {
+        let legacy = fs::read_to_string("minimal-config-example.toml")
+            .unwrap()
+            .replace("[graph_tally.", "[tap.");
+        let path = PathBuf::from("legacy-tap-config.toml");
+        fs::write(&path, legacy).unwrap();
+        path
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_legacy_tap_section_is_read_as_graph_tally() {
+        let current = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+        let legacy = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(&write_legacy_tap_config()),
+        )
+        .unwrap();
+
+        assert_eq!(legacy, current);
+        assert!(logs_contain(
+            "The `[tap]` configuration section is deprecated"
+        ));
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_legacy_tap_env_var_is_read_as_graph_tally() {
+        env::set_var("TAP_AGENT_TAP__SENDER_TIMEOUT_SECS", "123");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(&write_legacy_tap_config()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(123)
+        );
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_tap_and_graph_tally_together_is_an_error() {
+        // The file uses `[graph_tally]`, the variable the deprecated `[tap]`.
+        env::set_var("TAP_AGENT_TAP__SENDER_TIMEOUT_SECS", "123");
+        let err = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("Both `[tap]` and `[graph_tally]`"), "{err}");
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_graph_tally_agent_env_prefix() {
+        env::set_var("GRAPH_TALLY_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "45");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(45)
+        );
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_graph_tally_agent_env_prefix_wins_over_tap_agent() {
+        env::set_var("TAP_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "123");
+        env::set_var("GRAPH_TALLY_AGENT_GRAPH_TALLY__SENDER_TIMEOUT_SECS", "45");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(45)
+        );
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_non_utf8_environment_variable_does_not_stop_config_parsing() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // An unrelated variable holding a Latin-1 path, which is not valid UTF-8.
+        env::set_var("UNRELATED_LATIN1_PATH", OsStr::from_bytes(b"/data/caf\xe9"));
+        Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_tap_agent_variable_that_is_not_utf8_still_warns() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // The loader reads this variable, so its user needs the deprecation warning.
+        env::set_var(
+            OsStr::from_bytes(b"TAP_AGENT_UNUSED_\xe9"),
+            OsStr::from_bytes(b"caf\xe9"),
+        );
+        Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_lowercase_tap_agent_prefix_still_warns() {
+        env::set_var("tap_agent_graph_tally__sender_timeout_secs", "123");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(123)
+        );
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_status_body_limit_above_the_overall_limit_warns() {
+        env::set_var(
+            "INDEXER_SERVICE_SERVICE__MAX_STATUS_REQUEST_BODY_SIZE",
+            "4194304",
+        );
+        Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert!(logs_contain(
+            "is larger than `service.max_request_body_size`"
+        ));
+    }
+
     #[test]
     fn test_maximal_config() {
         // Generate full config by deserializing the minimal config and let the code fill in the defaults.
@@ -1155,7 +1384,7 @@ mod tests {
             Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
         )
         .unwrap();
-        max_config.tap.trusted_senders =
+        max_config.graph_tally.trusted_senders =
             HashSet::from([address!("deadbeefcafebabedeadbeefcafebabedeadbeef")]);
         max_config.dips = Some(crate::DipsConfig {
             min_grt_per_billion_entities_per_30_days: crate::GRT::from_grt("200"),
@@ -1895,7 +2124,7 @@ mod tests {
 
     /// A `[dips]` section written before `dips.port` was removed, and before the collector
     /// and indexing-payments settings existed, must still load. Config loading is shared with
-    /// tap-agent, which does not use DIPs, so a DIPs problem here would stop fee collection.
+    /// graph-tally-agent, which does not use DIPs, so a DIPs problem here would stop fee collection.
     #[test]
     fn test_old_dips_section_still_loads() {
         // Arrange
@@ -1965,7 +2194,7 @@ mod tests {
     }
 
     /// With 1 proxy, an operator may write 1 string, as an environment variable gives. That must
-    /// read as a list rather than stop indexer-service and tap-agent from starting.
+    /// read as a list rather than stop indexer-service and graph-tally-agent from starting.
     #[test]
     fn test_dips_trusted_proxies_accepts_1_string() {
         // Arrange

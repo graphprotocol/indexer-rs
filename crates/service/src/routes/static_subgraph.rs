@@ -7,7 +7,6 @@ use reqwest::StatusCode;
 
 use crate::error::StatusCodeExt;
 
-#[autometrics::autometrics]
 pub async fn static_subgraph_request_handler(
     State(subgraph_client): State<&'static SubgraphClient>,
     body: Bytes,

@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       indexer-service-rs: ${{ steps.release-please.outputs['crates/service--tag_name'] }}
-      indexer-tap-agent: ${{ steps.release-please.outputs['crates/tap-agent--tag_name'] }}
+      graph-tally-agent: ${{ steps.release-please.outputs['crates/graph-tally-agent--tag_name'] }}
     steps:
       - name: Release please
         id: release-please
@@ -38,7 +38,7 @@ jobs:
       targets: ${{ steps.set.outputs.targets }}
     steps:
       - id: set
-        run: echo 'targets=["indexer-service-rs","indexer-tap-agent"]' >> $GITHUB_OUTPUT
+        run: echo 'targets=["indexer-service-rs","graph-tally-agent"]' >> $GITHUB_OUTPUT
 
   build:
     name: Build ${{ matrix.target }} (${{ matrix.platform }})
@@ -195,7 +195,7 @@ jobs:
       matrix:
         # A fixed list rather than the prepare job's output, so the checks main requires still
         # report (as failures) when prepare itself fails.
-        target: [indexer-service-rs, indexer-tap-agent]
+        target: [indexer-service-rs, graph-tally-agent]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

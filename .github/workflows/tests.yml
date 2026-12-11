@@ -11,7 +11,7 @@ jobs:
     name: cargo fmt
     runs-on: ubuntu-latest
     container:
-      image: rust:1.90-bookworm
+      image: rust:1.91-bookworm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup component add rustfmt
@@ -21,7 +21,7 @@ jobs:
     name: cargo clippy
     runs-on: ubuntu-latest
     container:
-      image: rust:1.90-bookworm
+      image: rust:1.91-bookworm
     env:
       DATABASE_URL: postgres://postgres@postgres:5432
     steps:
@@ -48,7 +48,7 @@ jobs:
     name: cargo test and coverage
     runs-on: ubuntu-latest
     container:
-      image: rust:1.90-bookworm
+      image: rust:1.91-bookworm
       options: --privileged -v /var/run/docker.sock:/var/run/docker.sock
     env:
       CI: true
@@ -77,7 +77,7 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@1e54ed763deecfeabc863155de20b1193a18721b # cargo-llvm-cov
       - name: Run tests and generate coverage report
         run: cargo llvm-cov test --all-features --workspace --lcov --output-path lcov.info
       - name: Upload coverage to Coveralls
@@ -90,7 +90,7 @@ jobs:
     name: cargo test docs code snippets
     runs-on: ubuntu-latest
     container:
-      image: rust:1.90-bookworm
+      image: rust:1.91-bookworm
       options: --privileged -v /var/run/docker.sock:/var/run/docker.sock
     env:
       DOCKER_HOST: unix:///var/run/docker.sock

@@ -37,9 +37,9 @@ async-graphql = { version = "7.0.11", default-features = false }
 async-graphql-axum = "7.0.11"
 base64.workspace = true
 graphql = { git = "https://github.com/edgeandnode/toolshed", tag = "v0.4.0" }
-tap_core.workspace = true
-tap_graph.workspace = true
-tap_aggregator.workspace = true
+graph_tally_core.workspace = true
+graph_tally_graph.workspace = true
+graph_tally_aggregator.workspace = true
 uuid.workspace = true
 bon.workspace = true
 tower_governor = { version = "0.7.0", features = ["axum"] }
@@ -47,10 +47,10 @@ governor = "0.8.0"
 tower-http = { version = "0.6.2", features = [
     "auth",
     "cors",
+    "limit",
     "normalize-path",
     "trace",
 ] }
-autometrics = { version = "1.0.1", features = ["prometheus-exporter"] }
 axum-extra = { version = "0.12.0", features = [
     "typed-header",
 ], default-features = false }

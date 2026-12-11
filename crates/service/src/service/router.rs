@@ -5,12 +5,13 @@ use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQL;
 use axum::{
-    extract::MatchedPath,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::Request,
     middleware::{from_fn, from_fn_with_state},
     routing::{get, post, post_service},
     Json, Router,
 };
+use graph_tally_core::{manager::Manager, receipt::checks::CheckList};
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, ServiceConfig,
     ServiceTapConfig,
@@ -20,13 +21,13 @@ use indexer_monitor::{
     AllocationWatcher, DisputeManagerWatcher, EscrowAccountsWatcher, SubgraphClient,
 };
 use reqwest::Method;
-use tap_core::{manager::Manager, receipt::checks::CheckList};
 use thegraph_core::alloy::sol_types::Eip712Domain;
 use tower::ServiceBuilder;
 use tower_governor::key_extractor::SmartIpKeyExtractor;
 use tower_http::{
     auth::AsyncRequireAuthorizationLayer,
     cors::{self, CorsLayer},
+    limit::RequestBodyLimitLayer,
     trace::TraceLayer,
     validate_request::ValidateRequestHeaderLayer,
 };
@@ -186,6 +187,8 @@ impl ServiceRouter {
             (Some(free_auth_token), true, Some((network_subgraph, _))) => {
                 tracing::info!("Serving network subgraph at /network");
 
+                // Deprecated since tower-http 0.6.8, the minimum graph-tally requires.
+                #[allow(deprecated)]
                 let auth_layer = ValidateRequestHeaderLayer::bearer(free_auth_token);
 
                 Router::new().route(
@@ -395,6 +398,10 @@ impl ServiceRouter {
             .merge(misc_routes)
             .merge(subgraphs_route)
             .merge(extra_routes)
+            // The /cost GraphQL route reads its body directly, which skips axum's own limit. So
+            // both are set: this layer for routes like it, axum's for routes that read via axum.
+            .layer(RequestBodyLimitLayer::new(max_request_body_size))
+            .layer(DefaultBodyLimit::max(max_request_body_size))
             .layer(cors_layer)
             .layer(tracing_layer);
 

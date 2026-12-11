@@ -7,7 +7,7 @@ use anyhow::Result;
 use reqwest::Client;
 
 // See:
-// https://github.com/graphprotocol/indexer-rs/blob/main/crates/tap-agent/src/agent/sender_account.rs#L51-L109
+// https://github.com/graphprotocol/indexer-rs/blob/main/crates/graph-tally-agent/src/agent/sender_account.rs#L51-L109
 // for some other available metrics
 const TAP_UNAGGREGATED_FEES_GRT_TOTAL: &str = "tap_unaggregated_fees_grt_total";
 const TAP_PENDING_RAV_GRT_TOTAL: &str = "tap_pending_rav_grt_total";

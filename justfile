@@ -25,7 +25,7 @@ fmt:
 sqlx-prepare:
     cargo sqlx prepare --workspace  -- --all-targets --all-features
 
-# Build images ghcr.io/graphprotocol/indexer-service-rs and ghcr.io/graphprotocol/indexer-tap-agent (defaults to :local; set TAG=... to override)
+# Build images ghcr.io/graphprotocol/indexer-service-rs and ghcr.io/graphprotocol/graph-tally-agent (defaults to :local; set TAG=... to override)
 build-image:
     docker compose build
 
@@ -151,13 +151,6 @@ profile-restore:
 # -----------------------------------------------------------------------------
 fund-escrow: setup-integration-env
     @cd integration-tests && ./fund_escrow.sh
-
-# Test RAV v1 receipts (legacy TAP) 
-# Assumes local network is running - run 'just setup' if services are not available
-test-local: setup-integration-env
-    @echo "Running RAV v1 integration tests (assumes local network is running)..."
-    @cd integration-tests && ./fund_escrow.sh
-    @cd integration-tests && cargo run -- rav1
 
 # Test RAV v2 receipts (Horizon TAP)
 # Assumes local network is running - run 'just setup' if services are not available  

@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::alloy::primitives::Address;
 
 use crate::tap::{CheckingReceipt, TapReceipt};
@@ -24,7 +24,7 @@ impl ServiceProviderCheck {
 impl Check<TapReceipt> for ServiceProviderCheck {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let receipt = receipt.signed_receipt().as_ref();

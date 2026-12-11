@@ -117,7 +117,7 @@ flamegraph)
 
     # Start the service in the background with output redirection
     stdbuf -oL echo "🚀 Starting service..."
-    exec /usr/local/bin/indexer-tap-agent --config /opt/config.toml
+    exec /usr/local/bin/graph-tally-agent --config /opt/config.toml
     ;;
 strace)
     stdbuf -oL echo "🔍 Starting with strace..."
@@ -127,7 +127,7 @@ strace)
     # -e trace=all: trace all system calls
     # -s 256: show up to 256 characters per string
     # -o: output file
-    exec strace -f -tt -T -e trace=all -s 256 -o /opt/profiling/tap-agent/strace.log /usr/local/bin/indexer-tap-agent --config /opt/config.toml
+    exec strace -f -tt -T -e trace=all -s 256 -o /opt/profiling/tap-agent/strace.log /usr/local/bin/graph-tally-agent --config /opt/config.toml
     ;;
 valgrind)
     stdbuf -oL echo "🔍 Starting with Valgrind profiling..."
@@ -140,7 +140,7 @@ valgrind)
         --detailed-freq=10 \
         --max-snapshots=100 \
         --threshold=0.5 \
-        /usr/local/bin/indexer-tap-agent --config /opt/config.toml
+        /usr/local/bin/graph-tally-agent --config /opt/config.toml
     ;;
 # Use callgrind_annotate indexer-service.callgrind.out
 # or KcacheGrind viewer
@@ -162,10 +162,10 @@ callgrind)
         --dump-instr=yes \
         --dump-line=yes \
         --compress-strings=no \
-        /usr/local/bin/indexer-tap-agent --config /opt/config.toml
+        /usr/local/bin/graph-tally-agent --config /opt/config.toml
     ;;
 none)
     stdbuf -oL echo "🔍 Starting without profiling..."
-    exec /usr/local/bin/indexer-tap-agent --config /opt/config.toml
+    exec /usr/local/bin/graph-tally-agent --config /opt/config.toml
     ;;
 esac

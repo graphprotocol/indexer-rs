@@ -14,6 +14,7 @@ use caller_ip::CallerIpKeyExtractor;
 use clap::Parser;
 use governor::{middleware::NoOpMiddleware, Quota};
 use graph_networks_registry::NetworksRegistry;
+use graph_tally_core::graph_tally_eip712_domain;
 use indexer_config::{
     Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
 };
@@ -31,7 +32,6 @@ use indexer_monitor::{DeploymentDetails, SubgraphClient};
 use ipnet::IpNet;
 use release::IndexerServiceRelease;
 use reqwest::Url;
-use tap_core::tap_eip712_domain;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -121,10 +121,9 @@ pub async fn run() -> anyhow::Result<()> {
     let database =
         database::connect(config.database.clone().get_formated_postgres_url().as_ref()).await;
 
-    let domain_separator_v2 = tap_eip712_domain(
+    let domain_separator_v2 = graph_tally_eip712_domain(
         config.blockchain.chain_id as u64,
         config.blockchain.horizon_receipts_verifier_address(),
-        tap_core::TapVersion::V2,
     );
     let host_and_port = config.service.host_and_port;
     let indexer_address = config.indexer.indexer_address;
@@ -197,6 +196,7 @@ pub async fn run() -> anyhow::Result<()> {
                 Ok(server) => {
                     DIPS_ENABLED.set(1);
                     let (state_tx, state_rx) = watch::channel(DipsInfoState::Available {
+                        supported_networks: dips.supported_networks.clone(),
                         min_grt_per_30_days: dips
                             .min_grt_per_30_days
                             .iter()
@@ -232,7 +232,7 @@ pub async fn run() -> anyhow::Result<()> {
         .indexer(config.indexer)
         .service(config.service)
         .blockchain(config.blockchain)
-        .timestamp_buffer_secs(config.tap.rav_request.timestamp_buffer_secs)
+        .timestamp_buffer_secs(config.graph_tally.rav_request.timestamp_buffer_secs)
         .network_subgraph(network_subgraph, config.subgraphs.network)
         .escrow_accounts_v2(v2_watcher.clone())
         .maybe_dips_info(dips_info_state)
@@ -754,6 +754,7 @@ mod tests {
 
     fn available() -> DipsInfoState {
         DipsInfoState::Available {
+            supported_networks: Default::default(),
             min_grt_per_30_days: Default::default(),
             min_grt_per_billion_entities_per_30_days: "0".to_string(),
         }

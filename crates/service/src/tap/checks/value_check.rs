@@ -11,14 +11,14 @@ use std::{
 use ::cost_model::CostModel;
 use anyhow::anyhow;
 use bigdecimal::ToPrimitive;
+use graph_tally_core::receipt::{
+    checks::{Check, CheckError, CheckResult},
+    Context, WithValueAndTimestamp,
+};
 use sqlx::Row;
 use sqlx::{
     postgres::{PgListener, PgNotification},
     PgPool,
-};
-use tap_core::receipt::{
-    checks::{Check, CheckError, CheckResult},
-    Context, WithValueAndTimestamp,
 };
 use thegraph_core::DeploymentId;
 #[cfg(test)]
@@ -367,7 +367,7 @@ enum CostModelNotification {
 mod tests {
     use std::time::Duration;
 
-    use tap_core::receipt::{checks::Check, Context};
+    use graph_tally_core::receipt::{checks::Check, Context};
     use test_assets::{create_signed_receipt_v2, flush_messages};
     use tokio::time::sleep;
 

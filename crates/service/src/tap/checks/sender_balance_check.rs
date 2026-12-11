@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::anyhow;
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_monitor::EscrowAccounts;
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::alloy::primitives::U256;
 use tokio::sync::watch::Receiver;
 
@@ -26,7 +26,7 @@ impl SenderBalanceCheck {
 impl Check<TapReceipt> for SenderBalanceCheck {
     async fn check(
         &self,
-        ctx: &tap_core::receipt::Context,
+        ctx: &graph_tally_core::receipt::Context,
         _receipt: &CheckingReceipt,
     ) -> CheckResult {
         let Sender(receipt_sender) = ctx
@@ -38,7 +38,7 @@ impl Check<TapReceipt> for SenderBalanceCheck {
         let balance_result = escrow_accounts_snapshot_v2.get_balance_for_sender(receipt_sender);
 
         // Check that the sender has a non-zero balance -- more advanced accounting is done in
-        // `tap-agent`.
+        // `graph-tally-agent`.
         if !balance_result.is_ok_and(|balance| balance > U256::ZERO) {
             return Err(CheckError::Failed(anyhow!(
                 "Receipt sender `{}` does not have a sufficient balance",

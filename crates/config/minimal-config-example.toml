@@ -5,7 +5,8 @@
 #
 # Pro tip: if you need to load some values from the environment into this config, you
 # can overwrite with environment variables. For example, the following can be replaced
-# by [PREFIX]_DATABASE_POSTGRESURL, where PREFIX can be `INDEXER_SERVICE` or `TAP_AGENT`:
+# by [PREFIX]_DATABASE_POSTGRESURL, where PREFIX can be `INDEXER_SERVICE` or `GRAPH_TALLY_AGENT`
+# (formerly `TAP_AGENT`):
 #
 # [database]
 # postgres_url = "postgresql://indexer:${POSTGRES_PASSWORD}@postgres:5432/indexer_components_0"
@@ -54,11 +55,11 @@ chain_id = 1337
 receipts_verifier_address_v2 = "0x3333333333333333333333333333333333333333"
 subgraph_service_address = "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9"
 
-########################################
-# Specific configurations to tap-agent #
-########################################
+################################################
+# Specific configurations to graph-tally-agent #
+################################################
 
-[tap.sender_aggregator_endpoints]
+[graph_tally.sender_aggregator_endpoints]
 # Key-Value of all senders and their aggregator endpoints
 0x6AA2Ace7Ec77C06C1DAb1b0aFaC9d56d9C9D0e50 = "https://tap-aggregator.network.thegraph.com"
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"

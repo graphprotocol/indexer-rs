@@ -119,14 +119,14 @@ mapping(address sender => mapping(address receiver => EscrowAccount)) escrowAcco
 Update indexer configuration to recognize new senders:
 
 ```toml
-[tap]
+[graph_tally]
 trusted_senders = [
     "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",  # Original (Account 0)
     "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",  # Test Sender 1 (Account 1)  
     "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"   # Test Sender 2 (Account 2)
 ]
 
-[tap.sender_aggregator_endpoints]
+[graph_tally.sender_aggregator_endpoints]
 "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" = "http://tap-aggregator:7610"
 "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" = "http://tap-aggregator:7610"
 "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" = "http://tap-aggregator:7610"
