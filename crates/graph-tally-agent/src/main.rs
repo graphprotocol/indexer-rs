@@ -4,10 +4,15 @@
 use graph_tally_agent::{agent, metrics, CONFIG};
 use ractor::ActorStatus;
 use tokio::signal::unix::{signal, SignalKind};
+use tracing::{level_filters::LevelFilter, subscriber::set_global_default};
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     use anyhow::Context;
+
+    // Before anything logs, including the warnings emitted while parsing the configuration.
+    init_tracing();
 
     #[cfg(all(feature = "profiling", not(test)))]
     if let Err(e) = profiler::setup_profiling(
@@ -64,4 +69,19 @@ async fn main() -> anyhow::Result<()> {
     // Stop the server and wait for it to finish gracefully.
     tracing::debug!("Goodbye!");
     Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+    let subscriber_builder: tracing_subscriber::fmt::SubscriberBuilder<
+        tracing_subscriber::fmt::format::DefaultFields,
+        tracing_subscriber::fmt::format::Format,
+        EnvFilter,
+    > = FmtSubscriber::builder().with_env_filter(filter);
+    set_global_default(subscriber_builder.with_ansi(true).pretty().finish()).expect(
+        "Could not set up global default subscriber for logger, check \
+        environmental variable `RUST_LOG`",
+    );
 }
