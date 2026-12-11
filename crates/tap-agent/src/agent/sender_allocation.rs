@@ -28,6 +28,7 @@ use tap_core::{
 use thegraph_core::alloy::{hex::ToHexExt, primitives::Address, sol_types::Eip712Domain};
 use thiserror::Error;
 use tokio::sync::watch::Receiver;
+use tonic::{Code, Status, TimeoutExpired};
 
 use super::sender_account::SenderAccountConfig;
 use crate::{
@@ -118,6 +119,29 @@ pub enum RavError {
     Other(#[from] anyhow::Error),
 }
 
+/// Whether tonic ended the call because this side's deadline (`request_timeout_secs`) expired.
+/// tonic reports that as CANCELLED "Timeout expired", with [TimeoutExpired] as the source; the
+/// aggregator's or a proxy's timeout comes back as DEADLINE_EXCEEDED instead.
+pub(crate) fn is_client_timeout(status: &Status) -> bool {
+    if status.code() != Code::Cancelled {
+        return false;
+    }
+    let mut source = std::error::Error::source(status);
+    while let Some(err) = source {
+        if err.is::<TimeoutExpired>() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Whether this RAV request error is an aggregator failure, which
+/// [SenderAllocationState::log_aggregation_failure] already logged.
+pub(crate) fn is_logged_aggregation_failure(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<RavError>(), Some(RavError::Grpc(_)))
+}
+
 type TapManager<T> = tap_core::manager::Manager<TapAgentContext<T>, TapReceipt>;
 
 const TAP_VERSION: &str = "v2";
@@ -166,6 +190,8 @@ pub struct SenderAllocationState<T: NetworkVersion> {
     timestamp_buffer_ns: u64,
     /// Limit of receipts sent in a Rav Request
     rav_request_receipt_limit: u64,
+    /// Deadline of a Rav Request, for diagnostics
+    rav_request_timeout: Duration,
     /// Data service address for Horizon mode from config
     data_service: Option<Address>,
 }
@@ -177,6 +203,8 @@ pub struct AllocationConfig {
     pub timestamp_buffer_ns: u64,
     /// Limit of receipts sent in a Rav Request
     pub rav_request_receipt_limit: u64,
+    /// Deadline of a Rav Request, for diagnostics
+    pub rav_request_timeout: Duration,
     /// Current indexer address
     pub indexer_address: Address,
     /// Polling interval for escrow subgraph
@@ -191,6 +219,7 @@ impl AllocationConfig {
         Self {
             timestamp_buffer_ns: config.rav_request_buffer.as_nanos() as u64,
             rav_request_receipt_limit: config.rav_request_receipt_limit,
+            rav_request_timeout: config.rav_request_timeout,
             indexer_address: config.indexer_address,
             escrow_polling_interval: config.escrow_polling_interval,
             subgraph_service_address: config.subgraph_service_address,
@@ -335,10 +364,12 @@ where
         // Request a RAV and mark the allocation as final.
         while state.unaggregated_fees.value > 0 {
             if let Err(err) = state.request_rav().await {
-                tracing::error!(
-                    error = %err,
-                    "Error requesting RAV; retrying in 30s",
-                );
+                if !is_logged_aggregation_failure(&err) {
+                    tracing::error!(
+                        error = %err,
+                        "Error requesting RAV; retrying in 30s",
+                    );
+                }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }
@@ -519,6 +550,7 @@ where
             latest_rav,
             sender_aggregator,
             rav_request_receipt_limit: config.rav_request_receipt_limit,
+            rav_request_timeout: config.rav_request_timeout,
             timestamp_buffer_ns: config.timestamp_buffer_ns,
             data_service,
         })
@@ -560,6 +592,44 @@ where
                     .inc();
                 Err(e.into())
             }
+        }
+    }
+
+    /// Logs a failed aggregation, once, and says which side gave up when it timed out. The
+    /// sender account and the closing allocation's retry loop do not log it again.
+    fn log_aggregation_failure(&self, status: &Status, receipt_count: usize, elapsed: Duration) {
+        let timeout = self.rav_request_timeout;
+        if is_client_timeout(status) {
+            tracing::warn!(
+                sender = %self.sender,
+                allocation_id = %self.allocation_id,
+                receipt_count,
+                ?timeout,
+                "RAV request timed out on this side: the aggregator did not answer within \
+                request_timeout_secs. If the aggregator is healthy, request_timeout_secs may be \
+                too short for batches of max_receipts_per_request receipts",
+            );
+        } else if status.code() == Code::DeadlineExceeded {
+            tracing::warn!(
+                sender = %self.sender,
+                allocation_id = %self.allocation_id,
+                receipt_count,
+                ?elapsed,
+                ?timeout,
+                status_message = status.message(),
+                "RAV request timed out on the server side: the aggregator, or a proxy in front \
+                of it, ended it with DEADLINE_EXCEEDED before request_timeout_secs",
+            );
+        } else {
+            tracing::error!(
+                sender = %self.sender,
+                allocation_id = %self.allocation_id,
+                receipt_count,
+                ?elapsed,
+                code = ?status.code(),
+                status_message = status.message(),
+                "RAV request failed at the aggregator",
+            );
         }
     }
 
@@ -648,7 +718,17 @@ where
                 let rav_response_time_start = Instant::now();
 
                 let signed_rav =
-                    T::aggregate(&mut self.sender_aggregator, valid_receipts, previous_rav).await?;
+                    T::aggregate(&mut self.sender_aggregator, valid_receipts, previous_rav)
+                        .await
+                        .inspect_err(|err| {
+                            if let RavError::Grpc(status) = err {
+                                self.log_aggregation_failure(
+                                    status,
+                                    receipt_count,
+                                    rav_response_time_start.elapsed(),
+                                );
+                            }
+                        })?;
 
                 let rav_response_time = rav_response_time_start.elapsed();
                 RAV_RESPONSE_TIME_BY_VERSION
@@ -1224,8 +1304,9 @@ mod tests {
     use crate::tap::CheckingReceipt;
     use crate::test::actors::create_mock_sender_account;
     use crate::test::{
-        create_rav_v2, create_received_receipt_v2, get_grpc_url, store_rav_v2, store_receipt,
-        ALLOCATION_ID_0, ESCROW_VALUE, TAP_EIP712_DOMAIN_SEPARATOR_V2,
+        create_rav_v2, create_received_receipt_v2, create_stub_aggregator, get_grpc_url,
+        store_rav_v2, store_receipt, LogCounter, StubReply, ALLOCATION_ID_0, ESCROW_VALUE,
+        TAP_EIP712_DOMAIN_SEPARATOR_V2,
     };
 
     async fn setup_network_subgraph(redeemed: bool) -> MockServer {
@@ -1777,5 +1858,107 @@ mod tests {
             .unwrap();
         let remaining_count: i64 = remaining.try_get("count").unwrap();
         assert_eq!(remaining_count, 0);
+    }
+
+    /// tonic's own client timeout, as `Status::from_error` builds it, against a server's.
+    #[test]
+    fn client_timeout_is_told_apart_from_a_server_deadline() {
+        let client = Status::from_error(Box::new(TimeoutExpired(())));
+        assert_eq!(client.code(), Code::Cancelled);
+        assert!(is_client_timeout(&client));
+        assert!(!is_client_timeout(&Status::deadline_exceeded(
+            "request exceeded the aggregator's timeout"
+        )));
+        assert!(!is_client_timeout(&Status::cancelled(
+            "h2 protocol error: stream cancelled"
+        )));
+    }
+
+    /// An aggregator client with production's `Endpoint::timeout`, against an aggregator that
+    /// never answers.
+    async fn timing_out_aggregator(
+        timeout: Duration,
+    ) -> TapAggregatorClient<tonic::transport::Channel> {
+        let url = create_stub_aggregator(StubReply::Hang).await;
+        let channel = tonic::transport::Endpoint::new(url)
+            .unwrap()
+            .timeout(timeout)
+            .connect_lazy();
+        TapAggregatorClient::new(channel)
+    }
+
+    /// Through the real tonic client, this side's deadline is recognised as such.
+    #[tokio::test]
+    async fn client_timeout_through_the_channel_is_recognised() {
+        let mut client = timing_out_aggregator(Duration::from_millis(300)).await;
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+        let err = Horizon::aggregate(&mut client, vec![receipt.signed_receipt().clone()], None)
+            .await
+            .unwrap_err();
+        let RavError::Grpc(status) = err else {
+            panic!("expected a gRPC status, got {err:?}");
+        };
+        assert!(is_client_timeout(&status), "{status:?}");
+    }
+
+    /// A RAV request that times out is logged once, as this side's timeout.
+    #[tokio::test]
+    async fn test_rav_request_timeout_is_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let all = LogCounter::new("");
+        let client_timeout = LogCounter::new("timed out on this side");
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(all.clone())
+                .with(client_timeout.clone()),
+        );
+
+        let test_db = test_assets::setup_shared_test_db().await;
+        for i in 0..10 {
+            let receipt =
+                create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i + 1, i.into());
+            store_receipt(&test_db.pool, &receipt.signed_receipt().0)
+                .await
+                .unwrap();
+        }
+        let network_mock = setup_network_subgraph(false).await;
+        let network_subgraph = Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(&network_mock.uri()).unwrap(),
+            )
+            .await,
+        ));
+        let (mut receiver, sender_account_ref) = create_mock_sender_account().await;
+        let mut args = build_sender_allocation_args(
+            test_db.pool.clone(),
+            network_subgraph,
+            sender_account_ref,
+        )
+        .await;
+        args.sender_aggregator = timing_out_aggregator(Duration::from_millis(300)).await;
+        let (sender_allocation, _) =
+            SenderAllocation::<Horizon>::spawn(None, SenderAllocation::default(), args)
+                .await
+                .unwrap();
+        flush_messages(&mut receiver).await;
+
+        sender_allocation
+            .cast(SenderAllocationMessage::TriggerRavRequest)
+            .unwrap();
+        let response = receiver.recv().await.unwrap();
+        assert!(
+            matches!(
+                response,
+                SenderAccountMessage::UpdateReceiptFees(
+                    _,
+                    ReceiptFees::RavRequestResponse(_, Err(_))
+                )
+            ),
+            "{response:?}"
+        );
+        assert_eq!(client_timeout.count(), 1);
+        assert_eq!(all.count(), 1);
     }
 }

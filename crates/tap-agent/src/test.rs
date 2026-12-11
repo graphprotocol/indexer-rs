@@ -16,7 +16,10 @@ use ractor::{concurrency::JoinHandle, Actor, ActorRef};
 use rand::{distr::Alphanumeric, rng, Rng};
 use reqwest::Url;
 use sqlx::{types::BigDecimal, PgPool, Row};
-use tap_aggregator::server::run_server;
+use tap_aggregator::{
+    grpc::v2::tap_aggregator_server::{TapAggregator, TapAggregatorServer},
+    server::run_server,
+};
 use tap_core::signed_message::Eip712SignedMessage;
 use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
 use thegraph_core::alloy::{
@@ -439,6 +442,91 @@ pub async fn store_rav_v2(
 // TODO use static and check for possible errors with connection refused
 pub async fn get_grpc_url() -> String {
     let (_, addr) = create_grpc_aggregator().await;
+    format!("http://{addr}")
+}
+
+/// Counts tap-agent's WARN and ERROR log events whose message contains `needle`. Install it
+/// with `tracing::subscriber::set_default` in a current-thread test, before spawning actors.
+#[derive(Clone)]
+pub struct LogCounter {
+    needle: &'static str,
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LogCounter {
+    pub fn new(needle: &'static str) -> Self {
+        Self {
+            needle,
+            count: Default::default(),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCounter {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Message<'a>(&'a str, bool);
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.1 |= format!("{value:?}").contains(self.0);
+                }
+            }
+        }
+        let metadata = event.metadata();
+        if !matches!(
+            *metadata.level(),
+            tracing::Level::WARN | tracing::Level::ERROR
+        ) || !metadata.target().starts_with("indexer_tap_agent")
+        {
+            return;
+        }
+        let mut message = Message(self.needle, false);
+        event.record(&mut message);
+        if message.1 {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// How [create_stub_aggregator] answers every RAV request.
+#[derive(Clone, Copy)]
+pub enum StubReply {
+    /// Never answers before the client gives up.
+    Hang,
+    /// Fails with this code.
+    Fail(tonic::Code),
+}
+
+struct StubAggregator(StubReply);
+
+#[tonic::async_trait]
+impl TapAggregator for StubAggregator {
+    async fn aggregate_receipts(
+        &self,
+        _: tonic::Request<tap_aggregator::grpc::v2::RavRequest>,
+    ) -> Result<tonic::Response<tap_aggregator::grpc::v2::RavResponse>, tonic::Status> {
+        match self.0 {
+            StubReply::Hang => std::future::pending().await,
+            StubReply::Fail(code) => Err(tonic::Status::new(code, "stub aggregator")),
+        }
+    }
+}
+
+/// Starts an aggregator that answers every RAV request with `reply`. Returns its URL.
+pub async fn create_stub_aggregator(reply: StubReply) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = TapAggregatorServer::new(StubAggregator(reply))
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
     format!("http://{addr}")
 }
 

@@ -31,13 +31,15 @@ impl BackoffInfo {
 
     /// Callback representing a failed request
     ///
-    /// This sets the backoff time to max(100ms * 2 ^ retries, 60s)
+    /// This sets the backoff time to min(100ms * 2 ^ retries, 60s)
     pub fn fail(&mut self) {
-        // backoff = max(100ms * 2 ^ retries, 60s)
         self.failed_backoff_time = Instant::now()
-            + (Duration::from_millis(100) * 2u32.pow(self.failed_count))
-                .min(Duration::from_secs(60));
-        self.failed_count += 1;
+            + exponential(
+                Duration::from_millis(100),
+                self.failed_count,
+                Duration::from_secs(60),
+            );
+        self.failed_count = self.failed_count.saturating_add(1);
     }
 
     /// Returns if backoff is in process
@@ -47,11 +49,37 @@ impl BackoffInfo {
     }
 }
 
+/// `min(cap, base * 2 ^ failures)`, without overflow. `2u32.pow` wraps to 0 from 32 failures on
+/// in release builds, which would end the backoff altogether.
+fn exponential(base: Duration, failures: u32, cap: Duration) -> Duration {
+    2u32.checked_pow(failures)
+        .map_or(cap, |factor| base.saturating_mul(factor).min(cap))
+}
+
 impl Default for BackoffInfo {
     fn default() -> Self {
         Self {
             failed_count: 0,
             failed_backoff_time: Instant::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::BackoffInfo;
+
+    /// However many requests fail in a row, the backoff stays at its 60 s cap.
+    #[test]
+    fn backoff_stays_capped_after_many_failures() {
+        let mut backoff = BackoffInfo::default();
+        for _ in 0..100 {
+            backoff.fail();
+        }
+        let remaining = backoff.failed_backoff_time - Instant::now();
+        assert!(remaining > Duration::from_secs(59), "{remaining:?}");
+        assert!(remaining <= Duration::from_secs(60), "{remaining:?}");
     }
 }
