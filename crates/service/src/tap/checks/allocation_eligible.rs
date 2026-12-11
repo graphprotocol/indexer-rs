@@ -153,7 +153,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("queried deployment"));
+            .contains("Could not find the queried deployment"));
     }
 
     #[tokio::test]
