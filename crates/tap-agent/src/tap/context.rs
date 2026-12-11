@@ -3,15 +3,15 @@
 
 use std::{future::Future, marker::PhantomData};
 
+use graph_tally_aggregator::grpc::graph_tally::RavRequest as AggregatorRequest;
+use graph_tally_core::{
+    receipt::{rav::Aggregate, WithValueAndTimestamp},
+    signed_message::Eip712SignedMessage,
+};
 use indexer_monitor::EscrowAccounts;
 use indexer_receipt::TapReceipt;
 use serde::Serialize;
 use sqlx::PgPool;
-use tap_aggregator::grpc::v2::RavRequest as AggregatorRequestV2;
-use tap_core::{
-    receipt::{rav::Aggregate, WithValueAndTimestamp},
-    signed_message::Eip712SignedMessage,
-};
 use thegraph_core::{
     alloy::{primitives::Address, sol_types::SolStruct},
     AllocationId as AllocationIdCore, CollectionId,
@@ -88,9 +88,9 @@ pub enum Horizon {}
 
 impl NetworkVersion for Horizon {
     type AllocationId = CollectionId;
-    type Rav = tap_graph::v2::ReceiptAggregateVoucher;
+    type Rav = graph_tally_graph::ReceiptAggregateVoucher;
     type AggregatorClient =
-        tap_aggregator::grpc::v2::tap_aggregator_client::TapAggregatorClient<Channel>;
+        graph_tally_aggregator::grpc::graph_tally::graph_tally_aggregator_client::GraphTallyAggregatorClient<Channel>;
 
     fn allocation_id_to_address(id: &Self::AllocationId) -> Address {
         AllocationIdCore::from(*id).into_inner()
@@ -108,7 +108,7 @@ impl NetworkVersion for Horizon {
         previous_rav: Option<Eip712SignedMessage<Self::Rav>>,
     ) -> anyhow::Result<Eip712SignedMessage<Self::Rav>> {
         let valid_receipts: Vec<_> = valid_receipts.into_iter().map(|r| r.0).collect();
-        let rav_request = AggregatorRequestV2::new(valid_receipts, previous_rav);
+        let rav_request = AggregatorRequest::new(valid_receipts, previous_rav);
 
         let response = client.aggregate_receipts(rav_request).await.inspect_err(
             |status: &Status| {
@@ -124,7 +124,7 @@ impl NetworkVersion for Horizon {
     }
 }
 
-/// Context used by [tap_core::manager::Manager] that enables certain helper methods
+/// Context used by [graph_tally_core::manager::Manager] that enables certain helper methods
 ///
 /// This context is implemented for PostgresSQL
 #[derive(Clone, bon::Builder)]

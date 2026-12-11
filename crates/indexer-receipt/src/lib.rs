@@ -3,7 +3,7 @@
 
 use std::ops::Deref;
 
-use tap_core::{
+use graph_tally_core::{
     receipt::{
         rav::{Aggregate, AggregationError},
         WithUniqueId, WithValueAndTimestamp,
@@ -17,36 +17,36 @@ use thegraph_core::alloy::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TapReceipt(pub tap_graph::v2::SignedReceipt);
+pub struct TapReceipt(pub graph_tally_graph::SignedReceipt);
 
 impl Deref for TapReceipt {
-    type Target = tap_graph::v2::SignedReceipt;
+    type Target = graph_tally_graph::SignedReceipt;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl AsRef<tap_graph::v2::SignedReceipt> for TapReceipt {
-    fn as_ref(&self) -> &tap_graph::v2::SignedReceipt {
+impl AsRef<graph_tally_graph::SignedReceipt> for TapReceipt {
+    fn as_ref(&self) -> &graph_tally_graph::SignedReceipt {
         &self.0
     }
 }
 
-impl From<tap_graph::v2::SignedReceipt> for TapReceipt {
-    fn from(receipt: tap_graph::v2::SignedReceipt) -> Self {
+impl From<graph_tally_graph::SignedReceipt> for TapReceipt {
+    fn from(receipt: graph_tally_graph::SignedReceipt) -> Self {
         Self(receipt)
     }
 }
 
-impl Aggregate<TapReceipt> for tap_graph::v2::ReceiptAggregateVoucher {
+impl Aggregate<TapReceipt> for graph_tally_graph::ReceiptAggregateVoucher {
     fn aggregate_receipts(
-        receipts: &[tap_core::receipt::ReceiptWithState<
-            tap_core::receipt::state::Checked,
+        receipts: &[graph_tally_core::receipt::ReceiptWithState<
+            graph_tally_core::receipt::state::Checked,
             TapReceipt,
         >],
-        previous_rav: Option<tap_core::signed_message::Eip712SignedMessage<Self>>,
-    ) -> Result<Self, tap_core::receipt::rav::AggregationError> {
+        previous_rav: Option<graph_tally_core::signed_message::Eip712SignedMessage<Self>>,
+    ) -> Result<Self, graph_tally_core::receipt::rav::AggregationError> {
         if receipts.is_empty() {
             return Err(AggregationError::NoValidReceiptsForRavRequest);
         }
@@ -59,7 +59,7 @@ impl Aggregate<TapReceipt> for tap_graph::v2::ReceiptAggregateVoucher {
         let data_service = receipts[0].message.data_service;
         let service_provider = receipts[0].message.service_provider;
 
-        tap_graph::v2::ReceiptAggregateVoucher::aggregate_receipts(
+        graph_tally_graph::ReceiptAggregateVoucher::aggregate_receipts(
             collection_id,
             payer,
             data_service,
@@ -86,7 +86,7 @@ impl TapReceipt {
     pub fn recover_signer(
         &self,
         domain_separator: &Eip712Domain,
-    ) -> Result<Address, tap_core::signed_message::Eip712Error> {
+    ) -> Result<Address, graph_tally_core::signed_message::Eip712Error> {
         self.0.recover_signer(domain_separator)
     }
 }

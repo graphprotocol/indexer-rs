@@ -31,8 +31,8 @@ thiserror.workspace = true
 tracing.workspace = true
 prometheus.workspace = true
 axum.workspace = true
-tap_core.workspace = true
-tap_graph.workspace = true
+graph_tally_core.workspace = true
+graph_tally_graph.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 thegraph-core.workspace = true
 clap.workspace = true
@@ -43,7 +43,7 @@ graphql_client.workspace = true
 ruint.workspace = true
 futures-util.workspace = true
 ractor.workspace = true
-tap_aggregator.workspace = true
+graph_tally_aggregator.workspace = true
 futures.workspace = true
 bon.workspace = true
 test-assets = { path = "../test-assets", optional = true }

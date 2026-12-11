@@ -6,6 +6,7 @@ use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
 use axum::{body::to_bytes, extract::ConnectInfo, http::Request, Extension};
 use axum_extra::headers::Header;
 use base64::prelude::*;
+use graph_tally_aggregator::grpc::graph_tally::SignedReceipt;
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, NonZeroGRT,
     SubgraphConfig,
@@ -17,7 +18,6 @@ use indexer_service_rs::{
 };
 use prost::Message;
 use reqwest::{Method, StatusCode, Url};
-use tap_aggregator::grpc::v2::SignedReceipt;
 use test_assets::{create_signed_receipt_v2, INDEXER_ALLOCATIONS};
 use thegraph_core::{alloy::primitives::Address, CollectionId};
 use tokio::sync::watch;

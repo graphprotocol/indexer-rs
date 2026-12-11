@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::anyhow;
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_monitor::EscrowAccounts;
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::alloy::{primitives::U256, sol_types::Eip712Domain};
 use tokio::sync::watch::Receiver;
 
@@ -12,7 +12,7 @@ use crate::tap::{CheckingReceipt, TapReceipt};
 /// Signature check
 ///
 /// Verifies if the signatures are signed correctly by the list of provided signers.
-/// This is an important step since [tap_core] doesn't verify signatures by default and RavRequests
+/// This is an important step since [graph_tally_core] doesn't verify signatures by default and RavRequests
 /// may fail if any of those are wrong.
 pub struct Signature {
     domain_separator: Eip712Domain,
@@ -33,7 +33,7 @@ impl Signature {
 impl Check<TapReceipt> for Signature {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let signer = receipt

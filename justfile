@@ -152,13 +152,6 @@ profile-restore:
 fund-escrow: setup-integration-env
     @cd integration-tests && ./fund_escrow.sh
 
-# Test RAV v1 receipts (legacy TAP) 
-# Assumes local network is running - run 'just setup' if services are not available
-test-local: setup-integration-env
-    @echo "Running RAV v1 integration tests (assumes local network is running)..."
-    @cd integration-tests && ./fund_escrow.sh
-    @cd integration-tests && cargo run -- rav1
-
 # Test RAV v2 receipts (Horizon TAP)
 # Assumes local network is running - run 'just setup' if services are not available  
 test-local-v2: setup-integration-env

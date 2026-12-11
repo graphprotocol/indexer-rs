@@ -11,6 +11,7 @@ use std::{
 use anyhow::Context;
 use bigdecimal::{num_bigint::ToBigInt, BigDecimal, ToPrimitive};
 use futures::{stream, StreamExt};
+use graph_tally_aggregator::grpc::graph_tally::graph_tally_aggregator_client::GraphTallyAggregatorClient;
 use indexer_monitor::{EscrowAccounts, SubgraphClient};
 use indexer_query::closed_allocations::{self, ClosedAllocations};
 use indexer_watcher::watch_pipe;
@@ -21,7 +22,6 @@ use prometheus::{
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, SupervisionEvent};
 use reqwest::Url;
 use sqlx::{PgPool, Row};
-use tap_aggregator::grpc::v2::tap_aggregator_client::TapAggregatorClient as AggregatorV2;
 use thegraph_core::{
     alloy::{
         hex::ToHexExt,
@@ -132,26 +132,8 @@ pub struct RavInformation {
     pub value_aggregate: u128,
 }
 
-impl From<&tap_graph::SignedRav> for RavInformation {
-    fn from(value: &tap_graph::SignedRav) -> Self {
-        RavInformation {
-            allocation_id: value.message.allocationId,
-            value_aggregate: value.message.valueAggregate,
-        }
-    }
-}
-
-impl From<tap_graph::SignedRav> for RavInformation {
-    fn from(value: tap_graph::SignedRav) -> Self {
-        RavInformation {
-            allocation_id: value.message.allocationId,
-            value_aggregate: value.message.valueAggregate,
-        }
-    }
-}
-
-impl From<&tap_graph::v2::SignedRav> for RavInformation {
-    fn from(value: &tap_graph::v2::SignedRav) -> Self {
+impl From<&graph_tally_graph::SignedRav> for RavInformation {
+    fn from(value: &graph_tally_graph::SignedRav) -> Self {
         RavInformation {
             allocation_id: AllocationIdCore::from(CollectionId::from(value.message.collectionId))
                 .into_inner(),
@@ -357,10 +339,10 @@ pub struct State {
     domain_separator_v2: Eip712Domain,
     /// Database connection
     pgpool: PgPool,
-    /// Aggregator client for V2
+    /// Aggregator client
     ///
     /// This is only sent to [SenderAllocation] for Horizon allocations.
-    aggregator_v2: AggregatorV2<Channel>,
+    aggregator: GraphTallyAggregatorClient<Channel>,
 
     // Used as a global backoff for triggering new rav requests
     //
@@ -475,7 +457,7 @@ impl State {
             .network_subgraph(self.network_subgraph)
             .domain_separator(self.domain_separator_v2.clone())
             .sender_account_ref(sender_account_ref.clone())
-            .sender_aggregator(self.aggregator_v2.clone())
+            .sender_aggregator(self.aggregator.clone())
             .config(AllocationConfig::from_sender_config(self.config))
             .build();
 
@@ -950,17 +932,17 @@ impl Actor for SenderAccount {
             .context("Failed to create an endpoint for the sender aggregator")?
             .timeout(config.rav_request_timeout);
 
-        let aggregator_v2 = AggregatorV2::connect(endpoint.clone())
+        let aggregator = GraphTallyAggregatorClient::connect(endpoint.clone())
             .await
             .with_context(|| {
                 format!(
-                    "Failed to connect to the TapAggregator endpoint '{}'",
+                    "Failed to connect to the GraphTallyAggregator endpoint '{}'",
                     endpoint.uri()
                 )
             })?;
         // wiremock_grpc used for tests doesn't support Zstd compression
         #[cfg(not(test))]
-        let aggregator_v2 = aggregator_v2.send_compressed(tonic::codec::CompressionEncoding::Zstd);
+        let aggregator = aggregator.send_compressed(tonic::codec::CompressionEncoding::Zstd);
         // Spawn periodic reconciliation task
         let reconciliation_interval = config.allocation_reconciliation_interval;
         let myself_reconcile = myself.clone();
@@ -1003,7 +985,7 @@ impl Actor for SenderAccount {
             network_subgraph,
             domain_separator_v2,
             pgpool,
-            aggregator_v2,
+            aggregator,
             backoff_info: BackoffInfo::default(),
             trusted_sender: config.trusted_senders.contains(&sender_id),
             config,

@@ -13,7 +13,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 # Runtime needs libssl/libcrypto (dynamically linked via openssl-sys) and the CA
 # bundle for outbound TLS. libsasl2 is for rdkafka's gssapi feature (via
-# tap_aggregator), in case the binary links librdkafka.
+# graph_tally_aggregator), in case the binary links librdkafka.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3t64 libsasl2-2 \
     && rm -rf /var/lib/apt/lists/*

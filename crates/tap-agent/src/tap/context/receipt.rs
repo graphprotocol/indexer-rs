@@ -8,9 +8,9 @@ use std::{
 };
 
 use bigdecimal::{num_bigint::ToBigInt, ToPrimitive};
+use graph_tally_core::manager::adapters::{safe_truncate_receipts, ReceiptDelete, ReceiptRead};
 use indexer_receipt::TapReceipt;
 use sqlx::{postgres::types::PgRange, types::BigDecimal, Row};
-use tap_core::manager::adapters::{safe_truncate_receipts, ReceiptDelete, ReceiptRead};
 use thegraph_core::{
     alloy::{
         hex::ToHexExt,
@@ -244,8 +244,8 @@ impl ReceiptRead<TapReceipt> for TapAgentContext<Horizon> {
                         error: "Error decoding value while retrieving receipt from database".to_string(),
                     })?;
 
-                let signed_receipt = tap_graph::v2::SignedReceipt {
-                    message: tap_graph::v2::Receipt {
+                let signed_receipt = graph_tally_graph::SignedReceipt {
+                    message: graph_tally_graph::Receipt {
                         payer,
                         data_service,
                         service_provider,
@@ -321,13 +321,13 @@ mod test {
     };
 
     use bigdecimal::{num_bigint::ToBigInt, ToPrimitive};
-    use indexer_monitor::EscrowAccounts;
-    use rstest::fixture;
-    use sqlx::{PgPool, Row};
-    use tap_core::{
+    use graph_tally_core::{
         manager::adapters::{ReceiptDelete, ReceiptRead},
         receipt::{WithUniqueId, WithValueAndTimestamp},
     };
+    use indexer_monitor::EscrowAccounts;
+    use rstest::fixture;
+    use sqlx::{PgPool, Row};
     use test_assets::{
         ALLOCATION_ID_0, ALLOCATION_ID_1, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER,
     };
@@ -571,8 +571,8 @@ mod test {
                     let value: BigDecimal = record.try_get("value").unwrap();
                     let value = value.to_bigint().map(|v| v.to_u128()).unwrap().unwrap();
 
-                    let signed_receipt = tap_graph::v2::SignedReceipt {
-                        message: tap_graph::v2::Receipt {
+                    let signed_receipt = graph_tally_graph::SignedReceipt {
+                        message: graph_tally_graph::Receipt {
                             collection_id,
                             payer,
                             data_service,

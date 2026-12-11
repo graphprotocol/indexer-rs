@@ -6,7 +6,7 @@ pub struct ReceiptMaxValueCheck {
     receipt_max_value: u128,
 }
 
-use tap_core::receipt::{
+use graph_tally_core::receipt::{
     checks::{Check, CheckError, CheckResult},
     WithValueAndTimestamp,
 };
@@ -23,7 +23,7 @@ impl ReceiptMaxValueCheck {
 impl Check<TapReceipt> for ReceiptMaxValueCheck {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let receipt_value = receipt.signed_receipt().value();
@@ -40,7 +40,7 @@ impl Check<TapReceipt> for ReceiptMaxValueCheck {
 }
 #[cfg(test)]
 mod tests {
-    use tap_core::receipt::{checks::Check, Context};
+    use graph_tally_core::receipt::{checks::Check, Context};
     use test_assets::create_signed_receipt_v2;
 
     use super::*;

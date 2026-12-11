@@ -8,7 +8,7 @@ pub struct TimestampCheck {
     timestamp_error_tolerance: Duration,
 }
 
-use tap_core::receipt::{
+use graph_tally_core::receipt::{
     checks::{Check, CheckError, CheckResult},
     WithValueAndTimestamp,
 };
@@ -27,7 +27,7 @@ impl TimestampCheck {
 impl Check<TapReceipt> for TimestampCheck {
     async fn check(
         &self,
-        _: &tap_core::receipt::Context,
+        _: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         let timestamp_now = SystemTime::now()
@@ -52,7 +52,7 @@ impl Check<TapReceipt> for TimestampCheck {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use tap_core::receipt::{checks::Check, Context};
+    use graph_tally_core::receipt::{checks::Check, Context};
     use test_assets::create_signed_receipt_v2;
 
     use super::TimestampCheck;

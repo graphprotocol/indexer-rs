@@ -7,11 +7,11 @@ use bigdecimal::{
     num_bigint::{BigInt, ToBigInt},
     ToPrimitive,
 };
+use graph_tally_core::manager::adapters::{RavRead, RavStore};
 use sqlx::{
     types::{chrono, BigDecimal},
     Row,
 };
-use tap_core::manager::adapters::{RavRead, RavStore};
 #[allow(deprecated)]
 use thegraph_core::alloy::signers::Signature;
 use thegraph_core::{
@@ -24,16 +24,16 @@ use thegraph_core::{
 
 use super::{error::AdapterError, Horizon, TapAgentContext};
 
-/// Implements a [RavRead] for [tap_graph::v2::ReceiptAggregateVoucher]
+/// Implements a [RavRead] for [graph_tally_graph::ReceiptAggregateVoucher]
 /// in case [super::NetworkVersion] is [Horizon]
 ///
 /// This is important because RAVs for each network version
 /// are stored in a different database table
 #[async_trait::async_trait]
-impl RavRead<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
+impl RavRead<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
     type AdapterError = AdapterError;
 
-    async fn last_rav(&self) -> Result<Option<tap_graph::v2::SignedRav>, Self::AdapterError> {
+    async fn last_rav(&self) -> Result<Option<graph_tally_graph::SignedRav>, Self::AdapterError> {
         let row = sqlx::query(
             r#"
                 SELECT
@@ -173,7 +173,7 @@ impl RavRead<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizon
                             .to_string(),
                     })?;
 
-                let rav = tap_graph::v2::ReceiptAggregateVoucher {
+                let rav = graph_tally_graph::ReceiptAggregateVoucher {
                     collectionId: collection_id,
                     timestampNs: timestamp_ns,
                     valueAggregate: value_aggregate,
@@ -182,7 +182,7 @@ impl RavRead<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizon
                     payer,
                     metadata,
                 };
-                Ok(Some(tap_graph::v2::SignedRav {
+                Ok(Some(graph_tally_graph::SignedRav {
                     message: rav,
                     signature,
                 }))
@@ -192,18 +192,18 @@ impl RavRead<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizon
     }
 }
 
-/// Implements a [RavStore] for [tap_graph::v2::ReceiptAggregateVoucher]
+/// Implements a [RavStore] for [graph_tally_graph::ReceiptAggregateVoucher]
 /// in case [super::NetworkVersion] is [Horizon]
 ///
 /// This is important because RAVs for each network version
 /// are stored in a different database table
 #[async_trait::async_trait]
-impl RavStore<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
+impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
     type AdapterError = AdapterError;
 
     async fn update_last_rav(
         &self,
-        rav: tap_graph::v2::SignedRav,
+        rav: graph_tally_graph::SignedRav,
     ) -> Result<(), Self::AdapterError> {
         let signature_bytes: Vec<u8> = rav.signature.as_bytes().to_vec();
 
@@ -252,9 +252,9 @@ impl RavStore<tap_graph::v2::ReceiptAggregateVoucher> for TapAgentContext<Horizo
 #[cfg(test)]
 mod test {
 
+    use graph_tally_core::signed_message::Eip712SignedMessage;
     use indexer_monitor::EscrowAccounts;
     use rstest::rstest;
-    use tap_core::signed_message::Eip712SignedMessage;
     use test_assets::TAP_SIGNER as SIGNER;
     use tokio::sync::watch;
 

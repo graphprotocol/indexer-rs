@@ -1,7 +1,7 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 
 use crate::{
     middleware::Sender,
@@ -33,7 +33,7 @@ impl Default for PayerCheck {
 impl Check<TapReceipt> for PayerCheck {
     async fn check(
         &self,
-        ctx: &tap_core::receipt::Context,
+        ctx: &graph_tally_core::receipt::Context,
         receipt: &CheckingReceipt,
     ) -> CheckResult {
         // Get the recovered sender from context (injected by sender middleware)
@@ -61,10 +61,10 @@ impl Check<TapReceipt> for PayerCheck {
 mod tests {
     use std::collections::HashMap;
 
-    use indexer_monitor::EscrowAccounts;
-    use tap_core::{
-        receipt::Context, signed_message::Eip712SignedMessage, tap_eip712_domain, TapVersion,
+    use graph_tally_core::{
+        graph_tally_eip712_domain, receipt::Context, signed_message::Eip712SignedMessage,
     };
+    use indexer_monitor::EscrowAccounts;
     use test_assets::{TAP_SENDER, TAP_SIGNER};
     use thegraph_core::alloy::{
         primitives::{Address, FixedBytes, U256},
@@ -93,9 +93,9 @@ mod tests {
 
     fn create_v2_receipt(payer: Address) -> CheckingReceipt {
         let wallet = create_wallet();
-        let eip712_domain = tap_eip712_domain(1, Address::from([0x11u8; 20]), TapVersion::V2);
+        let eip712_domain = graph_tally_eip712_domain(1, Address::from([0x11u8; 20]));
 
-        let receipt = tap_graph::v2::Receipt {
+        let receipt = graph_tally_graph::Receipt {
             payer,
             data_service: Address::ZERO,
             service_provider: Address::ZERO,

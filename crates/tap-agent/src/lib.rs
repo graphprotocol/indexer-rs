@@ -13,8 +13,8 @@
 
 use std::sync::LazyLock;
 
+use graph_tally_core::graph_tally_eip712_domain;
 use indexer_config::Config;
-use tap_core::tap_eip712_domain;
 use thegraph_core::alloy::sol_types::Eip712Domain;
 
 /// Static configuration
@@ -23,10 +23,9 @@ pub static CONFIG: LazyLock<Config> =
 
 /// Static EIP_712_DOMAIN used with config values for V2(Horizon)
 pub static EIP_712_DOMAIN_V2: LazyLock<Eip712Domain> = LazyLock::new(|| {
-    tap_eip712_domain(
+    graph_tally_eip712_domain(
         CONFIG.blockchain.chain_id as u64,
         CONFIG.blockchain.horizon_receipts_verifier_address(),
-        tap_core::TapVersion::V2,
     )
 });
 
