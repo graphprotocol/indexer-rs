@@ -311,4 +311,7 @@ async fn full_integration_test() {
         .unwrap();
     let res = app.call(request).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let res = String::from_utf8(bytes.into()).unwrap();
+    assert!(res.contains("not the queried deployment"), "{res}");
 }
