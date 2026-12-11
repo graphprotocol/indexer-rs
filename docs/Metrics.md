@@ -52,7 +52,7 @@ Both role metrics are worth alerting on. `dips_agreement_manager_role_holders ==
 
 ---
 
-## Tap Agent Metrics
+## Graph Tally Agent Metrics
 
 ### Metrics related to sender
 

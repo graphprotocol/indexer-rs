@@ -7,8 +7,7 @@ use std::{
     time::Duration,
 };
 
-use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
-use indexer_tap_agent::{
+use graph_tally_agent::{
     agent::{
         sender_account::{SenderAccountConfig, SenderAccountMessage},
         sender_accounts_manager::{
@@ -21,6 +20,7 @@ use indexer_tap_agent::{
         SUBGRAPH_SERVICE_ADDRESS,
     },
 };
+use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use ractor::{call, concurrency::JoinHandle, Actor, ActorRef};
 use reqwest::Url;
 use serde_json::json;

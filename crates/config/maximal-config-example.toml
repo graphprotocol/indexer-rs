@@ -10,8 +10,9 @@
 # https://github.com/graphprotocol/indexer/tree/main/docs/networks
 #
 # If you want to supply some or all of the configuration below using environment variables,
-# use the prefix "INDEXER_SERVICE" or "TAP_AGENT" for indexer-service or tap-agent, respectively,
-# followed by the name of the field, using double underscores "__" for nesting. Example:
+# use the prefix "INDEXER_SERVICE" or "GRAPH_TALLY_AGENT" (formerly "TAP_AGENT") for
+# indexer-service or graph-tally-agent, respectively, followed by the name of the field,
+# using double underscores "__" for nesting. Example:
 #
 #       INDEXER_SERVICE_SUBGRAPHS__NETWORK__QUERY_URL = [...]
 #
@@ -143,14 +144,14 @@ max_request_body_size = 2097152
 [service.tap]
 # Maximum value of a receipt, in GRT wei.
 # We need this because a large receipt, especially if it's larger than the RAV request trigger,
-# or worse, the unaggregated receipts limit (tap-agent), can cause the indexer to refuse service
+# or worse, the unaggregated receipts limit (graph-tally-agent), can cause the indexer to refuse service
 # to the sender for the duration of RAV request timestamp buffer.
 max_receipt_value_grt = "0.001" # 0.001 GRT. We use strings to prevent rounding errors
 
-########################################
-# Specific configurations to tap-agent #
-########################################
-[tap]
+################################################
+# Specific configurations to graph-tally-agent #
+################################################
+[graph_tally]
 # This is the amount of fees you are willing to risk at any given time. For ex.
 # if the sender stops supplying RAVs for long enough and the fees exceed this
 # amount, the indexer-service will stop accepting queries from the sender
@@ -168,7 +169,7 @@ trusted_senders = ["0xdeadbeefcafebabedeadbeefcafebabedeadbeef"]
 # Receipts query timeout
 sender_timeout_secs = 30
 
-[tap.rav_request]
+[graph_tally.rav_request]
 # Trigger value is the amount used to trigger a rav request
 # The dividor is used to define the trigger value of a RAV request using
 # the following formula:
@@ -185,7 +186,7 @@ request_timeout_secs = 5
 # Maximum number of receipts per aggregation request
 max_receipts_per_request = 10000
 
-[tap.sender_aggregator_endpoints]
+[graph_tally.sender_aggregator_endpoints]
 # Key-Value of all senders and their aggregator endpoints
 0x6AA2Ace7Ec77C06C1DAb1b0aFaC9d56d9C9D0e50 = "https://tap-aggregator.network.thegraph.com"
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"

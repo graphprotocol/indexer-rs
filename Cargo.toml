@@ -9,7 +9,7 @@ members = [
     "crates/profiler",
     "crates/query",
     "crates/service",
-    "crates/tap-agent",
+    "crates/graph-tally-agent",
     "crates/test-assets",
     "crates/watcher",
     "integration-tests",

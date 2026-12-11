@@ -3,7 +3,7 @@
 
 #![warn(missing_docs)] // Warns if any public item lacks documentation
 
-//! # Tap-Agent
+//! # graph-tally-agent
 //!
 //! This software is used to monitor receipts inserted in the database
 //! and to keep track of all the values across different allocations.

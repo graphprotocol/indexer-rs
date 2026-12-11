@@ -25,7 +25,7 @@ fmt:
 sqlx-prepare:
     cargo sqlx prepare --workspace  -- --all-targets --all-features
 
-# Build images ghcr.io/graphprotocol/indexer-service-rs and ghcr.io/graphprotocol/indexer-tap-agent (defaults to :local; set TAG=... to override)
+# Build images ghcr.io/graphprotocol/indexer-service-rs and ghcr.io/graphprotocol/graph-tally-agent (defaults to :local; set TAG=... to override)
 build-image:
     docker compose build
 

@@ -14,7 +14,7 @@ use crate::{
 /// - On mismatch, returns a CheckFailure with a descriptive message.
 ///
 /// This prevents attackers from submitting receipts with mismatched payer
-/// fields that would be stored but never aggregated by tap-agent.
+/// fields that would be stored but never aggregated by graph-tally-agent.
 pub struct PayerCheck;
 
 impl PayerCheck {

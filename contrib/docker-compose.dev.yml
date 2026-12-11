@@ -39,7 +39,7 @@ services:
     image: indexer-base:latest
     container_name: tap-agent
     volumes:
-      - ../target/release/indexer-tap-agent:/usr/local/bin/indexer-tap-agent
+      - ../target/release/graph-tally-agent:/usr/local/bin/graph-tally-agent
       - ./tap-agent/start.sh:/usr/local/bin/start.sh
       - ./profiling:/opt/profiling:rw
       - ./local-network/.env:/opt/.env:ro

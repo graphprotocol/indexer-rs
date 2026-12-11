@@ -1,5 +1,5 @@
 ---
-source: crates/tap-agent/src/agent/sender_account.rs
+source: crates/graph-tally-agent/src/agent/sender_account.rs
 expression: message
 ---
 UpdateAllocationIds(
