@@ -54,7 +54,7 @@ mod test {
             None,
             DeploymentDetails::for_query_url(&format!(
                 "{}/subgraphs/id/{}",
-                &mock_server.uri(),
+                mock_server.uri(),
                 test_assets::NETWORK_SUBGRAPH_DEPLOYMENT
             ))
             .unwrap(),

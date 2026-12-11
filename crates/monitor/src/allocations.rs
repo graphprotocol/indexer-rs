@@ -39,7 +39,7 @@ pub struct AllocationQueryResponse {
 /// * `indexer_address` - The indexer's address
 /// * `interval` - How often to poll for updates
 /// * `recently_closed_allocation_buffer` - How long to keep closed allocations
-/// * `max_data_staleness_mins` - Maximum allowed age of data in minutes. Set to 0 to disable.
+/// * `max_data_staleness_mins` - Maximum allowed age of data in minutes (must be positive).
 ///   When data is older than this threshold, the update is rejected unless it's fresher than
 ///   the current best data. This protects against Gateway routing to stale indexers.
 ///
@@ -134,11 +134,11 @@ pub async fn indexer_allocations(
                     ));
                 }
                 None => {
-                    // Staleness check disabled or invalid timestamp
+                    // No usable timestamp (config cannot turn the staleness check off)
                     tracing::debug!(
                         block_number = ?response.block_number,
                         allocations = response.allocations.len(),
-                        "Network subgraph data accepted (staleness check disabled or no timestamp)"
+                        "Network subgraph data accepted (no usable timestamp to check its age)"
                     );
                 }
             }
@@ -149,10 +149,8 @@ pub async fn indexer_allocations(
     .await
 }
 
-/// Fetches allocations from the network subgraph with metadata for freshness validation.
-///
-/// This function does NOT perform staleness validation - that is the caller's responsibility.
-/// Use `validate_freshness()` to check if the response is fresh enough.
+/// Fetches allocations from the network subgraph with metadata for freshness validation. It does
+/// not check staleness itself: callers use `validate_freshness()` for that.
 pub async fn get_allocations_with_metadata(
     network_subgraph: &'static SubgraphClient,
     indexer_address: Address,
