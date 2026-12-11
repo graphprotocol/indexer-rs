@@ -44,6 +44,9 @@ pub static DIPS_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Counted in the dips crate, which refuses proposals over the overall limit itself.
+pub use indexer_dips::metrics::DIPS_REQUESTS_REFUSED;
+
 pub fn serve_metrics(host_and_port: SocketAddr) {
     tracing::info!(address = %host_and_port, "Serving prometheus metrics");
 

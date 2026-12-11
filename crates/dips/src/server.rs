@@ -14,7 +14,7 @@
 //!                        ├─ Request envelope version (must be 2)  ─┐ answered with
 //!                        ├─ Size validation (non-empty, max 10KB) ─┘ InvalidArgument
 //!                        │
-//!                        ├─ validate_and_create_rca() runs the 9 checks the crate docs list
+//!                        ├─ validate_and_create_rca() runs the checks the crate docs list
 //!                        │
 //!                        └─> Store in pending_rca_proposals table
 //!                                    │
@@ -45,6 +45,9 @@
 //! `InvalidArgument` status rather than a rejection, so the Dipper sees a
 //! malformed call rather than an indexer declining the work.
 //!
+//! A proposal over the overall proposal limit is answered with a gRPC
+//! `ResourceExhausted` status, which the Dipper retries, rather than a rejection.
+//!
 //! # Cancellation
 //!
 //! Cancellation is handled entirely on-chain via the RecurringCollector contract;
@@ -52,7 +55,7 @@
 //! directly and indexer-agents observe `IndexingAgreementCanceled` events through
 //! the indexing-payments subgraph.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
@@ -95,6 +98,38 @@ pub struct DipsServerContext {
     pub trusted_signers: Arc<dyn TrustedSignerSource>,
     /// Max live DIPs agreements (pending or accepted) per rolling 24h window. None disables the cap.
     pub max_new_agreements_per_24h: Option<u64>,
+    /// Proposals a second the indexer starts working on, shared by every connection.
+    pub proposal_limiter: Arc<ProposalLimiter>,
+}
+
+/// The overall limit on proposals the indexer starts working on. `validate_and_create_rca` only
+/// checks it once a proposal is known to be from a trusted sender, addressed to this indexer and
+/// still open, so other senders' requests cannot use it up.
+pub struct ProposalLimiter(governor::DefaultDirectRateLimiter);
+
+impl ProposalLimiter {
+    pub fn new(quota: governor::Quota) -> Self {
+        Self(governor::RateLimiter::direct(quota))
+    }
+
+    /// Takes 1 proposal's place in the limit, or returns false when none is left.
+    pub(crate) fn admit(&self) -> bool {
+        self.0.check().is_ok()
+    }
+
+    /// A limit no test reaches, for tests about something else.
+    #[cfg(test)]
+    pub(crate) fn unlimited() -> Arc<Self> {
+        Arc::new(Self::new(governor::Quota::per_second(
+            std::num::NonZeroU32::MAX,
+        )))
+    }
+}
+
+impl fmt::Debug for ProposalLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposalLimiter").finish_non_exhaustive()
+    }
 }
 
 /// DIPS server implementing RCA protocol.
@@ -143,6 +178,8 @@ fn reject_reason_from_error(err: &DipsError) -> RejectReason {
         DipsError::TrustVerificationUnavailable(_) | DipsError::UnknownError(_) => {
             RejectReason::IndexerUnavailable
         }
+        // The handler answers this with a status instead, which the sender also retries.
+        DipsError::ProposalLimitReached => RejectReason::IndexerUnavailable,
     }
 }
 
@@ -153,6 +190,18 @@ fn reject_detail_from_error(err: &DipsError) -> String {
         DipsError::UnknownError(_) => "internal error while storing the proposal".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Rejections any caller can cause, before the signer is known to be trusted. They are logged at
+/// debug so a flood does not flood the logs, and still counted. A trusted sender's malformed terms
+/// also give `AbiDecoding`, but its outer decode is the same error.
+fn rejection_any_caller_can_cause(err: &DipsError) -> bool {
+    matches!(
+        err,
+        DipsError::SenderNotTrusted { .. }
+            | DipsError::InvalidSignature(_)
+            | DipsError::AbiDecoding(_)
+    )
 }
 
 /// Coarse `outcome` label for the proposal metric: an untrusted signer, a
@@ -222,17 +271,28 @@ impl IndexerDipsService for DipsServer {
                     outcome: Some(Outcome::Accepted(Accepted {})),
                 }))
             }
+            Err(DipsError::ProposalLimitReached) => {
+                // A status rather than a rejection, so the sender retries. Expected under load,
+                // so counted rather than logged as a warning.
+                crate::metrics::DIPS_REQUESTS_REFUSED
+                    .with_label_values(&["global"])
+                    .inc();
+                tracing::debug!("DIPs proposal refused at the overall proposal limit");
+                Err(Status::resource_exhausted(
+                    DipsError::ProposalLimitReached.to_string(),
+                ))
+            }
             Err(e) => {
                 let reject_reason = reject_reason_from_error(&e);
                 crate::metrics::PROPOSAL_OUTCOMES
                     .with_label_values(&[outcome_label(&e)])
                     .inc();
-                tracing::info!(
-                    error = %e,
-                    reason = ?reject_reason,
-                    deployment_id = deployment_id.as_deref().unwrap_or("unknown"),
-                    "RCA proposal rejected"
-                );
+                let deployment_id = deployment_id.as_deref().unwrap_or("unknown");
+                if rejection_any_caller_can_cause(&e) {
+                    tracing::debug!(error = %e, reason = ?reject_reason, deployment_id, "RCA proposal rejected");
+                } else {
+                    tracing::info!(error = %e, reason = ?reject_reason, deployment_id, "RCA proposal rejected");
+                }
                 Ok(Response::new(SubmitAgreementProposalResponse {
                     outcome: Some(Outcome::Rejected(Rejected {
                         reason: reject_reason.into(),
@@ -276,6 +336,7 @@ mod tests {
                 rca_domain: crate::rca_eip712_domain(1337, Address::repeat_byte(0xCC)),
                 trusted_signers: Arc::new(StaticTrustedSigners::default()),
                 max_new_agreements_per_24h: None,
+                proposal_limiter: ProposalLimiter::unlimited(),
             })
         }
     }
@@ -629,6 +690,81 @@ mod tests {
         };
         assert_eq!(rejected.reason, RejectReason::Unspecified as i32);
         assert!(rejected.detail.contains("ABI decoding"));
+    }
+
+    /// Over the overall limit the sender gets `RESOURCE_EXHAUSTED`, which it retries, rather than
+    /// a rejection, and the refusal is counted.
+    #[tokio::test]
+    async fn test_proposal_over_the_overall_limit_gets_resource_exhausted() {
+        // Arrange
+        use thegraph_core::alloy::primitives::U256;
+        let payee = Address::repeat_byte(0x11);
+        let server = DipsServer {
+            ctx: crate::test::create_test_context_with(crate::test::one_proposal()),
+            expected_payee: payee,
+            inflight: empty_counter(),
+        };
+        let proposal = |nonce: u64| {
+            let mut rca = crate::test::create_test_rca(
+                Address::repeat_byte(0x42),
+                payee,
+                U256::from(200),
+                U256::from(100),
+            );
+            rca.nonce = U256::from(nonce);
+            Request::new(SubmitAgreementProposalRequest {
+                version: 2,
+                signed_rca: crate::test::rca_to_wire_bytes(rca),
+            })
+        };
+        let refused = crate::metrics::DIPS_REQUESTS_REFUSED.with_label_values(&["global"]);
+        let counted_before = refused.get();
+
+        // Act
+        let first = server.submit_agreement_proposal(proposal(1)).await;
+        let second = server.submit_agreement_proposal(proposal(2)).await;
+
+        // Assert
+        let outcome = first.unwrap().into_inner().outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Accepted(_))),
+            "got: {outcome:?}"
+        );
+        assert_eq!(second.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        assert_eq!(refused.get() - counted_before, 1);
+    }
+
+    /// Only rejections any caller can cause are logged quietly. Those from a trusted sender's
+    /// proposal stay at info, where an operator sees why work was turned down.
+    #[test]
+    fn test_rejections_any_caller_can_cause_are_logged_quietly() {
+        // Arrange
+        let quiet = [
+            DipsError::SenderNotTrusted {
+                signer: Address::ZERO,
+            },
+            DipsError::InvalidSignature("bad".into()),
+            DipsError::AbiDecoding("bad".into()),
+        ];
+        let loud = [
+            DipsError::UnsupportedNetwork("mainnet".into()),
+            DipsError::DeadlineExpired {
+                deadline: 1,
+                now: 2,
+            },
+            DipsError::TrustVerificationUnavailable("stale".into()),
+        ];
+
+        // Act & Assert
+        for err in &quiet {
+            assert!(rejection_any_caller_can_cause(err), "{err} should be quiet");
+        }
+        for err in &loud {
+            assert!(
+                !rejection_any_caller_can_cause(err),
+                "{err} should stay at info"
+            );
+        }
     }
 
     #[test]

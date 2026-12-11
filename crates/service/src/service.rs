@@ -3,6 +3,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
@@ -10,7 +11,7 @@ use std::{
 use anyhow::{anyhow, Context};
 use axum::{extract::Request, serve, ServiceExt};
 use clap::Parser;
-use governor::middleware::NoOpMiddleware;
+use governor::{middleware::NoOpMiddleware, Quota};
 use graph_networks_registry::NetworksRegistry;
 use indexer_config::{
     Config, DipsConfig, DipsSettings, GraphNodeConfig, SubgraphConfig, DIPS_GRPC_PORT,
@@ -22,7 +23,7 @@ use indexer_dips::{
     proto::indexer::graphprotocol::indexer::dips::indexer_dips_service_server::{
         IndexerDipsService, IndexerDipsServiceServer,
     },
-    server::{DipsServer, DipsServerContext},
+    server::{DipsServer, DipsServerContext, ProposalLimiter},
     trusted_signers::{SubgraphTrustedSigners, TrustedSignerSource},
 };
 use indexer_monitor::{DeploymentDetails, SubgraphClient};
@@ -42,7 +43,7 @@ use crate::{
     cli::Cli,
     constants::HTTP_CLIENT_TIMEOUT,
     database,
-    metrics::{serve_metrics, DIPS_ENABLED},
+    metrics::{serve_metrics, DIPS_ENABLED, DIPS_REQUESTS_REFUSED},
     routes::DipsInfoState,
 };
 
@@ -399,6 +400,9 @@ async fn start_dips(
         rca_domain,
         trusted_signers,
         max_new_agreements_per_24h: *max_new_agreements_per_24h,
+        proposal_limiter: Arc::new(ProposalLimiter::new(Quota::per_second(
+            DIPS_PROPOSAL_LIMIT_PER_SEC,
+        ))),
     });
 
     // Create DIPS server
@@ -476,15 +480,15 @@ async fn watch_dips_server(
     );
 }
 
-/// Per-request timeout across the whole gRPC handler. Long enough to cover
-/// the worst-case IPFS retry budget (190s) with headroom; short enough that
-/// a hung handler doesn't pin a worker indefinitely.
+/// Per-request timeout, counted from when a request arrives until the handler answers.
+/// Long enough to cover the worst-case IPFS retry budget (190s) with headroom; short enough
+/// that a hung handler doesn't pin a worker indefinitely.
 const DIPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 
-/// Global token-bucket rate limit shared across all callers. Bounds the
-/// total proposal throughput regardless of per-IP behaviour. Sized to
-/// accommodate burst traffic from a single trusted dipper.
-const DIPS_RATE_LIMIT_PER_SEC: u64 = 50;
+/// Proposals a second the indexer starts working on, across all callers. Only a proposal from a
+/// trusted sender, addressed to this indexer and still open counts; one past it is refused at once
+/// with `RESOURCE_EXHAUSTED`.
+const DIPS_PROPOSAL_LIMIT_PER_SEC: NonZeroU32 = NonZeroU32::new(50).unwrap();
 
 /// Per-IP rate limit replenishment interval. 200ms per token allows 5 requests per second per
 /// source IP: room for a real dipper, while a misbehaving caller is cut off quickly.
@@ -493,11 +497,6 @@ const DIPS_PER_IP_REPLENISH_MS: u64 = 200;
 /// Burst allowance for the per-IP limiter. Lets a caller send a brief
 /// spike without immediately tripping the limit.
 const DIPS_PER_IP_BURST: u32 = 10;
-
-/// Channel depth of the outer Buffer, which makes the layer chain Clone so tonic accepts it.
-/// Requests past this depth get `BufferError` until earlier ones drain; sized well above the
-/// global rate limit so a healthy burst never reaches it.
-const DIPS_BUFFER_DEPTH: usize = 1024;
 
 /// Reads the peer IP from `TcpConnectInfo`, which tonic adds for non-TLS TCP connections.
 /// The `tower_governor` defaults look for axum's `ConnectInfo<SocketAddr>`, which tonic
@@ -522,16 +521,17 @@ async fn start_dips_server(
     service: impl IndexerDipsService,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
+    // Shows the refusal count as 0 from the start, so a rate over it also counts the first flood.
+    DIPS_REQUESTS_REFUSED.with_label_values(&["global"]);
     let per_ip_layer = dips_per_ip_layer();
 
     let layer = ServiceBuilder::new()
         .layer(GrpcErrorToResponseLayer)
-        .buffer(DIPS_BUFFER_DEPTH)
         .timeout(DIPS_REQUEST_TIMEOUT)
+        // The overall limit is checked in the handler, once a proposal is known to be trusted.
         .layer(per_ip_layer)
-        .rate_limit(DIPS_RATE_LIMIT_PER_SEC, Duration::from_secs(1))
         // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
-        // tonic's body, so convert it before the rate-limit layers. tonic serves any http_body.
+        // tonic's body, so convert it before the per-IP limit layer. tonic serves any http_body.
         .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
@@ -613,7 +613,84 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
+    use indexer_dips::proto::indexer::graphprotocol::indexer::dips::{
+        indexer_dips_service_client::IndexerDipsServiceClient, SubmitAgreementProposalRequest,
+        SubmitAgreementProposalResponse,
+    };
+    use tonic::{transport::Channel, Code};
+
     use super::*;
+
+    /// Accepts every proposal at once, so a test sees only what the DIPs middleware does.
+    struct AcceptAll;
+
+    #[tonic::async_trait]
+    impl IndexerDipsService for AcceptAll {
+        async fn submit_agreement_proposal(
+            &self,
+            _request: tonic::Request<SubmitAgreementProposalRequest>,
+        ) -> Result<tonic::Response<SubmitAgreementProposalResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                SubmitAgreementProposalResponse::default(),
+            ))
+        }
+    }
+
+    /// Serves `AcceptAll` behind the DIPs middleware on a free local port, until the test ends.
+    fn start_accept_all() -> SocketAddr {
+        let incoming = bind_dips_port(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = incoming.local_addr().unwrap();
+        tokio::spawn(start_dips_server(
+            incoming,
+            AcceptAll,
+            std::future::pending(),
+        ));
+        addr
+    }
+
+    /// Opens a new connection to the DIPs server at `addr`.
+    async fn connect(addr: SocketAddr) -> IndexerDipsServiceClient<Channel> {
+        IndexerDipsServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+    }
+
+    /// Sends `count` proposals at once and returns the status code each one got back.
+    async fn send_proposals(client: &IndexerDipsServiceClient<Channel>, count: usize) -> Vec<Code> {
+        let calls = (0..count).map(|_| {
+            let mut client = client.clone();
+            async move {
+                match client
+                    .submit_agreement_proposal(SubmitAgreementProposalRequest::default())
+                    .await
+                {
+                    Ok(_) => Code::Ok,
+                    Err(status) => status.code(),
+                }
+            }
+        });
+        futures::future::join_all(calls).await
+    }
+
+    /// With the overall limit moved into the handler, the middleware lets through every proposal
+    /// under the per-IP limit.
+    #[tokio::test]
+    async fn test_dips_middleware_has_no_overall_limit() {
+        // Arrange: 9 proposals over 3 connections, under the per-IP burst of 10.
+        let addr = start_accept_all();
+        let clients = [
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        ];
+
+        // Act
+        let sent = futures::future::join_all(clients.iter().map(|c| send_proposals(c, 3))).await;
+        let codes: Vec<Code> = sent.into_iter().flatten().collect();
+
+        // Assert
+        assert_eq!(codes, vec![Code::Ok; 9]);
+    }
 
     fn available() -> DipsInfoState {
         DipsInfoState::Available {
