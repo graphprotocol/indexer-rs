@@ -26,7 +26,7 @@ use thegraph_core::DeploymentId;
 use tokio::sync::mpsc;
 
 use crate::{
-    constants::{MAX_PRICED_QUERY_DEPTH, MAX_QUERY_FRAGMENT_SPREADS},
+    constants::{MAX_PRICED_QUERY_DEPTH, MAX_PRICED_QUERY_SELECTIONS},
     database::cost_model,
     tap::{CheckingReceipt, TapReceipt},
 };
@@ -255,7 +255,7 @@ impl MinimumValue {
             (Some(model), _) | (_, Some(model)) => {
                 match AgoraContext::new(&agora_query.query, &agora_query.variables) {
                     Ok(context) => {
-                        ensure_fragment_spreads_are_bounded(&context)?;
+                        ensure_query_is_bounded_for_pricing(&context)?;
                         model
                             .cost_with_context(&context)
                             .map(|fee| fee.to_u128())
@@ -352,14 +352,14 @@ impl Check<TapReceipt> for MinimumValue {
     }
 }
 
-/// Refuses a query whose fragments spread each other in a loop, that expands to more than
-/// [`MAX_QUERY_FRAGMENT_SPREADS`] spreads in all, or that nests more than
-/// [`MAX_PRICED_QUERY_DEPTH`] levels deep once its fragments are expanded.
+/// Refuses a query whose fragments spread each other in a loop, or that holds more than
+/// [`MAX_PRICED_QUERY_SELECTIONS`] selections or nests more than [`MAX_PRICED_QUERY_DEPTH`]
+/// levels deep once its fragments are expanded.
 ///
 /// The cost model follows every fragment spread with no limit, on the request's own thread. A
-/// loop or a deep chain overflows the stack and aborts the whole service, and fragments that
-/// spread each other repeatedly keep it busy for minutes.
-fn ensure_fragment_spreads_are_bounded(context: &AgoraContext) -> anyhow::Result<()> {
+/// loop or a deep chain overflows the stack and aborts the whole service, and a fragment spread
+/// many times keeps it busy for seconds or minutes.
+fn ensure_query_is_bounded_for_pricing(context: &AgoraContext) -> anyhow::Result<()> {
     let fragments = &context.fragments;
     // The cost model uses the first fragment with a given name, so this does too.
     let mut by_name = HashMap::new();
@@ -410,14 +410,14 @@ fn ensure_fragment_spreads_are_bounded(context: &AgoraContext) -> anyhow::Result
             q::OperationDefinition::Subscription(subscription) => &subscription.selection_set,
         };
         let operation = Shape::of(selection_set, &by_name).expand(&expanded);
-        query.spreads = query.spreads.saturating_add(operation.spreads);
+        query.selections = query.selections.saturating_add(operation.selections);
         query.depth = query.depth.max(operation.depth);
     }
     if query.depth > MAX_PRICED_QUERY_DEPTH {
-        bail!("The query nests more than {MAX_PRICED_QUERY_DEPTH} levels deep, counting its fragments");
+        bail!("The query nests over {MAX_PRICED_QUERY_DEPTH} levels deep, counting its fragments");
     }
-    if query.spreads > MAX_QUERY_FRAGMENT_SPREADS {
-        bail!("The query expands to more than {MAX_QUERY_FRAGMENT_SPREADS} fragment spreads");
+    if query.selections > MAX_PRICED_QUERY_SELECTIONS {
+        bail!("The query holds over {MAX_PRICED_QUERY_SELECTIONS} selections, counting its fragments");
     }
     Ok(())
 }
@@ -426,6 +426,8 @@ fn ensure_fragment_spreads_are_bounded(context: &AgoraContext) -> anyhow::Result
 struct Shape {
     /// The fragments it spreads, once per spread, each with the level the spread sits at.
     spreads: Vec<(usize, usize)>,
+    /// How many selections it holds itself, its spreads included.
+    selections: usize,
     /// How many levels its own selections nest.
     depth: usize,
 }
@@ -433,7 +435,7 @@ struct Shape {
 /// What a selection set amounts to once every fragment it spreads is expanded.
 #[derive(Clone, Copy, Default)]
 struct Expanded {
-    spreads: usize,
+    selections: usize,
     depth: usize,
 }
 
@@ -444,6 +446,7 @@ impl Shape {
     ) -> Self {
         let mut shape = Shape {
             spreads: Vec::new(),
+            selections: 0,
             depth: 0,
         };
         shape.add(selection_set, by_name, 1);
@@ -459,6 +462,7 @@ impl Shape {
         level: usize,
     ) {
         for selection in &selection_set.items {
+            self.selections += 1;
             self.depth = self.depth.max(level);
             match selection {
                 q::Selection::Field(field) => self.add(&field.selection_set, by_name, level + 1),
@@ -478,14 +482,13 @@ impl Shape {
     /// Expands the spreads, given every fragment they name already expanded.
     fn expand(&self, expanded: &[Expanded]) -> Expanded {
         let mut result = Expanded {
-            spreads: 0,
+            selections: self.selections,
             depth: self.depth,
         };
         for &(target, level) in &self.spreads {
-            result.spreads = result
-                .spreads
-                .saturating_add(1)
-                .saturating_add(expanded[target].spreads);
+            result.selections = result
+                .selections
+                .saturating_add(expanded[target].selections);
             result.depth = result
                 .depth
                 .max(level.saturating_add(expanded[target].depth));
@@ -861,11 +864,35 @@ mod tests {
     }
 
     #[test]
-    fn fragments_that_multiply_past_the_limit_are_refused() {
+    fn fragments_that_multiply_past_the_selection_limit_are_refused() {
         let check = check_with_global_model(NESTED_MODEL);
-        // Each fragment spreads the next one twice, so 10 levels expand to 2,047 spreads.
-        let error = expected_value_of(&check, &fragment_tree(10, 2)).unwrap_err();
-        assert!(error.to_string().contains("more than"), "{error}");
+        // Each fragment spreads the next one twice, so 17 levels expand to over 200,000 spreads.
+        let error = expected_value_of(&check, &fragment_tree(17, 2)).unwrap_err();
+        assert!(error.to_string().contains("selections"), "{error}");
+    }
+
+    #[test]
+    fn a_wide_fragment_spread_past_the_selection_limit_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let spread_times = |times: usize| {
+            let fields = " c".repeat(1000);
+            format!(
+                "query {{{} }} fragment F on Query {{{fields} }}",
+                " ...F".repeat(times)
+            )
+        };
+        // Each spread counts once, plus the 1,000 fields it brings in.
+        expected_value_of(&check, &spread_times(99)).expect("99,099 selections are allowed");
+        let error = expected_value_of(&check, &spread_times(100)).unwrap_err();
+        assert!(error.to_string().contains("selections"), "{error}");
+    }
+
+    #[test]
+    fn a_query_past_the_selection_limit_is_refused_without_fragments() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let query = format!("query {{{} }}", " a".repeat(100_001));
+        let error = expected_value_of(&check, &query).unwrap_err();
+        assert!(error.to_string().contains("selections"), "{error}");
     }
 
     #[test]
