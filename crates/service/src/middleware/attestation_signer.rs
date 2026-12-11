@@ -45,7 +45,9 @@ mod tests {
     use indexer_attestation::AttestationSigner;
     use indexer_monitor::attestation_signers;
     use reqwest::StatusCode;
-    use test_assets::{DISPUTE_MANAGER_ADDRESS, INDEXER_ALLOCATIONS, INDEXER_MNEMONIC};
+    use test_assets::{
+        DISPUTE_MANAGER_ADDRESS, INDEXER_ALLOCATIONS, INDEXER_MNEMONIC, NETWORK_SUBGRAPH_DEPLOYMENT,
+    };
     use thegraph_core::AllocationId;
     use tokio::sync::{mpsc::channel, watch};
     use tower::Service;
@@ -57,6 +59,8 @@ mod tests {
         let allocations = (*INDEXER_ALLOCATIONS).clone();
 
         let allocation = **allocations.keys().collect::<Vec<_>>().first().unwrap();
+        let deployment = allocations[&allocation].subgraph_deployment.id;
+        assert_ne!(deployment, NETWORK_SUBGRAPH_DEPLOYMENT);
 
         let (_, allocations_rx) = watch::channel(allocations);
         let (_, dispute_manager_rx) = watch::channel(DISPUTE_MANAGER_ADDRESS);
@@ -94,6 +98,7 @@ mod tests {
                 Request::builder()
                     .uri("/")
                     .extension(AllocationId::from(allocation))
+                    .extension(deployment)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -104,6 +109,23 @@ mod tests {
         let req = rx.recv().await.unwrap();
         let signer = req.extensions().get::<AttestationSigner>().unwrap();
         assert_eq!(*signer, expected_signer);
+
+        // with an allocation on another deployment than the one queried
+        let res = app
+            .call(
+                Request::builder()
+                    .uri("/")
+                    .extension(AllocationId::from(allocation))
+                    .extension(NETWORK_SUBGRAPH_DEPLOYMENT)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let req = rx.recv().await.unwrap();
+        assert!(req.extensions().get::<AttestationSigner>().is_none());
 
         // without allocation
         let res = app

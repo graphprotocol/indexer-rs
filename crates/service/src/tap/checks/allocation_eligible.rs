@@ -59,11 +59,14 @@ impl Check<TapReceipt> for AllocationEligible {
 #[cfg(test)]
 mod tests {
     use graph_tally_core::receipt::{checks::Check, state::Checking, Context, ReceiptWithState};
-    use test_assets::{create_signed_receipt_v2, COLLECTION_ID_0, INDEXER_ALLOCATIONS};
-    use thegraph_core::collection_id;
+    use test_assets::{
+        create_signed_receipt_v2, COLLECTION_ID_0, INDEXER_ALLOCATIONS, NETWORK_SUBGRAPH_DEPLOYMENT,
+    };
+    use thegraph_core::{collection_id, DeploymentId};
     use tokio::sync::watch;
 
     use super::*;
+    use crate::tap::AgoraQuery;
 
     fn make_check() -> AllocationEligible {
         let allocations = watch::channel(INDEXER_ALLOCATIONS.clone()).1;
@@ -74,6 +77,23 @@ mod tests {
         ReceiptWithState::<Checking, _>::new(receipt)
     }
 
+    fn context_for(deployment_id: DeploymentId) -> Context {
+        let mut ctx = Context::new();
+        ctx.insert(AgoraQuery {
+            deployment_id,
+            query: "{ __typename }".to_string(),
+            variables: String::new(),
+        });
+        ctx
+    }
+
+    fn allocation_0_deployment() -> DeploymentId {
+        let allocation_address = AllocationId::from(COLLECTION_ID_0).into_inner();
+        INDEXER_ALLOCATIONS[&allocation_address]
+            .subgraph_deployment
+            .id
+    }
+
     #[tokio::test]
     async fn test_valid_zero_padded_collection_id_passes() {
         let check = make_check();
@@ -82,8 +102,44 @@ mod tests {
             .call()
             .await;
         let receipt = to_checking(TapReceipt(receipt));
-        let result = check.check(&Context::new(), &receipt).await;
+        let result = check
+            .check(&context_for(allocation_0_deployment()), &receipt)
+            .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_allocation_on_another_deployment_rejected() {
+        let check = make_check();
+        let receipt = create_signed_receipt_v2()
+            .collection_id(COLLECTION_ID_0)
+            .call()
+            .await;
+        let receipt = to_checking(TapReceipt(receipt));
+        assert_ne!(NETWORK_SUBGRAPH_DEPLOYMENT, allocation_0_deployment());
+
+        let result = check
+            .check(&context_for(NETWORK_SUBGRAPH_DEPLOYMENT), &receipt)
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("not the queried deployment"));
+    }
+
+    #[tokio::test]
+    async fn test_receipt_without_a_queried_deployment_rejected() {
+        let check = make_check();
+        let receipt = create_signed_receipt_v2()
+            .collection_id(COLLECTION_ID_0)
+            .call()
+            .await;
+        let receipt = to_checking(TapReceipt(receipt));
+        let result = check.check(&Context::new(), &receipt).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("queried deployment"));
     }
 
     #[tokio::test]

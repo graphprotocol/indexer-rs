@@ -293,4 +293,22 @@ async fn full_integration_test() {
     let res = String::from_utf8(bytes.into()).unwrap();
 
     insta::assert_snapshot!(res);
+
+    // A receipt for an allocation on one deployment must not pay for a query to another.
+    let other_deployment = test_assets::NETWORK_SUBGRAPH_DEPLOYMENT;
+    assert_ne!(other_deployment, deployment);
+    let receipt = create_signed_receipt_v2()
+        .collection_id(CollectionId::from(allocation.id))
+        .value(100)
+        .call()
+        .await;
+    let receipt_b64 = BASE64_STANDARD.encode(SignedReceipt::from(receipt).encode_to_vec());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/subgraphs/id/{other_deployment}"))
+        .header(TapHeader::name(), receipt_b64)
+        .body(serde_json::to_string(&query).unwrap())
+        .unwrap();
+    let res = app.call(request).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
