@@ -50,7 +50,6 @@ tower-http = { version = "0.6.2", features = [
     "normalize-path",
     "trace",
 ] }
-autometrics = { version = "1.0.1", features = ["prometheus-exporter"] }
 axum-extra = { version = "0.12.0", features = [
     "typed-header",
 ], default-features = false }
