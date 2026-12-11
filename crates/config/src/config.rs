@@ -102,8 +102,9 @@ impl Config {
 
         let prefixes = prefix.get_prefixes();
         if prefixes.contains(&LEGACY_TAP_AGENT_PREFIX)
-            && env::vars()
-                .any(|(key, value)| key.starts_with(LEGACY_TAP_AGENT_PREFIX) && !value.is_empty())
+            && Env::prefixed(LEGACY_TAP_AGENT_PREFIX)
+                .iter()
+                .any(|(_, value)| !value.is_empty())
         {
             tracing::warn!(
                 "The `{LEGACY_TAP_AGENT_PREFIX}` environment variable prefix is deprecated and \
@@ -1287,6 +1288,61 @@ mod tests {
         assert_eq!(
             config.graph_tally.sender_timeout_secs,
             std::time::Duration::from_secs(45)
+        );
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_non_utf8_environment_variable_does_not_stop_config_parsing() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // An unrelated variable holding a Latin-1 path, which is not valid UTF-8.
+        env::set_var("UNRELATED_LATIN1_PATH", OsStr::from_bytes(b"/data/caf\xe9"));
+        Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_tap_agent_variable_that_is_not_utf8_still_warns() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // The loader reads this variable, so its user needs the deprecation warning.
+        env::set_var(
+            OsStr::from_bytes(b"TAP_AGENT_UNUSED_\xe9"),
+            OsStr::from_bytes(b"caf\xe9"),
+        );
+        Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert!(logs_contain(
+            "The `TAP_AGENT_` environment variable prefix is deprecated"
+        ));
+    }
+
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    #[traced_test]
+    fn test_lowercase_tap_agent_prefix_still_warns() {
+        env::set_var("tap_agent_graph_tally__sender_timeout_secs", "123");
+        let config = Config::parse(
+            ConfigPrefix::GraphTallyAgent,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.graph_tally.sender_timeout_secs,
+            std::time::Duration::from_secs(123)
         );
         assert!(logs_contain(
             "The `TAP_AGENT_` environment variable prefix is deprecated"
