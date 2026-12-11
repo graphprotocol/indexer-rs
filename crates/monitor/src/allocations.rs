@@ -9,7 +9,7 @@ use std::{
 
 use indexer_allocation::Allocation;
 use indexer_query::allocations_query::{self, AllocationsQuery};
-use indexer_watcher::new_watcher;
+use indexer_watcher::new_watcher_with_initial_retry;
 use thegraph_core::alloy::primitives::{Address, TxHash};
 use tokio::sync::watch::Receiver;
 
@@ -65,7 +65,7 @@ pub async fn indexer_allocations(
 ) -> anyhow::Result<AllocationWatcher> {
     let tracker = Arc::new(FreshnessTracker::new(max_data_staleness_mins));
 
-    new_watcher(interval, move || {
+    new_watcher_with_initial_retry(interval, move || {
         let tracker = tracker.clone();
         async move {
             let response = get_allocations_with_metadata(
