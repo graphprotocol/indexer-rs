@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use sqlx::{postgres::PgListener, PgPool, Row};
-use tap_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::alloy::primitives::Address;
 
 use crate::{
@@ -156,7 +156,7 @@ impl DenyListCheck {
 impl Check<TapReceipt> for DenyListCheck {
     async fn check(
         &self,
-        ctx: &tap_core::receipt::Context,
+        ctx: &graph_tally_core::receipt::Context,
         _receipt: &CheckingReceipt,
     ) -> CheckResult {
         let Sender(receipt_sender) = ctx
@@ -191,8 +191,8 @@ impl Drop for DenyListCheck {
 
 #[cfg(test)]
 mod tests {
+    use graph_tally_core::receipt::{checks::Check, Context};
     use sqlx::PgPool;
-    use tap_core::receipt::{checks::Check, Context};
     use test_assets::{self, create_signed_receipt_v2, TAP_SENDER};
     use thegraph_core::alloy::hex::ToHexExt;
 

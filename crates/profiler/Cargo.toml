@@ -14,6 +14,5 @@ tempfile.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
-pprof = { version = "0.14", default-features = false }
-timer = { version = "0.2" }
+pprof = { version = "0.15", default-features = false }
 chrono = { version = "0.4" }

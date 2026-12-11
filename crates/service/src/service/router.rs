@@ -5,13 +5,13 @@ use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQL;
 use axum::{
-    extract::MatchedPath,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::Request,
     middleware::{from_fn, from_fn_with_state},
     routing::{get, post, post_service},
     Json, Router,
 };
-use governor::{clock::QuantaInstant, middleware::NoOpMiddleware};
+use graph_tally_core::{manager::Manager, receipt::checks::CheckList};
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, ServiceConfig,
     ServiceTapConfig,
@@ -21,20 +21,18 @@ use indexer_monitor::{
     AllocationWatcher, DisputeManagerWatcher, EscrowAccountsWatcher, SubgraphClient,
 };
 use reqwest::Method;
-use tap_core::{manager::Manager, receipt::checks::CheckList};
 use thegraph_core::alloy::sol_types::Eip712Domain;
 use tower::ServiceBuilder;
-use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
-};
+use tower_governor::key_extractor::SmartIpKeyExtractor;
 use tower_http::{
     auth::AsyncRequireAuthorizationLayer,
     cors::{self, CorsLayer},
+    limit::RequestBodyLimitLayer,
     trace::TraceLayer,
     validate_request::ValidateRequestHeaderLayer,
 };
 
-use super::{release::IndexerServiceRelease, GraphNodeState};
+use super::{rate_limit::per_ip_rate_limit, release::IndexerServiceRelease, GraphNodeState};
 use crate::{
     constants::{
         DEFAULT_ROUTE_PATH, DISPUTE_MANAGER_POLL_INTERVAL, MISC_RATE_LIMIT_BURST_SIZE,
@@ -51,7 +49,7 @@ use crate::{
     },
     routes::{
         self, dips_info, health, healthz, request_handler, static_subgraph_request_handler,
-        DipsInfo, HealthzState,
+        DipsInfoState, HealthzState,
     },
     tap::{IndexerTapContext, TapChecksConfig},
     wallet::public_key,
@@ -85,10 +83,9 @@ pub struct ServiceRouter {
     network_subgraph: Option<(&'static SubgraphClient, NetworkSubgraphConfig)>,
     allocations: Option<AllocationWatcher>,
     dispute_manager: Option<DisputeManagerWatcher>,
-    // Optional state for the public `/dips/info` endpoint. Populated only when
-    // `[dips]` is set in config; consumed purely for signalling indexer pricing
-    // and supported networks, never feeds the gRPC proposal handler.
-    dips_info: Option<DipsInfo>,
+
+    // optional DIPS info for /dips/info endpoint; changes to Failed if the DIPs server stops
+    dips_info: Option<tokio::sync::watch::Receiver<DipsInfoState>>,
 }
 
 impl ServiceRouter {
@@ -132,7 +129,7 @@ impl ServiceRouter {
                 indexer_address,
                 network.config.syncing_interval_secs,
                 network.recently_closed_allocation_buffer_secs,
-                network.max_data_staleness_mins,
+                network.max_data_staleness_mins.get(),
             )
             .await
             .expect("Failed to initialize indexer_allocations watcher"),
@@ -164,17 +161,21 @@ impl ServiceRouter {
         // Rate limits by allowing bursts of 10 requests and requiring 100ms of
         // time between consecutive requests after that, effectively rate
         // limiting to 10 req/s.
-        let misc_rate_limiter = create_rate_limiter(
+        let misc_rate_limiter = per_ip_rate_limit(
+            "misc",
             MISC_RATE_LIMIT_REPLENISH_INTERVAL,
             MISC_RATE_LIMIT_BURST_SIZE,
+            SmartIpKeyExtractor,
         );
 
         // Rate limits by allowing bursts of 50 requests and requiring 20ms of
         // time between consecutive requests after that, effectively rate
         // limiting to 50 req/s.
-        let static_subgraph_rate_limiter = create_rate_limiter(
+        let static_subgraph_rate_limiter = per_ip_rate_limit(
+            "static_subgraph",
             STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL,
             STATIC_SUBGRAPH_RATE_LIMIT_BURST_SIZE,
+            SmartIpKeyExtractor,
         );
 
         // load serve_network_subgraph route
@@ -186,6 +187,8 @@ impl ServiceRouter {
             (Some(free_auth_token), true, Some((network_subgraph, _))) => {
                 tracing::info!("Serving network subgraph at /network");
 
+                // Deprecated since tower-http 0.6.8, the minimum graph-tally requires.
+                #[allow(deprecated)]
                 let auth_layer = ValidateRequestHeaderLayer::bearer(free_auth_token);
 
                 Router::new().route(
@@ -332,10 +335,9 @@ impl ServiceRouter {
             None => Router::new(),
         };
 
-        // The /info endpoint displays the operator's public key. When multiple operator
-        // mnemonics are configured (for supporting allocations created with different keys),
-        // only the first mnemonic's public key is displayed. This represents the "primary"
-        // operator identity. All mnemonics are still used internally for attestation signing.
+        // The /info endpoint shows only the first operator mnemonic's public key, the "primary"
+        // identity, when several are configured for allocations made with different keys. All
+        // of them are still used for attestation signing.
         let primary_mnemonic = operator_mnemonics.first().ok_or_else(|| {
             anyhow::anyhow!(
                 "No operator mnemonic configured. This should have been caught during config validation."
@@ -396,25 +398,13 @@ impl ServiceRouter {
             .merge(misc_routes)
             .merge(subgraphs_route)
             .merge(extra_routes)
+            // The /cost GraphQL route reads its body directly, which skips axum's own limit. So
+            // both are set: this layer for routes like it, axum's for routes that read via axum.
+            .layer(RequestBodyLimitLayer::new(max_request_body_size))
+            .layer(DefaultBodyLimit::max(max_request_body_size))
             .layer(cors_layer)
             .layer(tracing_layer);
 
         Ok(router)
-    }
-}
-
-fn create_rate_limiter(
-    replenish_interval: Duration,
-    burst_size: u32,
-) -> GovernorLayer<SmartIpKeyExtractor, NoOpMiddleware<QuantaInstant>> {
-    GovernorLayer {
-        config: Arc::new(
-            GovernorConfigBuilder::default()
-                .per_millisecond(replenish_interval.as_millis() as u64)
-                .burst_size(burst_size)
-                .key_extractor(SmartIpKeyExtractor)
-                .finish()
-                .expect("Failed to set up rate limiting"),
-        ),
     }
 }

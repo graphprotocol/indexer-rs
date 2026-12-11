@@ -9,7 +9,7 @@ members = [
     "crates/profiler",
     "crates/query",
     "crates/service",
-    "crates/tap-agent",
+    "crates/graph-tally-agent",
     "crates/test-assets",
     "crates/watcher",
     "integration-tests",
@@ -38,8 +38,8 @@ base64 = "0.22.1"
 bigdecimal = "0.4.3"
 bip39 = "2.0.0"
 bon = "3.3"
-build-info = "0.0.45"
-build-info-build = { version = "0.0.45", default-features = false }
+build-info = "0.0.47"
+build-info-build = { version = "0.0.47", default-features = false }
 clap = "4.4.3"
 educe = "0.6.0"
 env_logger = { version = "0.11.0", default-features = false }
@@ -47,13 +47,15 @@ futures = "0.3"
 futures-util = { version = "0.3.28", default-features = false }
 graphql_client = { version = "0.14.0", features = ["reqwest-rustls"] }
 graph-networks-registry = "0.6.1"
+graph_tally_aggregator = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
+graph_tally_core = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a", default-features = false }
+graph_tally_graph = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
 hex-literal = "0.4.1"
 insta = "1.42.2"
+ipnet = "2.11.0"
 itertools = "0.14.0"
-jsonrpsee = { version = "0.24.0", features = ["http-client", "tracing"] }
 prometheus = "0.14.0"
 prost = "0.14.1"
-prost-types = "0.14.1"
 ractor = { version = "0.15.7", features = [
     "async-trait",
     "tokio_runtime",
@@ -84,11 +86,6 @@ sqlx = { version = "0.8.2", features = [
     "uuid",
 ], default-features = false }
 stdext = "0.3.3"
-tap_aggregator = { version = "0.6.3", default-features = false, features = [
-    "v2",
-] }
-tap_core = { version = "6.0.2", default-features = false }
-tap_graph = { version = "0.3.5", features = ["v2"] }
 tempfile = "3.8.0"
 test-log = { version = "0.2.12", default-features = false }
 testcontainers-modules = { version = "0.12.1", features = ["postgres"] }
@@ -103,7 +100,6 @@ thegraph-core = { version = "0.15.2", features = [
     "alloy-signer-mnemonic",
     "serde",
 ] }
-thegraph-graphql-http = { version = "0.3.2", features = ["reqwest"] }
 thiserror = "2.0.12"
 tokio = "1.40"
 tokio-test = "0.4.4"

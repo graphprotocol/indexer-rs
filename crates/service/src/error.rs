@@ -8,10 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use graph_tally_core::{receipt::ReceiptError, Error as TapError};
 use indexer_monitor::EscrowAccountsError;
 use reqwest::StatusCode;
 use serde::Serialize;
-use tap_core::{receipt::ReceiptError, Error as TapError};
 use thegraph_core::DeploymentId;
 use thiserror::Error;
 
@@ -53,10 +53,10 @@ pub enum IndexerServiceError {
     SerializationError(#[from] serde_json::Error),
 
     #[error("Issues with provided receipt: {0}")]
-    TapCoreError(#[from] tap_core::Error),
+    TapCoreError(#[from] graph_tally_core::Error),
 
     #[error("Issues with provided receipt: {0}")]
-    Eip712Error(#[from] tap_core::signed_message::Eip712Error),
+    Eip712Error(#[from] graph_tally_core::signed_message::Eip712Error),
 
     #[error("There was an error while accessing escrow account: {0}")]
     EscrowAccount(#[from] EscrowAccountsError),

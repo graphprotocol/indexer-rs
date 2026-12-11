@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tap_core.workspace = true
-tap_graph.workspace = true
+graph_tally_core.workspace = true
+graph_tally_graph.workspace = true
 thegraph-core.workspace = true
 anyhow.workspace = true

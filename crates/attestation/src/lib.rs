@@ -170,6 +170,11 @@ impl AttestationSigner {
         })
     }
 
+    /// The deployment of this signer's allocation, which every attestation it signs names.
+    pub fn deployment(&self) -> &DeploymentId {
+        &self.deployment
+    }
+
     pub fn create_attestation(&self, request: &str, response: &str) -> Attestation {
         let wallet = PrivateKeySigner::from_signing_key(self.signer.clone());
         attestation::create(&self.domain, &wallet, &self.deployment, request, response)
@@ -505,8 +510,8 @@ mod tests {
         println!("Main function result: 0x{:x}", main_result.address());
 
         // Main function should use primary if it works, otherwise fallback
-        if v1_result.is_ok() {
-            assert_eq!(v1_result.unwrap().address(), main_result.address());
+        if let Ok(v1) = &v1_result {
+            assert_eq!(v1.address(), main_result.address());
             println!("✓ Main function correctly used primary derivation for this deployment");
         } else {
             assert_eq!(v2_result.address(), main_result.address());

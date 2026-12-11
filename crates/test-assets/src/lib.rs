@@ -11,9 +11,9 @@ use std::{
 };
 
 use bip39::Mnemonic;
+use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
 use indexer_allocation::{Allocation, AllocationStatus, SubgraphDeployment};
 use sqlx::{migrate, migrate::Migrator, postgres::PgPoolOptions, PgPool, Postgres};
-use tap_core::{signed_message::Eip712SignedMessage, tap_eip712_domain};
 use thegraph_core::{
     alloy::{
         primitives::{address, Address, U256},
@@ -38,7 +38,7 @@ macro_rules! assert_while_retry {
             "Assertion was not true while retrying every 50 milliseconds up to 1 second.",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(50)
-        );
+        )
     };
     ($assertion:expr, $msg:expr, $timeout:expr, $sleep:expr) => {
         if tokio::time::timeout($timeout, async {
@@ -384,7 +384,7 @@ pub static TAP_SIGNER: LazyLock<(PrivateKeySigner, Address)> = LazyLock::new(|| 
 });
 
 pub static TAP_EIP712_DOMAIN_V2: LazyLock<Eip712Domain> =
-    LazyLock::new(|| tap_eip712_domain(1, VERIFIER_ADDRESS, tap_core::TapVersion::V2));
+    LazyLock::new(|| graph_tally_eip712_domain(1, VERIFIER_ADDRESS));
 
 /// Function to generate a signed receipt using the TAP_SIGNER wallet.
 #[bon::builder]
@@ -397,12 +397,12 @@ pub async fn create_signed_receipt_v2(
             .as_nanos() as u64)]
     timestamp_ns: u64,
     #[builder(default = 1)] value: u128,
-) -> tap_graph::v2::SignedReceipt {
+) -> graph_tally_graph::SignedReceipt {
     let (wallet, _) = &*self::TAP_SIGNER;
 
     Eip712SignedMessage::new(
         &self::TAP_EIP712_DOMAIN_V2,
-        tap_graph::v2::Receipt {
+        graph_tally_graph::Receipt {
             payer: TAP_SENDER.1,
             service_provider: INDEXER_ADDRESS,
             data_service: VERIFIER_ADDRESS,

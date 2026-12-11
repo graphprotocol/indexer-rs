@@ -727,34 +727,6 @@ impl DatabaseChecker {
         Ok(pending_value.unwrap_or_else(|| BigDecimal::from_str("0").unwrap()))
     }
 
-    /// Wait for a RAV to be created with timeout
-    /// V1 only
-    pub async fn wait_for_rav_creation(
-        &self,
-        payer: &str,
-        initial_rav_count: i64,
-        timeout_seconds: u64,
-        check_interval_seconds: u64,
-        version: TapVersion,
-    ) -> Result<bool> {
-        if TapVersion::V2 == version {
-            anyhow::bail!("wait_for_rav_creation is only supported for V1 TAP");
-        }
-        let start_time = std::time::Instant::now();
-        let timeout_duration = std::time::Duration::from_secs(timeout_seconds);
-
-        while start_time.elapsed() < timeout_duration {
-            let current_state = self.get_state(payer, version).await?;
-            if current_state.rav_count > initial_rav_count {
-                return Ok(true);
-            }
-
-            tokio::time::sleep(std::time::Duration::from_secs(check_interval_seconds)).await;
-        }
-
-        Ok(false)
-    }
-
     /// Print a detailed summary of the current TAP state
     pub async fn print_detailed_summary(&self, payer: &str, version: TapVersion) -> Result<()> {
         let state = self.get_state(payer, version).await?;
@@ -936,7 +908,7 @@ impl DatabaseChecker {
     }
 
     /// Diagnostic function to analyze timestamp buffer issues during RAV generation
-    /// This simulates the exact logic used in tap_core's Manager::collect_receipts
+    /// This simulates the exact logic used in graph_tally_core's Manager::collect_receipts
     async fn diagnose_timestamp_buffer_impl(
         &self,
         payer: &str,
@@ -946,7 +918,7 @@ impl DatabaseChecker {
     ) -> Result<()> {
         let normalized_payer = payer.trim_start_matches("0x").to_lowercase();
 
-        // Get current timestamp in nanoseconds (simulating tap_core logic)
+        // Get current timestamp in nanoseconds (simulating graph_tally_core logic)
         let current_time_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

@@ -1,0 +1,22 @@
+FROM rust:1.91-trixie@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad AS build
+
+WORKDIR /root
+COPY . .
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler libsasl2-dev && rm -rf /var/lib/apt/lists/*
+RUN cargo build --release --bin graph-tally-agent
+
+########################################################################################
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+# Runtime needs libssl/libcrypto (dynamically linked via openssl-sys) and the CA
+# bundle for outbound TLS. libsasl2 is for rdkafka's gssapi feature (via
+# graph_tally_aggregator), in case the binary links librdkafka.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3t64 libsasl2-2 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /root/target/release/graph-tally-agent /usr/local/bin/graph-tally-agent
+
+ENTRYPOINT [ "/usr/local/bin/graph-tally-agent" ]
