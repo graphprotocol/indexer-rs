@@ -170,6 +170,11 @@ impl AttestationSigner {
         })
     }
 
+    /// The deployment of this signer's allocation, which every attestation it signs names.
+    pub fn deployment(&self) -> &DeploymentId {
+        &self.deployment
+    }
+
     pub fn create_attestation(&self, request: &str, response: &str) -> Attestation {
         let wallet = PrivateKeySigner::from_signing_key(self.signer.clone());
         attestation::create(&self.domain, &wallet, &self.deployment, request, response)
