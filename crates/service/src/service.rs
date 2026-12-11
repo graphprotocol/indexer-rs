@@ -276,11 +276,14 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Build the router (and its watchers) before binding the port, so a TCP
+    // readiness probe does not pass while the service is still initializing.
+    let app = router.create_router().await?;
+
     let listener = TcpListener::bind(&host_and_port)
         .await
         .with_context(|| format!("Failed to bind to indexer-service port '{host_and_port}'"))?;
 
-    let app = router.create_router().await?;
     let router = NormalizePath::trim_trailing_slash(app);
     //
     let service = ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(router);
