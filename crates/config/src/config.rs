@@ -641,7 +641,7 @@ pub struct ServiceConfig {
     /// Default: 200
     #[serde(default = "default_max_cost_model_batch_size")]
     pub max_cost_model_batch_size: usize,
-    /// Maximum request body size in bytes for query endpoints.
+    /// Maximum request body size in bytes for every HTTP endpoint.
     /// Prevents DoS attacks via unbounded request buffering (TRST-M-6).
     /// Default: 2MB (2_097_152 bytes)
     #[serde(default = "default_max_request_body_size")]

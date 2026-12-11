@@ -47,6 +47,7 @@ governor = "0.8.0"
 tower-http = { version = "0.6.2", features = [
     "auth",
     "cors",
+    "limit",
     "normalize-path",
     "trace",
 ] }

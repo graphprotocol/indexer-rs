@@ -27,6 +27,7 @@ use tower_governor::key_extractor::SmartIpKeyExtractor;
 use tower_http::{
     auth::AsyncRequireAuthorizationLayer,
     cors::{self, CorsLayer},
+    limit::RequestBodyLimitLayer,
     trace::TraceLayer,
     validate_request::ValidateRequestHeaderLayer,
 };
@@ -395,6 +396,8 @@ impl ServiceRouter {
             .merge(misc_routes)
             .merge(subgraphs_route)
             .merge(extra_routes)
+            // The /cost GraphQL route reads its body directly, which skips axum's own limit.
+            .layer(RequestBodyLimitLayer::new(max_request_body_size))
             .layer(cors_layer)
             .layer(tracing_layer);
 
