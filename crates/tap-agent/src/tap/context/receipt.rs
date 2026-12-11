@@ -89,7 +89,7 @@ impl ReceiptRead<TapReceipt> for TapAgentContext<Horizon> {
         timestamp_range_ns: R,
         receipts_limit: Option<u64>,
     ) -> Result<Vec<CheckingReceipt>, Self::AdapterError> {
-        let receipts_limit = receipts_limit.map_or(1000, |limit| limit);
+        let receipts_limit = receipts_limit.unwrap_or(1000);
 
         let signers = signers_trimmed(self.escrow_accounts.clone(), self.sender)
             .await

@@ -42,7 +42,6 @@ bigdecimal = { workspace = true, features = ["serde"] }
 graphql_client.workspace = true
 ruint.workspace = true
 futures-util.workspace = true
-jsonrpsee.workspace = true
 ractor.workspace = true
 tap_aggregator.workspace = true
 futures.workspace = true

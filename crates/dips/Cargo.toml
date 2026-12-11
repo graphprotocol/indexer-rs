@@ -19,7 +19,6 @@ rpc = [
 ]
 db = [
     "dep:sqlx",
-    "dep:build-info",
     "dep:indexer-monitor",
     "dep:indexer-query",
     "dep:graph-networks-registry",
@@ -36,13 +35,12 @@ uuid.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 bs58 = "0.5"
-build-info = { workspace = true, optional = true }
 indexer-monitor = { path = "../monitor", optional = true }
 indexer-query = { path = "../query", optional = true }
 thiserror.workspace = true
 graph-networks-registry = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
-serde_yaml = { version = "0.9", optional = true }
+serde_yaml = { workspace = true, optional = true }
 prometheus = { workspace = true, optional = true }
 
 # IPFS client dependencies
@@ -61,7 +59,6 @@ testcontainers-modules = { workspace = true, features = ["postgres"] }
 test-assets = { path = "../test-assets" }
 indexer-monitor = { path = "../monitor" }
 graph-networks-registry.workspace = true
-build-info.workspace = true
 rand = "0.8"
 reqwest = { workspace = true, features = ["json"] }
 serde_json.workspace = true
