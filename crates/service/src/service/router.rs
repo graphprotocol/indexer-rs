@@ -11,7 +11,6 @@ use axum::{
     routing::{get, post, post_service},
     Json, Router,
 };
-use governor::{clock::QuantaInstant, middleware::NoOpMiddleware};
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, ServiceConfig,
     ServiceTapConfig,
@@ -24,9 +23,7 @@ use reqwest::Method;
 use tap_core::{manager::Manager, receipt::checks::CheckList};
 use thegraph_core::alloy::sol_types::Eip712Domain;
 use tower::ServiceBuilder;
-use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
-};
+use tower_governor::key_extractor::SmartIpKeyExtractor;
 use tower_http::{
     auth::AsyncRequireAuthorizationLayer,
     cors::{self, CorsLayer},
@@ -34,7 +31,7 @@ use tower_http::{
     validate_request::ValidateRequestHeaderLayer,
 };
 
-use super::{release::IndexerServiceRelease, GraphNodeState};
+use super::{rate_limit::per_ip_rate_limit, release::IndexerServiceRelease, GraphNodeState};
 use crate::{
     constants::{
         DEFAULT_ROUTE_PATH, DISPUTE_MANAGER_POLL_INTERVAL, MISC_RATE_LIMIT_BURST_SIZE,
@@ -163,17 +160,21 @@ impl ServiceRouter {
         // Rate limits by allowing bursts of 10 requests and requiring 100ms of
         // time between consecutive requests after that, effectively rate
         // limiting to 10 req/s.
-        let misc_rate_limiter = create_rate_limiter(
+        let misc_rate_limiter = per_ip_rate_limit(
+            "misc",
             MISC_RATE_LIMIT_REPLENISH_INTERVAL,
             MISC_RATE_LIMIT_BURST_SIZE,
+            SmartIpKeyExtractor,
         );
 
         // Rate limits by allowing bursts of 50 requests and requiring 20ms of
         // time between consecutive requests after that, effectively rate
         // limiting to 50 req/s.
-        let static_subgraph_rate_limiter = create_rate_limiter(
+        let static_subgraph_rate_limiter = per_ip_rate_limit(
+            "static_subgraph",
             STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL,
             STATIC_SUBGRAPH_RATE_LIMIT_BURST_SIZE,
+            SmartIpKeyExtractor,
         );
 
         // load serve_network_subgraph route
@@ -398,21 +399,5 @@ impl ServiceRouter {
             .layer(tracing_layer);
 
         Ok(router)
-    }
-}
-
-fn create_rate_limiter(
-    replenish_interval: Duration,
-    burst_size: u32,
-) -> GovernorLayer<SmartIpKeyExtractor, NoOpMiddleware<QuantaInstant>> {
-    GovernorLayer {
-        config: Arc::new(
-            GovernorConfigBuilder::default()
-                .per_millisecond(replenish_interval.as_millis() as u64)
-                .burst_size(burst_size)
-                .key_extractor(SmartIpKeyExtractor)
-                .finish()
-                .expect("Failed to set up rate limiting"),
-        ),
     }
 }
