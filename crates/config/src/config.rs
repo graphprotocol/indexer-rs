@@ -739,7 +739,8 @@ pub struct DipsConfig {
     /// RecurringCollector address: the EIP-712 verifying contract used to recover
     /// the signer of incoming RCA proposals. Required when DIPs is enabled.
     pub recurring_collector: Option<Address>,
-    /// How often to re-pull the agreement-manager role set from the subgraph.
+    /// How often to re-pull the agreement-manager role set from the subgraph. A revoked
+    /// sender stays accepted until the first pull after the subgraph has indexed the revocation.
     pub role_refresh_interval_secs: u64,
     /// Extra time past the refresh interval that a cached role set stays trusted
     /// while refreshes fail, before the gate fails closed (the fail-open window).
@@ -766,7 +767,7 @@ impl Default for DipsConfig {
             min_grt_per_billion_entities_per_30_days: GRT::ZERO,
             additional_networks: BTreeMap::new(),
             recurring_collector: None,
-            role_refresh_interval_secs: 86_400,
+            role_refresh_interval_secs: 300,
             role_failopen_grace_secs: 3_600,
             role_subgraph_max_lag_secs: NonZeroU64::new(1_800).expect("1800 is non-zero"),
             rpc_url: None,
@@ -1899,6 +1900,24 @@ mod tests {
 
         // Assert
         assert!(result.is_none());
+    }
+
+    /// A revoked sender is accepted until the next role refresh, so the default refresh must be
+    /// minutes, not a day. The example config shows the default, so the 2 must agree.
+    #[test]
+    fn test_dips_role_refresh_default_applies_revocations_within_minutes() {
+        // Arrange
+        let example = maximal_config().dips.expect("the example turns DIPs on");
+
+        // Act
+        let default = crate::DipsConfig::default();
+
+        // Assert
+        assert_eq!(default.role_refresh_interval_secs, 300);
+        assert_eq!(
+            example.role_refresh_interval_secs, default.role_refresh_interval_secs,
+            "the example config should show the default role refresh interval"
+        );
     }
 
     /// Test that maximal config with DIPS section parses correctly.
