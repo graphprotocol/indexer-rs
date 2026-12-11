@@ -294,3 +294,63 @@ async fn full_integration_test() {
 
     insta::assert_snapshot!(res);
 }
+
+#[tokio::test]
+async fn cost_endpoint_refuses_a_body_over_the_size_limit() {
+    let mock_server = MockServer::start().await;
+    let mock_url = Url::parse(&mock_server.uri()).unwrap();
+    let subgraph_client = Box::leak(Box::new(
+        SubgraphClient::new(
+            reqwest::Client::new(),
+            None,
+            DeploymentDetails::for_query_url(&mock_server.uri()).unwrap(),
+        )
+        .await,
+    ));
+    let (_escrow_tx, escrow_accounts_v2) = watch::channel(EscrowAccounts::new(
+        test_assets::ESCROW_ACCOUNTS_BALANCES.clone(),
+        test_assets::ESCROW_ACCOUNTS_SENDERS_TO_SIGNERS.clone(),
+    ));
+    let (_dispute_tx, dispute_manager) = watch::channel(Address::ZERO);
+    let (_allocations_tx, allocations) = watch::channel(test_assets::INDEXER_ALLOCATIONS.clone());
+    let database = test_assets::setup_shared_test_db().await.pool;
+
+    let router = build_service_router(RouterInputs {
+        database,
+        http_client: reqwest::Client::new(),
+        graph_node_url: mock_url.clone(),
+        subgraph_client,
+        network_subgraph_config: SubgraphConfig {
+            query_url: mock_url,
+            query_auth_token: None,
+            deployment_id: None,
+            syncing_interval_secs: Duration::from_secs(60),
+        },
+        escrow_accounts_v2,
+        allocations,
+        dispute_manager,
+    });
+    let socket_info = Extension(ConnectInfo(SocketAddr::from(([0, 0, 0, 0], 1337))));
+    let mut app = router.create_router().await.unwrap().layer(socket_info);
+
+    let query = r#"{"query":"{ __typename }"}"#;
+    let res = app
+        .call(Request::post("/cost").body(query.to_string()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Leading spaces keep the JSON valid, so only its size can make the service refuse it.
+    let oversized = format!("{}{query}", " ".repeat(2 * 1024 * 1024));
+    let declared = Request::post("/cost")
+        .header("content-length", oversized.len())
+        .body(oversized.clone())
+        .unwrap();
+    let res = app.call(declared).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A body sent without a length, as a chunked upload is, must be cut off at the limit too.
+    let undeclared = Request::post("/cost").body(oversized).unwrap();
+    let res = app.call(undeclared).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
