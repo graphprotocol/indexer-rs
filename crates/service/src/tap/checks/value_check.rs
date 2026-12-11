@@ -365,13 +365,17 @@ enum CostModelNotification {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, RwLock},
+        time::{Duration, Instant},
+    };
 
     use graph_tally_core::receipt::{checks::Check, Context};
     use test_assets::{create_signed_receipt_v2, flush_messages};
-    use tokio::time::sleep;
+    use tokio::{sync::mpsc, time::sleep};
+    use tokio_util::sync::CancellationToken;
 
-    use super::{AgoraQuery, MinimumValue};
+    use super::{compile_cost_model, AgoraQuery, MinimumValue};
     use crate::{
         database::cost_model::test::{self, add_cost_models, global_cost_model, to_db_models},
         tap::{CheckingReceipt, TapReceipt},
@@ -625,5 +629,91 @@ mod tests {
             .check(&ctx, &receipt)
             .await
             .expect("should accept more than global");
+    }
+
+    /// Prices `a { b }` with its own rule, so the cost model follows fragments inside fields too.
+    const NESTED_MODEL: &str = "query { a { b } } => 0.001; default => 0.0001;";
+
+    /// A check that prices every query with a global model, built without a database.
+    fn check_with_global_model(model: &str) -> MinimumValue {
+        let (_, msg_receiver) = mpsc::channel(1);
+        MinimumValue {
+            cost_model_map: Default::default(),
+            global_model: Arc::new(RwLock::new(Some(
+                compile_cost_model(model.to_string(), String::new()).unwrap(),
+            ))),
+            watcher_cancel_token: CancellationToken::new(),
+            updated_at: Arc::new(RwLock::new(Instant::now())),
+            grace_period: Duration::ZERO,
+            msg_receiver,
+        }
+    }
+
+    fn expected_value_of(check: &MinimumValue, query: &str) -> anyhow::Result<u128> {
+        check.expected_value(&AgoraQuery {
+            deployment_id: test::test_data()[1].deployment,
+            query: query.to_string(),
+            variables: String::new(),
+        })
+    }
+
+    /// A query that spreads fragment F0, where each fragment spreads the next one `copies` times
+    /// and the last one selects a field.
+    fn fragment_tree(length: usize, copies: usize) -> String {
+        let mut query = String::from("query { ...F0 }");
+        for i in 0..length {
+            let spreads = format!(" ...F{}", i + 1).repeat(copies);
+            query.push_str(&format!(" fragment F{i} on Query {{{spreads} }}"));
+        }
+        query + &format!(" fragment F{length} on Query {{ a }}")
+    }
+
+    #[test]
+    fn a_fragment_that_spreads_itself_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let query = "query { ...F } fragment F on Query { ...F }";
+        let error = expected_value_of(&check, query).unwrap_err();
+        assert!(error.to_string().contains("loop"), "{error}");
+    }
+
+    #[test]
+    fn a_fragment_loop_inside_a_field_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let query = "query { a { ...F } } fragment F on A { ...G } fragment G on A { ...F }";
+        let error = expected_value_of(&check, query).unwrap_err();
+        assert!(error.to_string().contains("loop"), "{error}");
+    }
+
+    #[test]
+    fn a_fragment_chain_longer_than_the_limit_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // The query's spread of F0 counts as 1, then each fragment in the chain adds 1 more.
+        expected_value_of(&check, &fragment_tree(999, 1)).expect("1,000 spreads are allowed");
+        let error = expected_value_of(&check, &fragment_tree(1000, 1)).unwrap_err();
+        assert!(error.to_string().contains("more than"), "{error}");
+    }
+
+    #[test]
+    fn fragments_that_multiply_past_the_limit_are_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // Each fragment spreads the next one twice, so 10 levels expand to 2,047 spreads.
+        let error = expected_value_of(&check, &fragment_tree(10, 2)).unwrap_err();
+        assert!(error.to_string().contains("more than"), "{error}");
+    }
+
+    #[test]
+    fn a_query_with_fragments_is_priced_like_the_same_query_without_them() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let with_fragments =
+            "query { ...F } fragment F on Query { a { ...G } } fragment G on A { b }";
+        let nested_rule_price = 1_000_000_000_000_000;
+        assert_eq!(
+            expected_value_of(&check, with_fragments).unwrap(),
+            nested_rule_price
+        );
+        assert_eq!(
+            expected_value_of(&check, "query { a { b } }").unwrap(),
+            nested_rule_price
+        );
     }
 }
