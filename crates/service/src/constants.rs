@@ -155,8 +155,9 @@ pub const STATUS_QUERY_MAX_SELECTION_DEPTH: usize = 10;
 /// fragment's selections again at every spread of it.
 ///
 /// The cost model works through every selection on the request's own thread. In a
-/// test, pricing about 100,000 selections took between 0.07 s and 0.15 s. 100,000 is
-/// far more than real queries use.
+/// test, pricing 100,000 plain fields took about 0.15 s. The limit does not weigh a
+/// selection's directives or argument values, so a query heavy in those can still take
+/// seconds to price. 100,000 is far more than real queries use.
 pub const MAX_PRICED_QUERY_SELECTIONS: usize = 100_000;
 
 /// Most levels a query may nest before the cost model prices it, counting the levels
