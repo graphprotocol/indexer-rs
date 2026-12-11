@@ -191,8 +191,8 @@ max_receipts_per_request = 10000
 0xDD6a6f76eb36B873C1C184e8b9b9e762FE216490 = "https://tap-aggregator-arbitrum-one.graphops.xyz"
 
 # DIPs (Direct Indexing Payments). Each proposal's recovered EIP-712 signer is checked against
-# the on-chain agreement-manager role set, read off the indexing-payments subgraph at proposal
-# time, not the payer and not on-chain at acceptance. Prices below are GRT, not wei.
+# the on-chain agreement-manager role set, re-read from the indexing-payments subgraph on a timer,
+# not the payer and not on-chain at acceptance. Prices below are GRT, not wei.
 
 # To enable DIPs you must set: recurring_collector, [subgraphs.indexing_payments] (query_url +
 # syncing_interval_secs), and at least one supported_networks entry with a matching price under
@@ -242,8 +242,8 @@ min_grt_per_billion_entities_per_30_days = "200"  # entity-based component (glob
 recurring_collector = "0xcccccccccccccccccccccccccccccccccccccccc"
 
 # How often (seconds) to re-read who may send you agreements from the indexing-payments subgraph.
-# A revoked sender is accepted until then. A new sender is usually accepted at once, or else from
-# the next re-read. Each re-read is 1 small query. Must be > 0. Default 300 (5 minutes).
+# A newly granted or revoked sender takes effect at the first re-read after the subgraph has
+# indexed the change. Each re-read is 1 small query. Must be > 0. Default 300 (5 minutes).
 role_refresh_interval_secs = 300
 # Subgraph outage: senders on the last good list stay accepted for role_refresh_interval_secs plus
 # this many seconds after the last good read, 65 minutes by default. New senders are not accepted.
