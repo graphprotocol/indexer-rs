@@ -1,0 +1,7 @@
+---
+source: crates/graph-tally-agent/src/agent/sender_account.rs
+expression: msg
+---
+UpdateAllocationIds(
+    {},
+)

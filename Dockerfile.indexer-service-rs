@@ -1,4 +1,4 @@
-FROM rust:1.90-trixie@sha256:e227f20ec42af3ea9a3c9c1dd1b2012aa15f12279b5e9d5fb890ca1c2bb5726c AS build
+FROM rust:1.91-trixie@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad AS build
 
 WORKDIR /root
 COPY . .
@@ -13,7 +13,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 # Runtime needs libssl/libcrypto (dynamically linked via native-tls) and the CA
 # bundle for outbound TLS. libsasl2 is for rdkafka's gssapi feature (via
-# tap_aggregator), in case the binary links librdkafka.
+# graph_tally_aggregator), in case the binary links librdkafka.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3t64 libsasl2-2 \
     && rm -rf /var/lib/apt/lists/*

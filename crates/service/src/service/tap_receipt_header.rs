@@ -5,9 +5,9 @@ use std::sync::LazyLock;
 
 use axum_extra::headers::{self, Header, HeaderName, HeaderValue};
 use base64::prelude::*;
+use graph_tally_aggregator::grpc;
 use prometheus::{register_counter, Counter};
 use prost::Message;
-use tap_aggregator::grpc;
 
 use crate::tap::TapReceipt;
 
@@ -39,8 +39,8 @@ impl Header for TapHeader {
                         decoded_length = raw_receipt.len(),
                         "Successfully base64 decoded v2 receipt"
                     );
-                    let receipt =
-                        grpc::v2::SignedReceipt::decode(raw_receipt.as_ref()).map_err(|e| {
+                    let receipt = grpc::graph_tally::SignedReceipt::decode(raw_receipt.as_ref())
+                        .map_err(|e| {
                             tracing::debug!(error = %e, "Failed to protobuf decode v2 receipt");
                             e
                         })?;
@@ -82,8 +82,8 @@ mod test {
     use axum::http::HeaderValue;
     use axum_extra::headers::Header;
     use base64::prelude::*;
+    use graph_tally_aggregator::grpc::graph_tally::SignedReceipt;
     use prost::Message;
-    use tap_aggregator::grpc::v2::SignedReceipt;
     use test_assets::create_signed_receipt_v2;
 
     use super::TapHeader;

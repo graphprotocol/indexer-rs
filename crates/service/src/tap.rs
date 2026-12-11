@@ -50,11 +50,11 @@
 
 use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
 
+use graph_tally_core::receipt::{checks::ReceiptCheck, state::Checking, ReceiptWithState};
 use indexer_allocation::Allocation;
 use indexer_monitor::EscrowAccounts;
 use receipt_store::{DatabaseReceipt, InnerContext};
 use sqlx::PgPool;
-use tap_core::receipt::{checks::ReceiptCheck, state::Checking, ReceiptWithState};
 use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
 use tokio::sync::{
     mpsc::{self, Sender},
@@ -110,7 +110,7 @@ pub enum AdapterError {
     Database(#[source] sqlx::Error),
 
     #[error("Failed to recover signer from receipt")]
-    SignerRecovery(#[source] tap_core::signed_message::Eip712Error),
+    SignerRecovery(#[source] graph_tally_core::signed_message::Eip712Error),
 
     #[error("Failed to queue receipt for storage: channel closed")]
     ChannelSend,

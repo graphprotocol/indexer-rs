@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bigdecimal::num_bigint::BigInt;
+use graph_tally_core::{manager::adapters::ReceiptStore, receipt::WithValueAndTimestamp};
 use sqlx::{types::BigDecimal, PgPool};
-use tap_core::{manager::adapters::ReceiptStore, receipt::WithValueAndTimestamp};
 use thegraph_core::alloy::{hex::ToHexExt, sol_types::Eip712Domain};
 use tokio::{
     sync::{mpsc::Receiver, oneshot::Sender as OneShotSender},
@@ -223,7 +223,7 @@ pub struct DbReceiptV2 {
 
 impl DbReceiptV2 {
     fn from_receipt(
-        receipt: &tap_graph::v2::SignedReceipt,
+        receipt: &graph_tally_graph::SignedReceipt,
         separator: &Eip712Domain,
     ) -> Result<Self, AdapterError> {
         let collection_id =

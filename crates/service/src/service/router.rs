@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post, post_service},
     Json, Router,
 };
+use graph_tally_core::{manager::Manager, receipt::checks::CheckList};
 use indexer_config::{
     BlockchainConfig, GraphNodeConfig, IndexerConfig, NetworkSubgraphConfig, ServiceConfig,
     ServiceTapConfig,
@@ -20,7 +21,6 @@ use indexer_monitor::{
     AllocationWatcher, DisputeManagerWatcher, EscrowAccountsWatcher, SubgraphClient,
 };
 use reqwest::Method;
-use tap_core::{manager::Manager, receipt::checks::CheckList};
 use thegraph_core::alloy::sol_types::Eip712Domain;
 use tower::ServiceBuilder;
 use tower_governor::key_extractor::SmartIpKeyExtractor;
@@ -186,6 +186,8 @@ impl ServiceRouter {
             (Some(free_auth_token), true, Some((network_subgraph, _))) => {
                 tracing::info!("Serving network subgraph at /network");
 
+                // Deprecated since tower-http 0.6.8, the minimum graph-tally requires.
+                #[allow(deprecated)]
                 let auth_layer = ValidateRequestHeaderLayer::bearer(free_auth_token);
 
                 Router::new().route(

@@ -1,0 +1,87 @@
+// Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
+// SPDX-License-Identifier: Apache-2.0
+
+use graph_tally_agent::{agent, metrics, CONFIG};
+use ractor::ActorStatus;
+use tokio::signal::unix::{signal, SignalKind};
+use tracing::{level_filters::LevelFilter, subscriber::set_global_default};
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // Before anything logs, including the warnings emitted while parsing the configuration.
+    init_tracing();
+
+    #[cfg(all(feature = "profiling", not(test)))]
+    if let Err(e) = profiler::setup_profiling(
+        "/opt/profiling/tap-agent".to_string(),
+        150,
+        120,
+        Some("graph-tally-agent service".to_string()),
+    ) {
+        // If profiling fails, log the error
+        // but continue running the application
+        // as profiling is just for development.
+        tracing::error!("Failed to setup profiling: {e}");
+    } else {
+        tracing::info!("Profiling setup complete.");
+    }
+
+    // initialize LazyLock'd config
+    _ = &*CONFIG;
+
+    // Eagerly initialize all Prometheus metrics before starting the metrics server.
+    // This ensures metrics are registered even if no senders have escrow accounts
+    // or pending allocations at startup.
+    agent::init_metrics();
+    tracing::info!("Prometheus metrics initialized");
+
+    let (manager, handler) = agent::start_agent()
+        .await
+        .with_context(|| "Failed to start graph-tally-agent")?;
+
+    tracing::info!("graph-tally-agent started.");
+
+    tokio::spawn(metrics::run_server(CONFIG.metrics.port));
+    tracing::info!("Metrics port opened");
+
+    // Have tokio wait for SIGTERM or SIGINT.
+    let mut signal_sigint = signal(SignalKind::interrupt())?;
+    let mut signal_sigterm = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = handler => tracing::error!("SenderAccountsManager stopped"),
+        _ = signal_sigint.recv() => tracing::debug!("Received SIGINT."),
+        _ = signal_sigterm.recv() => tracing::debug!("Received SIGTERM."),
+    }
+    // If we're here, we've received a signal to exit.
+    tracing::info!("Shutting down...");
+
+    // We don't want our actor to run any shutdown logic, so we kill it.
+    if manager.get_status() == ActorStatus::Running {
+        manager
+            .kill_and_wait(None)
+            .await
+            .expect("Failed to kill manager.");
+    }
+
+    // Stop the server and wait for it to finish gracefully.
+    tracing::debug!("Goodbye!");
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+    let subscriber_builder: tracing_subscriber::fmt::SubscriberBuilder<
+        tracing_subscriber::fmt::format::DefaultFields,
+        tracing_subscriber::fmt::format::Format,
+        EnvFilter,
+    > = FmtSubscriber::builder().with_env_filter(filter);
+    set_global_default(subscriber_builder.with_ansi(true).pretty().finish()).expect(
+        "Could not set up global default subscriber for logger, check \
+        environmental variable `RUST_LOG`",
+    );
+}

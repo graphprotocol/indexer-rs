@@ -37,9 +37,9 @@ host_and_port = "0.0.0.0:${INDEXER_SERVICE_PORT}"
 
 free_query_auth_token = "${INDEXER_SERVICE_FREE_QUERY_AUTH_TOKEN}"
 
-########################################
-# Specific configurations to tap-agent #
-########################################
-[tap.sender_aggregator_endpoints]
+################################################
+# Specific configurations to graph-tally-agent #
+################################################
+[graph_tally.sender_aggregator_endpoints]
 # Key-Value of all senders and their aggregator endpoints
 0xDDE4cfFd3D9052A9cb618fC05a1Cd02be1f2F467 = "https://tap-aggregator.network.thegraph.com"

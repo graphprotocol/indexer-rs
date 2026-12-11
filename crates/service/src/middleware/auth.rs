@@ -17,9 +17,9 @@ mod tests {
         body::Body,
         http::{Request, Response},
     };
+    use graph_tally_core::{manager::Manager, receipt::checks::CheckList};
     use reqwest::{header, StatusCode};
     use sqlx::PgPool;
-    use tap_core::{manager::Manager, receipt::checks::CheckList};
     use test_assets::{assert_while_retry, create_signed_receipt_v2, TAP_EIP712_DOMAIN_V2};
     use tower::{Service, ServiceBuilder, ServiceExt};
     use tower_http::auth::AsyncRequireAuthorizationLayer;

@@ -14,8 +14,8 @@ use axum::{
     response::Response,
     RequestExt,
 };
+use graph_tally_core::receipt::Context;
 use serde_json::value::RawValue;
-use tap_core::receipt::Context;
 use thegraph_core::DeploymentId;
 
 use super::sender::Sender;
@@ -87,8 +87,8 @@ mod tests {
         routing::get,
         Router,
     };
+    use graph_tally_core::receipt::Context;
     use reqwest::StatusCode;
-    use tap_core::receipt::Context;
     use test_assets::ESCROW_SUBGRAPH_DEPLOYMENT;
     use tower::ServiceExt;
 
