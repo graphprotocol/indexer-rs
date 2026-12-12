@@ -21,6 +21,9 @@ url = { version = "2.5.0", features = ["serde"] }
 sealed_test = "1.1.0"
 serde_json.workspace = true
 serde_test = "1.0.177"
+sqlx.workspace = true
 tempfile = "3.10.1"
+testcontainers-modules.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 toml = { version = "0.8.12", default-features = false }
 tracing-test = "0.2.5"

@@ -494,6 +494,12 @@ impl IndexerConfig {
     }
 }
 
+/// How to reach the Postgres database: a libpq connection URI, or its parts.
+///
+/// TLS follows libpq's `sslmode` and `sslrootcert`. A URI carries them as query
+/// parameters (`?sslmode=verify-full&sslrootcert=/path/ca.pem`); the field form
+/// has them as fields. With neither, the `PGSSLMODE` and `PGSSLROOTCERT`
+/// environment variables apply, and the mode defaults to `prefer`.
 #[derive(Debug, Deserialize, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 #[serde(untagged)]
@@ -508,8 +514,43 @@ pub enum DatabaseConfig {
         user: String,
         password: Option<String>,
         database: String,
+        sslmode: Option<PostgresSslMode>,
+        /// PEM file with the CA certificates trusted for `verify-ca` and `verify-full`,
+        /// in addition to the system trust store.
+        sslrootcert: Option<PathBuf>,
     },
 }
+
+/// libpq `sslmode` values. `allow` is left out: the driver treats it as `disable`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostgresSslMode {
+    /// Never use TLS.
+    Disable,
+    /// Use TLS if the server offers it, without verifying its certificate.
+    Prefer,
+    /// Always use TLS, without verifying the server certificate.
+    Require,
+    /// Always use TLS, and verify that a trusted CA signed the server certificate.
+    /// sqlx 0.8 also checks the host name here, like `verify-full`
+    /// (launchbadge/sqlx#3861).
+    VerifyCa,
+    /// As `verify-ca`, and also check that the certificate names the host.
+    VerifyFull,
+}
+
+impl PostgresSslMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
 impl DatabaseConfig {
     pub fn get_formated_postgres_url(self) -> Url {
         match self {
@@ -520,6 +561,8 @@ impl DatabaseConfig {
                 user,
                 password,
                 database,
+                sslmode,
+                sslrootcert,
             } => {
                 let postgres_url_str = format!("postgres://{user}@{host}/{database}");
                 let mut postgres_url =
@@ -530,6 +573,16 @@ impl DatabaseConfig {
                 postgres_url
                     .set_port(port)
                     .expect("Failed to set port for database");
+                if let Some(sslmode) = sslmode {
+                    postgres_url
+                        .query_pairs_mut()
+                        .append_pair("sslmode", sslmode.as_str());
+                }
+                if let Some(sslrootcert) = sslrootcert {
+                    postgres_url
+                        .query_pairs_mut()
+                        .append_pair("sslrootcert", &sslrootcert.to_string_lossy());
+                }
                 postgres_url
             }
         }
@@ -1015,7 +1068,9 @@ mod tests {
     use thegraph_core::alloy::primitives::{address, Address};
     use tracing_test::traced_test;
 
-    use super::{DatabaseConfig, IndexerConfig, SHARED_PREFIX};
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+    use super::{DatabaseConfig, IndexerConfig, PostgresSslMode, SHARED_PREFIX};
     use crate::{Config, ConfigPrefix};
 
     /// The suggested minimum prices are published twice: commented out in the maximal example,
@@ -1647,6 +1702,8 @@ mod tests {
             user: String::from("postgres"),
             password: Some(String::from("postgres")),
             database: String::from("postgres"),
+            sslmode: None,
+            sslrootcert: None,
         };
         let formated_data = data.get_formated_postgres_url();
         assert_eq!(
@@ -1660,12 +1717,169 @@ mod tests {
             user: String::from("postgres"),
             password: None,
             database: String::from("postgres"),
+            sslmode: None,
+            sslrootcert: None,
         };
         let formated_data = data.get_formated_postgres_url();
         assert_eq!(
             formated_data.as_str(),
             "postgres://postgres@postgres/postgres"
         );
+    }
+
+    fn database_config(toml: &str) -> Result<DatabaseConfig, toml::de::Error> {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            database: DatabaseConfig,
+        }
+        toml::from_str::<Wrapper>(toml).map(|w| w.database)
+    }
+
+    fn vars_with_tls(
+        sslmode: Option<PostgresSslMode>,
+        sslrootcert: Option<&str>,
+    ) -> DatabaseConfig {
+        DatabaseConfig::PostgresVars {
+            host: String::from("db.example.com"),
+            port: None,
+            user: String::from("indexer"),
+            password: Some(String::from("secret")),
+            database: String::from("indexer"),
+            sslmode,
+            sslrootcert: sslrootcert.map(PathBuf::from),
+        }
+    }
+
+    /// The URL handed to sqlx, parsed the way sqlx parses it when connecting.
+    fn connect_options(config: DatabaseConfig) -> PgConnectOptions {
+        PgConnectOptions::from_str(config.get_formated_postgres_url().as_str()).unwrap()
+    }
+
+    #[test]
+    fn test_tls_fields_deserialize() {
+        let config = database_config(
+            r#"
+            [database]
+            host = "db.example.com"
+            user = "indexer"
+            password = "secret"
+            database = "indexer"
+            sslmode = "verify-full"
+            sslrootcert = "/etc/indexer/ca.pem"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config,
+            vars_with_tls(
+                Some(PostgresSslMode::VerifyFull),
+                Some("/etc/indexer/ca.pem")
+            )
+        );
+    }
+
+    #[test]
+    fn test_tls_fields_reject_invalid_input() {
+        // `allow` is libpq's, but the driver would treat it as `disable`.
+        for sslmode in ["allow", "verify_full", "true"] {
+            let toml = format!(
+                r#"
+                [database]
+                host = "db.example.com"
+                user = "indexer"
+                database = "indexer"
+                sslmode = "{sslmode}"
+                "#
+            );
+            assert!(database_config(&toml).is_err(), "sslmode = {sslmode}");
+        }
+
+        // With `postgres_url`, TLS settings belong in the URL; a separate field
+        // must fail loudly rather than be ignored.
+        let toml = r#"
+            [database]
+            postgres_url = "postgres://indexer@db.example.com/indexer"
+            sslmode = "require"
+            "#;
+        assert!(database_config(toml).is_err());
+    }
+
+    // An `sslmode` from the environment next to a `postgres_url` from the file is
+    // the likely mix-up; it must not be dropped.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_tls_field_from_env_with_postgres_url_fails() {
+        env::set_var("INDEXER_SERVICE_DATABASE__SSLMODE", "require");
+
+        let error = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("DatabaseConfig"), "{error}");
+    }
+
+    #[test]
+    fn test_tls_fields_map_to_connect_options() {
+        for (sslmode, expected) in [
+            (None, PgSslMode::Prefer),
+            (Some(PostgresSslMode::Disable), PgSslMode::Disable),
+            (Some(PostgresSslMode::Prefer), PgSslMode::Prefer),
+            (Some(PostgresSslMode::Require), PgSslMode::Require),
+            (Some(PostgresSslMode::VerifyCa), PgSslMode::VerifyCa),
+            (Some(PostgresSslMode::VerifyFull), PgSslMode::VerifyFull),
+        ] {
+            let options = connect_options(vars_with_tls(sslmode, None));
+            // PgSslMode has no PartialEq.
+            assert_eq!(
+                std::mem::discriminant(&options.get_ssl_mode()),
+                std::mem::discriminant(&expected),
+                "sslmode = {sslmode:?}"
+            );
+            assert_eq!(options.get_host(), "db.example.com");
+            assert_eq!(options.get_username(), "indexer");
+            assert_eq!(options.get_database(), Some("indexer"));
+        }
+
+        // A path that needs escaping in a URL decodes back unchanged; sqlx reads
+        // the query with the same decoder.
+        let path = "/etc/indexer/db ca+bundle&.pem";
+        let url =
+            vars_with_tls(Some(PostgresSslMode::VerifyCa), Some(path)).get_formated_postgres_url();
+        assert_eq!(
+            url.as_str(),
+            "postgres://indexer:secret@db.example.com/indexer\
+             ?sslmode=verify-ca&sslrootcert=%2Fetc%2Findexer%2Fdb+ca%2Bbundle%26.pem"
+        );
+        let query: Vec<_> = url.query_pairs().collect();
+        assert_eq!(
+            query,
+            [
+                ("sslmode".into(), "verify-ca".into()),
+                ("sslrootcert".into(), path.into())
+            ]
+        );
+        assert!(PgConnectOptions::from_str(url.as_str()).is_ok());
+    }
+
+    #[test]
+    fn test_tls_url_parameters_pass_through() {
+        let config = database_config(
+            r#"
+            [database]
+            postgres_url = "postgres://indexer@db.example.com/indexer?sslmode=verify-full&sslrootcert=/etc/indexer/ca.pem"
+            "#,
+        )
+        .unwrap();
+        let url = config.clone().get_formated_postgres_url();
+        assert_eq!(
+            url.as_str(),
+            "postgres://indexer@db.example.com/indexer?sslmode=verify-full&sslrootcert=/etc/indexer/ca.pem"
+        );
+        assert!(matches!(
+            connect_options(config).get_ssl_mode(),
+            PgSslMode::VerifyFull
+        ));
     }
 
     // Test that we can fill in mandatory config fields missing from the config file with
