@@ -58,10 +58,14 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use async_trait::async_trait;
-use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
+use thegraph_core::alloy::{
+    primitives::{Address, U256},
+    sol_types::Eip712Domain,
+};
 use tonic::{Request, Response, Status};
 
 use crate::{
+    escrow::EscrowSource,
     inflight::{InflightCounter, InflightGuard},
     ipfs::IpfsFetcher,
     price::PriceCalculator,
@@ -100,11 +104,15 @@ pub struct DipsServerContext {
     pub max_new_agreements_per_24h: Option<u64>,
     /// Proposals a second the indexer starts working on, shared by every connection.
     pub proposal_limiter: Arc<ProposalLimiter>,
+    /// Escrow snapshot used to admit senders that are not agreement managers.
+    pub escrow_source: Arc<dyn EscrowSource>,
+    /// Minimum escrow balance (wei) an untrusted sender's signer must hold.
+    pub min_escrow_wei: U256,
 }
 
 /// The overall limit on proposals the indexer starts working on. `validate_and_create_rca` only
-/// checks it once a proposal is known to be from a trusted sender, addressed to this indexer and
-/// still open, so other senders' requests cannot use it up.
+/// checks it once a proposal is from an admitted sender (an agreement manager, or a payer with
+/// escrow), addressed to this indexer and still open, so other senders cannot use it up.
 pub struct ProposalLimiter(governor::DefaultDirectRateLimiter);
 
 impl ProposalLimiter {
@@ -173,11 +181,12 @@ fn reject_reason_from_error(err: &DipsError) -> RejectReason {
         | DipsError::InvalidSubgraphManifest(_)
         | DipsError::InvalidRca(_) => RejectReason::Unspecified,
         DipsError::SenderNotTrusted { .. } => RejectReason::SenderNotTrusted,
-        // A store failure or an unverifiable role set means a valid proposal the
-        // indexer couldn't act on: tell dipper it's transient so it retries.
-        DipsError::TrustVerificationUnavailable(_) | DipsError::UnknownError(_) => {
-            RejectReason::IndexerUnavailable
-        }
+        DipsError::InsufficientEscrow { .. } => RejectReason::InsufficientEscrow,
+        // A store failure, an unverifiable role set, or an empty escrow snapshot means a valid
+        // proposal the indexer couldn't act on: tell dipper it's transient so it retries.
+        DipsError::TrustVerificationUnavailable(_)
+        | DipsError::EscrowVerificationUnavailable(_)
+        | DipsError::UnknownError(_) => RejectReason::IndexerUnavailable,
         // The handler answers this with a status instead, which the sender also retries.
         DipsError::ProposalLimitReached => RejectReason::IndexerUnavailable,
     }
@@ -199,6 +208,7 @@ fn rejection_any_caller_can_cause(err: &DipsError) -> bool {
     matches!(
         err,
         DipsError::SenderNotTrusted { .. }
+            | DipsError::InsufficientEscrow { .. }
             | DipsError::InvalidSignature(_)
             | DipsError::AbiDecoding(_)
     )
@@ -208,8 +218,10 @@ fn rejection_any_caller_can_cause(err: &DipsError) -> bool {
 /// transient failure the sender should retry, or some other validation rejection.
 fn outcome_label(err: &DipsError) -> &'static str {
     match err {
-        DipsError::SenderNotTrusted { .. } => "untrusted",
-        DipsError::TrustVerificationUnavailable(_) | DipsError::UnknownError(_) => "transient",
+        DipsError::SenderNotTrusted { .. } | DipsError::InsufficientEscrow { .. } => "untrusted",
+        DipsError::TrustVerificationUnavailable(_)
+        | DipsError::EscrowVerificationUnavailable(_)
+        | DipsError::UnknownError(_) => "transient",
         _ => "rejected",
     }
 }
@@ -321,7 +333,7 @@ mod tests {
 
             use thegraph_core::alloy::primitives::U256;
 
-            use crate::trusted_signers::StaticTrustedSigners;
+            use crate::{escrow::StaticEscrow, trusted_signers::StaticTrustedSigners};
 
             Arc::new(Self {
                 rca_store: Arc::new(InMemoryRcaStore::default()),
@@ -337,6 +349,8 @@ mod tests {
                 trusted_signers: Arc::new(StaticTrustedSigners::default()),
                 max_new_agreements_per_24h: None,
                 proposal_limiter: ProposalLimiter::unlimited(),
+                escrow_source: Arc::new(StaticEscrow::default()),
+                min_escrow_wei: U256::ZERO,
             })
         }
     }
@@ -638,6 +652,28 @@ mod tests {
     #[test]
     fn test_reject_reason_trust_unverifiable_is_transient() {
         let err = DipsError::TrustVerificationUnavailable("role subgraph down".to_string());
+
+        assert_eq!(
+            super::reject_reason_from_error(&err),
+            RejectReason::IndexerUnavailable
+        );
+    }
+
+    #[test]
+    fn test_reject_reason_insufficient_escrow() {
+        let err = DipsError::InsufficientEscrow {
+            signer: Address::repeat_byte(0x55),
+        };
+
+        assert_eq!(
+            super::reject_reason_from_error(&err),
+            RejectReason::InsufficientEscrow
+        );
+    }
+
+    #[test]
+    fn test_reject_reason_escrow_unverifiable_is_transient() {
+        let err = DipsError::EscrowVerificationUnavailable("escrow snapshot empty".to_string());
 
         assert_eq!(
             super::reject_reason_from_error(&err),

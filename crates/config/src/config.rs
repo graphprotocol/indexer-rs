@@ -824,6 +824,10 @@ pub struct DipsConfig {
     /// of the proxy. Empty (the default): every connection counts as its own address.
     #[serde(deserialize_with = "deserialize_one_or_many")]
     pub trusted_proxies: Vec<String>,
+    /// Minimum escrow balance an untrusted sender's recovered signer must hold to
+    /// pass the escrow fallback. TODO: derive from the configured price minimum
+    /// plus a buffer for unknown entity counts instead of using a flat floor.
+    pub min_escrow_grt: GRT,
 }
 
 impl Default for DipsConfig {
@@ -842,6 +846,7 @@ impl Default for DipsConfig {
             rpc_url: None,
             max_new_agreements_per_24h: None,
             trusted_proxies: Vec::new(),
+            min_escrow_grt: GRT::ONE,
         }
     }
 }

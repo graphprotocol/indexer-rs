@@ -28,7 +28,7 @@ use indexer_dips::{
     server::{DipsServer, DipsServerContext, ProposalLimiter},
     trusted_signers::{SubgraphTrustedSigners, TrustedSignerSource},
 };
-use indexer_monitor::{DeploymentDetails, SubgraphClient};
+use indexer_monitor::{DeploymentDetails, EscrowAccountsWatcher, SubgraphClient};
 use ipnet::IpNet;
 use release::IndexerServiceRelease;
 use reqwest::Url;
@@ -183,6 +183,7 @@ pub async fn run() -> anyhow::Result<()> {
                         settings,
                         blockchain_chain_id,
                         indexing_payments_subgraph,
+                        v2_watcher.clone(),
                         &ipfs_url,
                         database.clone(),
                         indexer_address,
@@ -261,10 +262,12 @@ pub async fn run() -> anyhow::Result<()> {
 /// Initialize and start the DIPS gRPC server. Errors return to the caller,
 /// which runs the service without DIPs rather than letting an optional
 /// subsystem take down query serving.
+#[allow(clippy::too_many_arguments)]
 async fn start_dips(
     settings: DipsSettings<'_>,
     blockchain_chain_id: u64,
     indexing_payments_subgraph: &'static SubgraphClient,
+    v2_watcher: EscrowAccountsWatcher,
     ipfs_url: &Url,
     database: sqlx::PgPool,
     indexer_address: Address,
@@ -290,6 +293,7 @@ async fn start_dips(
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
         trusted_proxies: _,
+        min_escrow_grt,
     } = dips;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
@@ -408,6 +412,12 @@ async fn start_dips(
         proposal_limiter: Arc::new(ProposalLimiter::new(Quota::per_second(
             DIPS_PROPOSAL_LIMIT_PER_SEC,
         ))),
+        // Untrusted senders fall back to the same V2 escrow snapshot the
+        // query-fee path already watches; no extra subgraph query.
+        escrow_source: Arc::new(v2_watcher),
+        // Config carries this as GRT (operator-friendly); compare in U256 wei
+        // because escrow balances from the snapshot are U256 wei.
+        min_escrow_wei: U256::from(min_escrow_grt.wei()),
     });
 
     // Create DIPS server
