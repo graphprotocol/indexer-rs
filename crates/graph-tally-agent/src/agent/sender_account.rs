@@ -1768,6 +1768,43 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn test_startup_retries_an_allocation_whose_first_lookup_fails() {
+        // While the agent starts, a failed first lookup, such as a timeout while the network
+        // subgraph restarts, is retried rather than failing the sender's whole account.
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let mock_server = MockServer::start().await;
+        mock_server
+            .register(
+                Mock::given(method("POST"))
+                    .and(body_string_contains("paymentsEscrowTransactions"))
+                    .respond_with(
+                        ResponseTemplate::new(504)
+                            .set_body_string("<html>504 Gateway Time-out</html>"),
+                    )
+                    .up_to_n_times(1)
+                    .with_priority(1),
+            )
+            .await;
+        register_payments_escrow_transactions_empty(&mock_server).await;
+
+        let (sender_account, _, prefix, _, _, _) = create_sender_account()
+            .pgpool(pgpool)
+            .network_subgraph_endpoint(&mock_server.uri())
+            .startup_allocations(HashSet::from([AllocationId(CollectionId::from(
+                ALLOCATION_ID_0,
+            ))]))
+            .startup_deadline(tokio::time::Instant::now() + Duration::from_secs(30))
+            .call()
+            .await;
+
+        let sender_allocation_id = format!("{}:{}:{}", prefix, SENDER.1, ALLOCATION_ID_0);
+        assert!(ActorRef::<SenderAllocationMessage>::where_is(sender_allocation_id).is_some());
+
+        sender_account.stop_and_wait(None, None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_update_allocation_ids() {
         let test_db = test_assets::setup_shared_test_db().await;
         let pgpool = test_db.pool;

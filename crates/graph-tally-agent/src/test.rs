@@ -109,6 +109,10 @@ pub async fn create_sender_account(
     #[builder(default = Duration::from_secs(300))] allocation_reconciliation_interval: Duration,
     /// Optional sender ID for test isolation. Defaults to SENDER.1.
     sender_id: Option<Address>,
+    /// Allocations the account creates as it starts, with their pending receipts or RAVs.
+    #[builder(default = HashSet::new())]
+    startup_allocations: HashSet<AllocationId>,
+    startup_deadline: Option<tokio::time::Instant>,
 ) -> (
     ActorRef<SenderAccountMessage>,
     mpsc::Receiver<SenderAccountMessage>,
@@ -173,10 +177,10 @@ pub async fn create_sender_account(
         network_subgraph,
         domain_separator_v2: TAP_EIP712_DOMAIN_SEPARATOR_V2.clone(),
         sender_aggregator_endpoint: aggregator_url,
-        allocation_ids: HashSet::new(),
+        allocation_ids: startup_allocations,
         prefix: Some(prefix.clone()),
         retry_interval: RETRY_DURATION,
-        startup_deadline: None,
+        startup_deadline,
     };
 
     let (sender, mut receiver) = mpsc::channel(100);
