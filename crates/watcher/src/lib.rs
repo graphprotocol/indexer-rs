@@ -22,6 +22,8 @@ const INITIAL_FETCH_MAX_ATTEMPTS: u32 = 10;
 /// every failed attempt, up to [`INITIAL_FETCH_MAX_BACKOFF`].
 const INITIAL_FETCH_BASE_BACKOFF: Duration = Duration::from_secs(1);
 const INITIAL_FETCH_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Longest an attempt made at or after [`new_watcher_with_initial_retry_until`]'s deadline may run.
+const INITIAL_FETCH_LAST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Creates a new watcher that auto initializes it with initial_value
 /// and updates it given an interval
@@ -85,9 +87,9 @@ where
     Ok(spawn_watcher(interval, function, initial_value))
 }
 
-/// Like [`new_watcher_with_initial_retry`], but retries the initial fetch until `deadline`. Watchers
-/// started together can share 1 deadline, so a source that stays down stops them all at once.
-/// An attempt still running at the deadline is cut short; after it, the fetch gets 1 attempt.
+/// Like [`new_watcher_with_initial_retry`], but retries the initial fetch until `deadline`, which
+/// watchers started together can share. An attempt running at the deadline is cut short and 1 last
+/// attempt follows, as does any attempt made once the deadline has passed, each cut after 30 s.
 pub async fn new_watcher_with_initial_retry_until<T, F, Fut>(
     interval: Duration,
     deadline: Instant,
@@ -98,29 +100,36 @@ where
     T: Sync + Send + 'static,
     Fut: Future<Output = anyhow::Result<T>> + Send,
 {
-    if Instant::now() >= deadline {
-        return new_watcher(interval, function).await;
-    }
     let mut backoff = INITIAL_FETCH_BASE_BACKOFF;
     let mut attempt = 1;
     let initial_value = loop {
-        let err = match time::timeout_at(deadline, function()).await {
+        let started = Instant::now();
+        let limit = if started < deadline {
+            deadline
+        } else {
+            started + INITIAL_FETCH_LAST_ATTEMPT_TIMEOUT
+        };
+        let err = match time::timeout_at(limit, function()).await {
             Ok(Ok(value)) => break value,
             Ok(Err(err)) => err,
-            Err(_) => anyhow::anyhow!("The initial fetch was still running at the deadline"),
+            Err(_) => anyhow::anyhow!(
+                "The initial fetch was still running after {:?}",
+                limit - started
+            ),
         };
-        if Instant::now() + backoff >= deadline {
+        if started >= deadline {
             return Err(err.context(format!(
                 "Failed to initialize watcher after {attempt} attempts"
             )));
         }
+        let wait = backoff.min(deadline.saturating_duration_since(Instant::now()));
         tracing::warn!(
             error = %err,
             attempt,
-            retry_in = ?backoff,
+            retry_in = ?wait,
             "There was an error while initializing watcher, retrying"
         );
-        sleep(backoff).await;
+        sleep(wait).await;
         backoff = (backoff * 2).min(INITIAL_FETCH_MAX_BACKOFF);
         attempt += 1;
     };
@@ -351,9 +360,9 @@ mod tests {
                 .await;
 
         assert!(result.is_err());
-        assert!(Instant::now() <= deadline);
-        // Attempts at 0, 1, 3 and 7 seconds; the next, at 15, would fall after the deadline.
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(Instant::now(), deadline);
+        // Attempts at 0, 1, 3 and 7 seconds, then a last one at the deadline rather than at 15.
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test(start_paused = true)]
@@ -369,7 +378,11 @@ mod tests {
                 .await;
 
         assert!(result.is_err());
-        assert_eq!(Instant::now(), deadline);
+        // Cut at the deadline, then a last attempt cut after its own 30 seconds.
+        assert_eq!(
+            Instant::now(),
+            deadline + INITIAL_FETCH_LAST_ATTEMPT_TIMEOUT
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -385,5 +398,20 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_until_cuts_an_attempt_made_after_the_deadline() {
+        let start = Instant::now();
+        let function = || async {
+            sleep(Duration::from_secs(3600)).await;
+            anyhow::Ok(7)
+        };
+
+        let result =
+            new_watcher_with_initial_retry_until(Duration::from_secs(600), start, function).await;
+
+        assert!(result.is_err());
+        assert_eq!(Instant::now(), start + INITIAL_FETCH_LAST_ATTEMPT_TIMEOUT);
     }
 }
