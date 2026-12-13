@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock,
+    },
     time::Duration,
 };
 
@@ -1001,10 +1004,27 @@ impl Actor for SenderAccount {
             reconciliation_handle: Some(reconciliation_handle),
         };
 
+        // 1 allocation that fails to start already fails the account, so the rest are skipped
+        // rather than each waiting on a subgraph that may be down.
+        let start_failed = AtomicBool::new(false);
         stream::iter(allocation_ids)
             // Create a sender allocation for each allocation
             .map(|allocation_id| {
-                state.create_sender_allocation(myself.clone(), allocation_id, startup_deadline)
+                let (state, start_failed, myself) = (&state, &start_failed, myself.clone());
+                async move {
+                    if start_failed.load(Ordering::Relaxed) {
+                        return Err(anyhow::anyhow!(
+                            "Skipped, as another allocation of this sender failed to start"
+                        ));
+                    }
+                    let result = state
+                        .create_sender_allocation(myself, allocation_id, startup_deadline)
+                        .await;
+                    if result.is_err() {
+                        start_failed.store(true, Ordering::Relaxed);
+                    }
+                    result
+                }
             })
             .buffer_unordered(10) // Limit concurrency to 10 allocations at a time
             .collect::<Vec<anyhow::Result<()>>>()
