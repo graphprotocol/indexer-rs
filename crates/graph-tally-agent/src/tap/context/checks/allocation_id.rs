@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_monitor::SubgraphClient;
 use indexer_query::payments_escrow_transactions_redeem;
-use indexer_watcher::new_watcher;
+use indexer_watcher::new_watcher_with_initial_retry;
 use thegraph_core::{
     alloy::{hex::ToHexExt, primitives::Address},
     CollectionId,
@@ -97,7 +97,7 @@ async fn tap_allocation_redeemed_watcher(
     network_subgraph: &'static SubgraphClient,
     escrow_polling_interval: Duration,
 ) -> anyhow::Result<Receiver<bool>> {
-    new_watcher(escrow_polling_interval, move || async move {
+    new_watcher_with_initial_retry(escrow_polling_interval, move || async move {
         query_network_redeem_transactions(
             collection_id,
             sender_address,
@@ -223,6 +223,61 @@ mod tests {
         .unwrap();
 
         assert!(!result);
+    }
+
+    #[tokio::test]
+    async fn test_redeemed_watcher_survives_a_failed_first_lookup() {
+        // A gateway's account starts only if every allocation's watcher starts, so 1 failed
+        // first lookup, such as a timeout while the network subgraph restarts, denied the gateway.
+        let mock_server: MockServer = MockServer::start().await;
+        let sender_address = "0x21fed3c4340f67dbf2b78c670ebd1940668ca03e";
+        let indexer_address = "0x54d7db28ce0d0e2e87764cd09298f9e4e913e567";
+        let collection_id = CollectionId::from(
+            sender_address
+                .parse::<thegraph_core::alloy::primitives::Address>()
+                .unwrap(),
+        );
+
+        mock_server
+            .register(
+                Mock::given(body_string_contains("paymentsEscrowTransactions"))
+                    .respond_with(
+                        ResponseTemplate::new(504)
+                            .set_body_string("<html>504 Gateway Time-out</html>"),
+                    )
+                    .up_to_n_times(1)
+                    .with_priority(1),
+            )
+            .await;
+        mock_server
+            .register(
+                Mock::given(body_string_contains("paymentsEscrowTransactions")).respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "data": { "paymentsEscrowTransactions": [] } })),
+                ),
+            )
+            .await;
+
+        let network_subgraph = Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(&mock_server.uri()).unwrap(),
+            )
+            .await,
+        ));
+
+        let redeemed = super::tap_allocation_redeemed_watcher(
+            collection_id,
+            sender_address.parse().unwrap(),
+            indexer_address.parse().unwrap(),
+            network_subgraph,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("the watcher should retry the failed first lookup");
+
+        assert!(!*redeemed.borrow());
     }
 
     #[tokio::test]
