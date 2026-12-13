@@ -117,6 +117,9 @@ pub(crate) static ALLOCATION_RECONCILIATION_RUNS: LazyLock<IntCounterVec> = Lazy
 });
 
 const INITIAL_RAV_REQUEST_CONCURRENT: usize = 1;
+/// How long a starting account retries its allocations' first network subgraph lookups,
+/// about as long as the startup watchers retry theirs.
+const ALLOCATION_STARTUP_RETRY_WINDOW: Duration = Duration::from_secs(150);
 const TAP_V2: &str = "v2";
 
 type RavMap = HashMap<Address, u128>;
@@ -430,6 +433,7 @@ impl State {
         &self,
         sender_account_ref: ActorRef<SenderAccountMessage>,
         allocation_id: AllocationId,
+        startup_deadline: Option<tokio::time::Instant>,
     ) -> anyhow::Result<()> {
         tracing::trace!(
             %self.sender,
@@ -461,6 +465,7 @@ impl State {
             .sender_account_ref(sender_account_ref.clone())
             .sender_aggregator(self.aggregator.clone())
             .config(AllocationConfig::from_sender_config(self.config))
+            .maybe_startup_deadline(startup_deadline)
             .build();
 
         let allocation_address = AllocationIdCore::from(collection_id).into_inner();
@@ -995,9 +1000,18 @@ impl Actor for SenderAccount {
             reconciliation_handle: Some(reconciliation_handle),
         };
 
+        // The allocations share 1 deadline, so a subgraph that stays down delays the start by
+        // the window once, not once per batch of allocations.
+        let startup_deadline = tokio::time::Instant::now() + ALLOCATION_STARTUP_RETRY_WINDOW;
         stream::iter(allocation_ids)
             // Create a sender allocation for each allocation
-            .map(|allocation_id| state.create_sender_allocation(myself.clone(), allocation_id))
+            .map(|allocation_id| {
+                state.create_sender_allocation(
+                    myself.clone(),
+                    allocation_id,
+                    Some(startup_deadline),
+                )
+            })
             .buffer_unordered(10) // Limit concurrency to 10 allocations at a time
             .collect::<Vec<anyhow::Result<()>>>()
             .await
@@ -1259,7 +1273,7 @@ impl Actor for SenderAccount {
                 let mut new_allocation_ids = state.allocation_ids.clone();
                 for allocation_id in allocation_ids.difference(&state.allocation_ids) {
                     if let Err(error) = state
-                        .create_sender_allocation(myself.clone(), *allocation_id)
+                        .create_sender_allocation(myself.clone(), *allocation_id, None)
                         .await
                     {
                         tracing::error!(
@@ -1307,7 +1321,7 @@ impl Actor for SenderAccount {
             }
             SenderAccountMessage::NewAllocationId(allocation_id) => {
                 if let Err(error) = state
-                    .create_sender_allocation(myself.clone(), allocation_id)
+                    .create_sender_allocation(myself.clone(), allocation_id, None)
                     .await
                 {
                     tracing::error!(
@@ -1506,7 +1520,7 @@ impl Actor for SenderAccount {
                 };
 
                 if let Err(error) = state
-                    .create_sender_allocation(myself.clone(), *allocation_id)
+                    .create_sender_allocation(myself.clone(), *allocation_id, None)
                     .await
                 {
                     tracing::error!(

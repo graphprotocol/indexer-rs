@@ -225,6 +225,9 @@ pub struct SenderAllocationArgs<T: NetworkVersion> {
 
     /// General configuration from config.toml
     pub config: AllocationConfig,
+    /// Set while the sender's account starts: until then, a failed first network subgraph
+    /// lookup is retried. Unset for an allocation added later, which gets 1 attempt.
+    pub startup_deadline: Option<tokio::time::Instant>,
 }
 
 /// Enum containing all types of messages that a [SenderAllocation] can receive
@@ -466,6 +469,7 @@ where
             sender_account_ref,
             sender_aggregator,
             config,
+            startup_deadline,
         }: SenderAllocationArgs<T>,
     ) -> anyhow::Result<Self> {
         let collection_id = T::to_allocation_id_enum(&allocation_id).0;
@@ -478,8 +482,9 @@ where
                     T::allocation_id_to_address(&allocation_id),
                     collection_id,
                     network_subgraph,
+                    startup_deadline,
                 )
-                .await,
+                .await?,
             ),
             Arc::new(Signature::new(
                 domain_separator.clone(),

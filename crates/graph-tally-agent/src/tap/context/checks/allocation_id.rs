@@ -3,16 +3,16 @@
 
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use indexer_monitor::SubgraphClient;
 use indexer_query::payments_escrow_transactions_redeem;
-use indexer_watcher::new_watcher;
+use indexer_watcher::{new_watcher, new_watcher_with_initial_retry_until};
 use thegraph_core::{
     alloy::{hex::ToHexExt, primitives::Address},
     CollectionId,
 };
-use tokio::sync::watch::Receiver;
+use tokio::{sync::watch::Receiver, time::Instant};
 
 use crate::tap::{CheckingReceipt, TapReceipt};
 
@@ -27,6 +27,8 @@ pub struct AllocationId {
 
 impl AllocationId {
     /// Creates a new allocation id check
+    ///
+    /// With a `startup_deadline`, a failed first network subgraph lookup is retried until then.
     pub async fn new(
         indexer_address: Address,
         escrow_polling_interval: Duration,
@@ -34,22 +36,24 @@ impl AllocationId {
         allocation_id: Address,
         collection_id: CollectionId,
         network_subgraph: &'static SubgraphClient,
-    ) -> Self {
+        startup_deadline: Option<Instant>,
+    ) -> anyhow::Result<Self> {
         let tap_allocation_redeemed = tap_allocation_redeemed_watcher(
             collection_id,
             sender_id,
             indexer_address,
             network_subgraph,
             escrow_polling_interval,
+            startup_deadline,
         )
         .await
-        .expect("Failed to initialize tap_allocation_redeemed_watcher");
+        .context("Failed to initialize tap_allocation_redeemed_watcher")?;
 
-        Self {
+        Ok(Self {
             tap_allocation_redeemed,
             allocation_id,
             collection_id,
-        }
+        })
     }
 }
 
@@ -96,8 +100,9 @@ async fn tap_allocation_redeemed_watcher(
     indexer_address: Address,
     network_subgraph: &'static SubgraphClient,
     escrow_polling_interval: Duration,
+    startup_deadline: Option<Instant>,
 ) -> anyhow::Result<Receiver<bool>> {
-    new_watcher(escrow_polling_interval, move || async move {
+    let fetch = move || async move {
         query_network_redeem_transactions(
             collection_id,
             sender_address,
@@ -105,8 +110,13 @@ async fn tap_allocation_redeemed_watcher(
             network_subgraph,
         )
         .await
-    })
-    .await
+    };
+    match startup_deadline {
+        Some(deadline) => {
+            new_watcher_with_initial_retry_until(escrow_polling_interval, deadline, fetch).await
+        }
+        None => new_watcher(escrow_polling_interval, fetch).await,
+    }
 }
 
 async fn query_network_redeem_transactions(
@@ -223,6 +233,94 @@ mod tests {
         .unwrap();
 
         assert!(!result);
+    }
+
+    /// A network subgraph whose first answer to the redeem lookup is a gateway timeout page.
+    async fn subgraph_failing_first_lookup() -> (MockServer, &'static SubgraphClient) {
+        let mock_server = MockServer::start().await;
+        mock_server
+            .register(
+                Mock::given(body_string_contains("paymentsEscrowTransactions"))
+                    .respond_with(
+                        ResponseTemplate::new(504)
+                            .set_body_string("<html>504 Gateway Time-out</html>"),
+                    )
+                    .up_to_n_times(1)
+                    .with_priority(1),
+            )
+            .await;
+        mock_server
+            .register(
+                Mock::given(body_string_contains("paymentsEscrowTransactions")).respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "data": { "paymentsEscrowTransactions": [] } })),
+                ),
+            )
+            .await;
+        let network_subgraph = Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(&mock_server.uri()).unwrap(),
+            )
+            .await,
+        ));
+        (mock_server, network_subgraph)
+    }
+
+    #[tokio::test]
+    async fn test_redeemed_watcher_retries_a_failed_first_lookup_while_starting() {
+        // A sender's account starts only if every allocation's watcher starts, so without the
+        // retry 1 failed lookup, such as a timeout while the subgraph restarts, denied the sender.
+        let (mock_server, network_subgraph) = subgraph_failing_first_lookup().await;
+        let sender_address = "0x21fed3c4340f67dbf2b78c670ebd1940668ca03e";
+        let indexer_address = "0x54d7db28ce0d0e2e87764cd09298f9e4e913e567";
+        let collection_id = CollectionId::from(
+            sender_address
+                .parse::<thegraph_core::alloy::primitives::Address>()
+                .unwrap(),
+        );
+
+        let redeemed = super::tap_allocation_redeemed_watcher(
+            collection_id,
+            sender_address.parse().unwrap(),
+            indexer_address.parse().unwrap(),
+            network_subgraph,
+            std::time::Duration::from_secs(60),
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect("the watcher should retry the failed first lookup");
+
+        assert!(!*redeemed.borrow());
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_redeemed_watcher_fails_fast_for_an_allocation_added_later() {
+        // Allocations added while the agent runs are created inside the sender account's
+        // message handler, which must not wait out a retry.
+        let (mock_server, network_subgraph) = subgraph_failing_first_lookup().await;
+        let sender_address = "0x21fed3c4340f67dbf2b78c670ebd1940668ca03e";
+        let indexer_address = "0x54d7db28ce0d0e2e87764cd09298f9e4e913e567";
+        let collection_id = CollectionId::from(
+            sender_address
+                .parse::<thegraph_core::alloy::primitives::Address>()
+                .unwrap(),
+        );
+
+        let result = super::tap_allocation_redeemed_watcher(
+            collection_id,
+            sender_address.parse().unwrap(),
+            indexer_address.parse().unwrap(),
+            network_subgraph,
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
