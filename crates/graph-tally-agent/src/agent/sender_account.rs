@@ -117,9 +117,6 @@ pub(crate) static ALLOCATION_RECONCILIATION_RUNS: LazyLock<IntCounterVec> = Lazy
 });
 
 const INITIAL_RAV_REQUEST_CONCURRENT: usize = 1;
-/// How long a starting account retries its allocations' first network subgraph lookups,
-/// about as long as the startup watchers retry theirs.
-const ALLOCATION_STARTUP_RETRY_WINDOW: Duration = Duration::from_secs(150);
 const TAP_V2: &str = "v2";
 
 type RavMap = HashMap<Address, u128>;
@@ -275,6 +272,9 @@ pub struct SenderAccountArgs {
 
     /// Configuration for retry scheduler in case sender is denied
     pub retry_interval: Duration,
+    /// Set while the agent starts: until then, the first network subgraph lookups of the
+    /// allocations in `allocation_ids` are retried. Unset for an account started later.
+    pub startup_deadline: Option<tokio::time::Instant>,
 }
 
 /// State used by the actor
@@ -749,6 +749,7 @@ impl Actor for SenderAccount {
             allocation_ids,
             prefix,
             retry_interval,
+            startup_deadline,
         }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         // Clone the receiver for later use in State
@@ -1000,17 +1001,10 @@ impl Actor for SenderAccount {
             reconciliation_handle: Some(reconciliation_handle),
         };
 
-        // The allocations share 1 deadline, so a subgraph that stays down delays the start by
-        // the window once, not once per batch of allocations.
-        let startup_deadline = tokio::time::Instant::now() + ALLOCATION_STARTUP_RETRY_WINDOW;
         stream::iter(allocation_ids)
             // Create a sender allocation for each allocation
             .map(|allocation_id| {
-                state.create_sender_allocation(
-                    myself.clone(),
-                    allocation_id,
-                    Some(startup_deadline),
-                )
+                state.create_sender_allocation(myself.clone(), allocation_id, startup_deadline)
             })
             .buffer_unordered(10) // Limit concurrency to 10 allocations at a time
             .collect::<Vec<anyhow::Result<()>>>()

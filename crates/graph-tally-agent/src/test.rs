@@ -176,6 +176,7 @@ pub async fn create_sender_account(
         allocation_ids: HashSet::new(),
         prefix: Some(prefix.clone()),
         retry_interval: RETRY_DURATION,
+        startup_deadline: None,
     };
 
     let (sender, mut receiver) = mpsc::channel(100);

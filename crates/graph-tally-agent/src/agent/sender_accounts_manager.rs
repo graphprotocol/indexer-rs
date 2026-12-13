@@ -40,6 +40,9 @@ pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How long the agent's start retries its senders' allocations' first network subgraph lookups,
+/// about as long as the startup watchers retry theirs.
+const ALLOCATION_STARTUP_RETRY_WINDOW: Duration = Duration::from_secs(150);
 
 /// Notification received by pgnotify for V2 (Horizon) receipts
 ///
@@ -277,9 +280,17 @@ impl Actor for SenderAccountsManager {
         };
 
         state.sender_ids_v2.extend(sender_allocation_v2.keys());
+        // Every sender shares 1 deadline, so a subgraph that stays down delays the start by the
+        // window once, however many senders and allocations there are.
+        let startup_deadline = Some(tokio::time::Instant::now() + ALLOCATION_STARTUP_RETRY_WINDOW);
         stream::iter(sender_allocation_v2)
             .map(|(sender_id, allocation_ids)| {
-                state.create_or_deny_sender(myself.get_cell(), sender_id, allocation_ids)
+                state.create_or_deny_sender(
+                    myself.get_cell(),
+                    sender_id,
+                    allocation_ids,
+                    startup_deadline,
+                )
             })
             .buffer_unordered(10) // Limit concurrency to 10 senders at a time
             .collect::<Vec<()>>()
@@ -330,7 +341,7 @@ impl Actor for SenderAccountsManager {
                 // Create new sender accounts
                 for sender in target_senders.difference(&state.sender_ids_v2) {
                     state
-                        .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new())
+                        .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new(), None)
                         .await;
                 }
 
@@ -402,7 +413,7 @@ impl Actor for SenderAccountsManager {
                     .unwrap_or(HashSet::new());
 
                 state
-                    .create_or_deny_sender(myself.get_cell(), sender_id, allocations)
+                    .create_or_deny_sender(myself.get_cell(), sender_id, allocations, None)
                     .await;
             }
             _ => {}
@@ -435,6 +446,7 @@ impl State {
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
+        startup_deadline: Option<tokio::time::Instant>,
     ) {
         tracing::info!(
             sender = %sender_id,
@@ -451,7 +463,7 @@ impl State {
         }
 
         if let Err(e) = self
-            .create_sender_account(supervisor, sender_id, allocation_ids)
+            .create_sender_account(supervisor, sender_id, allocation_ids, startup_deadline)
             .await
         {
             tracing::error!(
@@ -473,8 +485,10 @@ impl State {
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
+        startup_deadline: Option<tokio::time::Instant>,
     ) -> anyhow::Result<()> {
-        let Ok(args) = self.new_sender_account_args(&sender_id, allocation_ids) else {
+        let Ok(args) = self.new_sender_account_args(&sender_id, allocation_ids, startup_deadline)
+        else {
             tracing::warn!(
                 "Sender {} is not on your [graph_tally.sender_aggregator_endpoints] list. \
                         \
@@ -680,6 +694,7 @@ impl State {
         &self,
         sender_id: &Address,
         allocation_ids: HashSet<AllocationId>,
+        startup_deadline: Option<tokio::time::Instant>,
     ) -> anyhow::Result<SenderAccountArgs> {
         let escrow_accounts = self.escrow_accounts_v2.clone();
 
@@ -737,6 +752,7 @@ impl State {
             allocation_ids,
             prefix: self.prefix.clone(),
             retry_interval: RETRY_INTERVAL,
+            startup_deadline,
         })
     }
 }
@@ -1155,7 +1171,7 @@ mod tests {
         // we wait to check if the sender is created
         state
             .state
-            .create_sender_account(supervisor.get_cell(), SENDER_2.1, HashSet::new())
+            .create_sender_account(supervisor.get_cell(), SENDER_2.1, HashSet::new(), None)
             .await
             .unwrap();
 
@@ -1173,7 +1189,7 @@ mod tests {
         let supervisor = DummyActor::spawn().await;
         let (_prefix, state) = create_state(pgpool.clone()).await;
         state
-            .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
+            .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new(), None)
             .await;
 
         let denied = sqlx::query(
