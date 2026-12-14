@@ -3628,7 +3628,7 @@ dependencies = [
  "insta",
  "itertools 0.14.0",
  "profiler",
- "prometheus 0.13.4",
+ "prometheus",
  "ractor",
  "rand 0.9.5",
  "reqwest 0.12.24",
@@ -3667,7 +3667,7 @@ dependencies = [
  "jsonrpsee",
  "lazy_static",
  "log",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.4",
  "rayon",
  "rdkafka 0.37.0",
@@ -4496,7 +4496,7 @@ dependencies = [
  "indexer-monitor",
  "indexer-query",
  "ipfs-api-backend-hyper",
- "prometheus 0.13.4",
+ "prometheus",
  "prost 0.14.4",
  "rand 0.8.6",
  "reqwest 0.12.24",
@@ -4603,7 +4603,7 @@ dependencies = [
  "itertools 0.14.0",
  "pin-project 1.1.13",
  "profiler",
- "prometheus 0.13.4",
+ "prometheus",
  "prost 0.14.4",
  "reqwest 0.12.24",
  "rstest",
@@ -6194,7 +6194,7 @@ dependencies = [
  "log",
  "nix",
  "once_cell",
- "protobuf 3.7.2",
+ "protobuf",
  "protobuf-codegen",
  "smallvec",
  "spin 0.10.0",
@@ -6363,21 +6363,6 @@ dependencies = [
 
 [[package]]
 name = "prometheus"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d33c28a30771f7f96db69893f78b857f7450d7e0237e9c8fc6427a81bae7ed1"
-dependencies = [
- "cfg-if",
- "fnv",
- "lazy_static",
- "memchr",
- "parking_lot",
- "protobuf 2.28.0",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "prometheus"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
@@ -6387,7 +6372,7 @@ dependencies = [
  "lazy_static",
  "memchr",
  "parking_lot",
- "protobuf 3.7.2",
+ "protobuf",
  "thiserror 2.0.21",
 ]
 
@@ -6530,12 +6515,6 @@ dependencies = [
 
 [[package]]
 name = "protobuf"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "106dd99e98437432fed6519dedecfade6a06a73bb7b2a1e019fdd2bee5778d94"
-
-[[package]]
-name = "protobuf"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
@@ -6553,7 +6532,7 @@ checksum = "5d3976825c0014bbd2f3b34f0001876604fe87e0c86cd8fa54251530f1544ace"
 dependencies = [
  "anyhow",
  "once_cell",
- "protobuf 3.7.2",
+ "protobuf",
  "protobuf-parse",
  "regex",
  "tempfile",
@@ -6569,7 +6548,7 @@ dependencies = [
  "anyhow",
  "indexmap 2.12.0",
  "log",
- "protobuf 3.7.2",
+ "protobuf",
  "protobuf-support",
  "tempfile",
  "thiserror 1.0.69",
