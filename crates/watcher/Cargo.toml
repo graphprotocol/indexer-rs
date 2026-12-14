@@ -7,3 +7,6 @@ edition = "2021"
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 tracing.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
