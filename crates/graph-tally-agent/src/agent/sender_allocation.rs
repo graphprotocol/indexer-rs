@@ -4,7 +4,10 @@
 use std::{
     future::Future,
     marker::PhantomData,
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -168,6 +171,8 @@ pub struct SenderAllocationState<T: NetworkVersion> {
     rav_request_receipt_limit: u64,
     /// Data service address for Horizon mode from config
     data_service: Option<Address>,
+    /// Shared with this allocation's [AllocationId] check, which rejects every receipt once set
+    final_rav_settled: Arc<AtomicBool>,
 }
 
 /// Configuration derived from config.toml
@@ -327,9 +332,36 @@ where
                 }
             }
         }
+        // After a restart, receipts can be left on an allocation whose final RAV indexer-agent has
+        // already settled for good. Reject them rather than overwrite that RAV with a bigger one.
+        if state.unaggregated_fees.value > 0 {
+            loop {
+                match state.final_rav_settled().await {
+                    Ok(collected) => {
+                        state.final_rav_settled.store(collected, Ordering::Release);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "Error checking whether the final RAV was collected; retrying in 30s",
+                        );
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        }
+
         // Request a RAV and mark the allocation as final.
         while state.unaggregated_fees.value > 0 {
             if let Err(err) = state.request_rav().await {
+                // Those receipts are already recorded as invalid, so carry on without waiting.
+                if matches!(
+                    err.downcast_ref::<RavError>(),
+                    Some(RavError::AllReceiptsInvalid)
+                ) {
+                    continue;
+                }
                 tracing::error!(
                     error = %err,
                     "Error requesting RAV; retrying in 30s",
@@ -463,10 +495,12 @@ where
         }: SenderAllocationArgs<T>,
     ) -> anyhow::Result<Self> {
         let collection_id = T::to_allocation_id_enum(&allocation_id).0;
+        let final_rav_settled = Arc::new(AtomicBool::new(false));
         let required_checks: Vec<Arc<dyn Check<TapReceipt> + Send + Sync>> = vec![
             Arc::new(AllocationId::new(
                 T::allocation_id_to_address(&allocation_id),
                 collection_id,
+                final_rav_settled.clone(),
             )),
             Arc::new(Signature::new(
                 domain_separator.clone(),
@@ -508,6 +542,7 @@ where
             rav_request_receipt_limit: config.rav_request_receipt_limit,
             timestamp_buffer_ns: config.timestamp_buffer_ns,
             data_service,
+            final_rav_settled,
         })
     }
 
@@ -970,6 +1005,10 @@ pub trait DatabaseInteractions {
 
     /// Sends a database query and mark the allocation rav as last
     fn mark_rav_last(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Whether indexer-agent has collected this allocation's final RAV in full and marked it final,
+    /// after which it collects nothing more on it
+    fn final_rav_settled(&self) -> impl Future<Output = anyhow::Result<bool>> + Send;
 }
 
 impl DatabaseInteractions for SenderAllocationState<Horizon> {
@@ -1180,6 +1219,34 @@ impl DatabaseInteractions for SenderAllocationState<Horizon> {
             ),
         }
     }
+
+    async fn final_rav_settled(&self) -> anyhow::Result<bool> {
+        let collected = sqlx::query_scalar(
+            r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM tap_horizon_ravs
+                    WHERE
+                        collection_id = $1
+                        AND payer = $2
+                        AND service_provider = $3
+                        AND data_service = $4
+                        AND last
+                        AND final
+                )
+            "#,
+        )
+        .bind(self.allocation_id.encode_hex())
+        .bind(self.sender.encode_hex())
+        .bind(self.indexer_address.encode_hex())
+        .bind(
+            self.data_service
+                .expect("data_service should be available in Horizon mode")
+                .encode_hex(),
+        )
+        .fetch_one(&self.pgpool)
+        .await?;
+        Ok(collected)
+    }
 }
 
 /// Force initialization of all LazyLock metrics in this module, so they register with
@@ -1209,8 +1276,9 @@ mod tests {
     use crate::tap::CheckingReceipt;
     use crate::test::actors::create_mock_sender_account;
     use crate::test::{
-        create_rav_v2, create_received_receipt_v2, get_grpc_url, store_rav_v2, store_receipt,
-        ALLOCATION_ID_0, ESCROW_VALUE, TAP_EIP712_DOMAIN_SEPARATOR_V2,
+        create_rav_v2, create_received_receipt_v2, get_grpc_url, store_rav_v2,
+        store_rav_v2_with_options, store_receipt, ALLOCATION_ID_0, ESCROW_VALUE,
+        TAP_EIP712_DOMAIN_SEPARATOR_V2,
     };
 
     async fn build_sender_allocation_args(
@@ -1414,6 +1482,120 @@ mod tests {
             .unwrap();
         let count: i64 = res.try_get("count").unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_close_allocation_rejects_receipts_after_final_rav_settled() {
+        let test_db = test_assets::setup_shared_test_db().await;
+
+        // indexer-agent has collected this allocation's final RAV in full and marked it final.
+        let collected_rav = create_rav_v2(
+            *CollectionId::from(ALLOCATION_ID_0),
+            SIGNER.0.clone(),
+            1,
+            10,
+        );
+        store_rav_v2_with_options()
+            .pgpool(&test_db.pool)
+            .signed_rav(collected_rav)
+            .sender(SENDER.1)
+            .last(true)
+            .final_rav(true)
+            .call()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tap_horizon_ravs SET redeemed_at = NOW()")
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+        const LATE_RECEIPTS: u64 = 5;
+        for i in 0..LATE_RECEIPTS {
+            let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i + 2, 1);
+            let signed = receipt.signed_receipt().0.clone();
+            store_receipt(&test_db.pool, &signed).await.unwrap();
+        }
+
+        let (sender_allocation, _receiver) = spawn_sender_allocation(test_db.pool.clone()).await;
+        sender_allocation.stop_and_wait(None, None).await.unwrap();
+
+        let value: String =
+            sqlx::query_scalar("SELECT value_aggregate::TEXT FROM tap_horizon_ravs")
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(value, "10", "the collected RAV must not be overwritten");
+
+        let errors: Vec<String> =
+            sqlx::query_scalar("SELECT error_log FROM tap_horizon_receipts_invalid")
+                .fetch_all(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(errors.len(), LATE_RECEIPTS as usize);
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("already redeemed")),
+            "unexpected rejection reasons: {errors:?}"
+        );
+
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn test_close_allocation_folds_receipts_into_collected_rav_before_final() {
+        let test_db = test_assets::setup_shared_test_db().await;
+
+        // indexer-agent has collected the final RAV but not marked it final, so it still notices
+        // a bigger RAV and collects the difference.
+        let collected_rav = create_rav_v2(
+            *CollectionId::from(ALLOCATION_ID_0),
+            SIGNER.0.clone(),
+            1,
+            10,
+        );
+        store_rav_v2_with_options()
+            .pgpool(&test_db.pool)
+            .signed_rav(collected_rav)
+            .sender(SENDER.1)
+            .last(true)
+            .final_rav(false)
+            .call()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tap_horizon_ravs SET redeemed_at = NOW()")
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+        for i in 0..5 {
+            let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i + 2, 1);
+            let signed = receipt.signed_receipt().0.clone();
+            store_receipt(&test_db.pool, &signed).await.unwrap();
+        }
+
+        let (sender_allocation, _receiver) = spawn_sender_allocation(test_db.pool.clone()).await;
+        sender_allocation.stop_and_wait(None, None).await.unwrap();
+
+        let value: String =
+            sqlx::query_scalar("SELECT value_aggregate::TEXT FROM tap_horizon_ravs")
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            value, "15",
+            "the receipts should be folded into the final RAV"
+        );
+
+        let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts_invalid")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(invalid, 0);
     }
 
     #[tokio::test]
