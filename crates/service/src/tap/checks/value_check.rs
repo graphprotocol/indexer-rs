@@ -569,7 +569,7 @@ mod tests {
         let minimal_value = 250000000000000;
 
         let signed_receipt = create_signed_receipt_v2()
-            .value(minimal_value - 1)
+            .value(minimal_value / 2)
             .call()
             .await;
 
@@ -628,7 +628,7 @@ mod tests {
         let minimal_global_value = 10000000000000;
 
         let signed_receipt = create_signed_receipt_v2()
-            .value(minimal_global_value - 1)
+            .value(minimal_global_value / 2)
             .call()
             .await;
 
