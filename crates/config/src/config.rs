@@ -727,11 +727,48 @@ pub struct ServiceConfig {
 #[cfg_attr(test, derive(PartialEq))]
 pub struct MinQueryFeeConfig {
     /// US dollars per query.
+    #[serde(deserialize_with = "deserialize_decimal")]
     pub usd: BigDecimal,
     /// An Arbitrum One RPC, to read Chainlink's GRT/USD price feed through.
     pub rpc_url: Option<Url>,
     /// A fixed price of 1 GRT in US dollars, for a network without that price feed.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub fixed_grt_price_usd: Option<BigDecimal>,
+}
+
+/// A decimal written as text or as a number. A number is read through its shortest decimal
+/// form, so `0.00001` stays 0.00001 rather than the binary value a float holds.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DecimalInput {
+    Text(String),
+    Integer(i64),
+    Float(f64),
+}
+
+impl DecimalInput {
+    fn parse<E: serde::de::Error>(self) -> Result<BigDecimal, E> {
+        let text = match self {
+            DecimalInput::Text(text) => text,
+            DecimalInput::Integer(integer) => integer.to_string(),
+            DecimalInput::Float(float) => float.to_string(),
+        };
+        text.trim()
+            .parse()
+            .map_err(|error| E::custom(format!("{text:?} is not a decimal number: {error}")))
+    }
+}
+
+fn deserialize_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BigDecimal, D::Error> {
+    DecimalInput::deserialize(deserializer)?.parse()
+}
+
+fn deserialize_optional_decimal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BigDecimal>, D::Error> {
+    Option::<DecimalInput>::deserialize(deserializer)?
+        .map(DecimalInput::parse)
+        .transpose()
 }
 
 impl MinQueryFeeConfig {
@@ -1441,6 +1478,39 @@ mod tests {
         assert!(logs_contain(
             "is larger than `service.max_request_body_size`"
         ));
+    }
+
+    /// Environment variables and unquoted TOML give numbers, which must keep the value as written.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_min_query_fee_written_as_a_number_keeps_its_value() {
+        env::set_var("INDEXER_SERVICE_SERVICE__MIN_QUERY_FEE__USD", "0.00001");
+        env::set_var(
+            "INDEXER_SERVICE_SERVICE__MIN_QUERY_FEE__FIXED_GRT_PRICE_USD",
+            "2",
+        );
+        let config = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        let min_query_fee = config.service.min_query_fee.unwrap();
+        assert_eq!(
+            min_query_fee.usd,
+            "0.00001".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(
+            min_query_fee.fixed_grt_price_usd,
+            Some(bigdecimal::BigDecimal::from(2))
+        );
+
+        let unquoted: crate::MinQueryFeeConfig =
+            toml::from_str("usd = 0.0135\nfixed_grt_price_usd = \"0.5\"").unwrap();
+        assert_eq!(
+            unquoted.usd,
+            "0.0135".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(unquoted.fixed_grt_price_usd, Some("0.5".parse().unwrap()));
     }
 
     fn min_query_fee_problem(
