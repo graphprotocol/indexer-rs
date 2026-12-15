@@ -37,7 +37,7 @@
 
 | Metric Name                                 | Description                                                                                 | Labels          |
 |---------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
-| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT, 0 while no minimum is in force.                                   | -               |
+| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT served to gateways, 0 until a price is read.                       | -               |
 | `indexer_grt_price_usd`                     | Price of 1 GRT in US dollars that sets the minimum, 0 until one is read.                    | -               |
 | `indexer_grt_price_read_failures_total`     | Failed reads of the price of GRT. While no price has been read, the service accepts any fee. | -               |
 

@@ -77,7 +77,7 @@ static GRT_PRICE_READ_FAILURES: LazyLock<Counter> = LazyLock::new(|| {
 static MIN_QUERY_FEE_GRT: LazyLock<Gauge> = LazyLock::new(|| {
     register_gauge!(
         "indexer_min_query_fee_grt",
-        "Minimum query fee in GRT, 0 while no minimum is in force"
+        "Minimum query fee in GRT served to gateways, 0 until the price of GRT is read"
     )
     .unwrap()
 });
@@ -136,6 +136,10 @@ impl MinQueryFee {
             tracing::info!("No minimum query fee is set, so the service accepts any fee");
             return Self(watch::channel(Minimum::default()).1);
         };
+        // Report 0 until a price is read, so an alert can tell a missing price from a missing series.
+        GRT_PRICE_USD.set(0.0);
+        MIN_QUERY_FEE_GRT.set(0.0);
+        LazyLock::force(&GRT_PRICE_READ_FAILURES);
         let source = match (&config.rpc_url, &config.fixed_grt_price_usd) {
             (Some(rpc_url), None) => PriceSource::Chainlink(ChainlinkFeed::new(rpc_url.clone())),
             (None, Some(usd_per_grt)) => PriceSource::Fixed(usd_per_grt.clone()),
