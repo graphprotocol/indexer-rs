@@ -35,6 +35,10 @@ const MINIMAL_VALUE: u128 = 1;
 /// the exact price. A receipt may therefore fall short of it by up to 1 part in this many.
 const PRICE_TOLERANCE: u128 = 1_000_000;
 
+/// The most decimal places, or trailing zeros, a price may be written with. Prices need 18 at
+/// most, and the total GRT supply is under 10^11.
+const MAX_PRICE_EXPONENT: i64 = 40;
+
 /// The price of a query on each deployment with a cost model of its own, in GRT wei.
 /// `None` means its model is not of the form `default => x;`, so it sets no price.
 /// A deployment without a model of its own takes the global price.
@@ -336,6 +340,10 @@ fn flat_price(model: &str) -> Option<u128> {
     let (_, rest) = rest.split_once("=>")?;
     let (grt, _) = rest.split_once(';')?;
     let grt = BigDecimal::from_str(grt.trim()).ok()?;
+    // Scaling a number written with a huge exponent, such as 1e10000000000, would take minutes.
+    if grt.as_bigint_and_exponent().1.abs() > MAX_PRICE_EXPONENT {
+        return None;
+    }
     (grt * BigDecimal::from(1_000_000_000_000_000_000_u64))
         .with_scale(0)
         .to_u128()
@@ -662,6 +670,12 @@ mod tests {
         for (model, expected) in tests {
             assert_eq!(flat_price(model), expected, "{model}");
         }
+    }
+
+    #[test]
+    fn a_price_with_a_huge_exponent_sets_no_price() {
+        assert_eq!(flat_price("default => 1e10000000000;"), None);
+        assert_eq!(flat_price("default => 1e-10000000000;"), None);
     }
 
     #[tokio::test]
