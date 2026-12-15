@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     str::FromStr,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
-use ::cost_model::{Context as AgoraContext, CostModel};
+use ::cost_model::{Context as AgoraContext, CostModel, QueryVariables};
 use anyhow::{anyhow, bail};
 use bigdecimal::ToPrimitive;
 use graph_tally_core::receipt::{
@@ -250,8 +250,28 @@ impl MinimumValue {
         else {
             return Ok(MINIMAL_VALUE);
         };
-        let context = AgoraContext::new(&agora_query.query, &agora_query.variables)
+        let mut context = AgoraContext::new(&agora_query.query, &agora_query.variables)
             .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
+        // graph-node refuses a query that holds more or fewer than 1 operation, so none is priced.
+        if context.operations.len() != 1 {
+            bail!("The query must hold exactly 1 operation for graph-node to run it");
+        }
+        // The cost model prices the first fragment with a given name, while graph-node runs the last.
+        let mut fragment_names = HashSet::new();
+        if let Some(fragment) = context
+            .fragments
+            .iter()
+            .find(|fragment| !fragment_names.insert(fragment.name))
+        {
+            bail!(
+                "The query defines fragment {} more than once",
+                fragment.name
+            );
+        }
+        remove_undeclared_variables(&mut context);
+        apply_variable_defaults(&mut context);
+        widen_large_integer_variables(&mut context.variables);
+        drop_arguments_with_unset_variables(&mut context);
         ensure_query_is_bounded_for_pricing(&context)?;
         let fee = model
             .cost_with_context(&context)
@@ -340,6 +360,166 @@ impl Check<TapReceipt> for MinimumValue {
             )));
         }
     }
+}
+
+fn variable_definitions<'a, 'q>(
+    operation: &'a q::OperationDefinition<'q, &'q str>,
+) -> &'a [q::VariableDefinition<'q, &'q str>] {
+    match operation {
+        q::OperationDefinition::SelectionSet(_) => &[],
+        q::OperationDefinition::Query(query) => &query.variable_definitions,
+        q::OperationDefinition::Mutation(mutation) => &mutation.variable_definitions,
+        q::OperationDefinition::Subscription(subscription) => &subscription.variable_definitions,
+    }
+}
+
+/// Keeps only the variables the operation declares. graph-node reads any other variable as null,
+/// so a value the request sends for one must not change the price.
+fn remove_undeclared_variables(context: &mut AgoraContext) {
+    let declared: HashSet<&str> = context
+        .operations
+        .iter()
+        .flat_map(variable_definitions)
+        .map(|definition| definition.name)
+        .collect();
+    context
+        .variables
+        .0
+        .retain(|name, _| declared.contains(name.as_str()));
+}
+
+/// Gives each variable the request leaves out the default its operation declares, as
+/// graph-node does when it runs the query. The cost model applies no defaults itself, so it
+/// could not price a query that relies on one.
+fn apply_variable_defaults(context: &mut AgoraContext) {
+    for operation in &context.operations {
+        for definition in variable_definitions(operation) {
+            if let Some(default) = &definition.default_value {
+                context
+                    .variables
+                    .0
+                    .entry(definition.name.to_string())
+                    .or_insert_with(|| default.into_static());
+            }
+        }
+    }
+}
+
+/// Leaves out each field argument that uses a variable the request does not set and that has
+/// no declared default. graph-node reads such a variable as null, while the cost model could not
+/// price a query that holds one.
+fn drop_arguments_with_unset_variables(context: &mut AgoraContext) {
+    let variables = &context.variables;
+    for operation in &mut context.operations {
+        let selection_set = match operation {
+            q::OperationDefinition::SelectionSet(selection_set) => selection_set,
+            q::OperationDefinition::Query(query) => &mut query.selection_set,
+            q::OperationDefinition::Mutation(mutation) => &mut mutation.selection_set,
+            q::OperationDefinition::Subscription(subscription) => &mut subscription.selection_set,
+        };
+        drop_unset_arguments(selection_set, variables);
+    }
+    for fragment in &mut context.fragments {
+        settle_skip_and_include(&mut fragment.directives, variables);
+        drop_unset_arguments(&mut fragment.selection_set, variables);
+    }
+}
+
+/// The query parser refuses nesting deeper than 50 levels, so this recursion stays shallow.
+fn drop_unset_arguments<'q>(
+    selection_set: &mut q::SelectionSet<'q, &'q str>,
+    variables: &QueryVariables,
+) {
+    for selection in &mut selection_set.items {
+        match selection {
+            q::Selection::Field(field) => {
+                field
+                    .arguments
+                    .retain_mut(|(_, value)| remove_unset_variables(value, variables));
+                settle_skip_and_include(&mut field.directives, variables);
+                drop_unset_arguments(&mut field.selection_set, variables);
+            }
+            q::Selection::InlineFragment(inline) => {
+                settle_skip_and_include(&mut inline.directives, variables);
+                drop_unset_arguments(&mut inline.selection_set, variables)
+            }
+            // graph-node ignores @skip and @include on a fragment spread, so the price must too.
+            q::Selection::FragmentSpread(spread) => spread
+                .directives
+                .retain(|directive| !matches!(directive.name, "skip" | "include")),
+        }
+    }
+}
+
+/// Prepares unset variables for pricing, which graph-node reads as null: an object field set to
+/// one is left out, and a list item set to one becomes null. Returns false when the value itself
+/// is an unset variable.
+fn remove_unset_variables<'q>(
+    value: &mut q::Value<'q, &'q str>,
+    variables: &QueryVariables,
+) -> bool {
+    match value {
+        q::Value::Variable(name) => variables.contains_key(*name),
+        q::Value::List(items) => {
+            for item in items {
+                if !remove_unset_variables(item, variables) {
+                    *item = q::Value::Null;
+                }
+            }
+            true
+        }
+        q::Value::Object(fields) => {
+            fields.retain(|_, field| remove_unset_variables(field, variables));
+            true
+        }
+        _ => true,
+    }
+}
+
+/// graph-node reads a `@skip` or `@include` condition that is not a set Boolean, such as an unset
+/// variable, as false. The cost model cannot read such a condition, so it becomes false here too.
+fn settle_skip_and_include<'q>(
+    directives: &mut [q::Directive<'q, &'q str>],
+    variables: &QueryVariables,
+) {
+    for directive in directives
+        .iter_mut()
+        .filter(|directive| matches!(directive.name, "skip" | "include"))
+    {
+        for (name, value) in &mut directive.arguments {
+            if *name == "if" {
+                let condition = match value {
+                    q::Value::Boolean(condition) => *condition,
+                    q::Value::Variable(variable) => {
+                        matches!(variables.get(*variable), Some(q::Value::Boolean(true)))
+                    }
+                    _ => false,
+                };
+                *value = q::Value::Boolean(condition);
+            }
+        }
+    }
+}
+
+/// The variable reader keeps only 32-bit integers as numbers, so a bigger one, such as a
+/// timestamp, arrives as a float that the cost model cannot use in a price. Such a float becomes a
+/// string of digits, which the cost model reads as a number. Smaller floats stay floats.
+fn widen_large_integer_variables(variables: &mut QueryVariables) {
+    fn widen(value: &mut q::Value<'static, String>) {
+        match value {
+            q::Value::Float(float)
+                if float.is_finite()
+                    && float.fract() == 0.0
+                    && !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(float) =>
+            {
+                *value = q::Value::String(format!("{float:.0}"));
+            }
+            q::Value::List(items) => items.iter_mut().for_each(widen),
+            q::Value::Object(fields) => fields.values_mut().for_each(widen),
+            _ => {}
+        }
+    }
+    variables.0.values_mut().for_each(widen);
 }
 
 /// Refuses a query whose fragments loop, or that expands past [`MAX_PRICED_QUERY_SELECTIONS`]
@@ -793,10 +973,18 @@ mod tests {
     }
 
     fn expected_value_of(check: &MinimumValue, query: &str) -> anyhow::Result<u128> {
+        expected_value_with_variables(check, query, "")
+    }
+
+    fn expected_value_with_variables(
+        check: &MinimumValue,
+        query: &str,
+        variables: &str,
+    ) -> anyhow::Result<u128> {
         check.expected_value(&AgoraQuery {
             deployment_id: test::test_data()[1].deployment,
             query: query.to_string(),
-            variables: String::new(),
+            variables: variables.to_string(),
         })
     }
 
@@ -939,6 +1127,66 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_the_request_leaves_out_takes_its_declared_default() {
+        let model = "query { a(first: $n) } => $n * 0.001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($n: Int = 100, $c: Boolean = false) { a(first: $n) c @include(if: $c) }";
+        // $n defaults to 100, so a costs 0.1 GRT, and $c defaults to false, so c is left out.
+        assert_eq!(
+            expected_value_of(&check, query).unwrap(),
+            100_000_000_000_000_000
+        );
+        // A value the request gives wins over the default.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"n": 10}"#).unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn an_argument_whose_variable_is_left_unset_is_left_out() {
+        let model = "query { tokens(skip: $s) } => $s * 0.00001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query =
+            "query Q($first: Int, $skip: Int) { tokens(first: $first, skip: $skip) { id } }";
+        // With $skip unset, tokens has no skip argument, so only the default price applies.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100}"#).unwrap(),
+            100_000_000_000_000
+        );
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"first": 100, "skip": 1000}"#)
+                .unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+    #[test]
+    fn an_unset_variable_inside_an_object_leaves_out_only_its_field() {
+        let model = "query { tokens(where: { owner: $o }) } => 0.01; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query = "query Q($owner: String, $after: String) \
+                     { tokens(where: { owner: $owner, id_gt: $after }) { id } }";
+        // With $after unset, graph-node runs where: { owner: \"0x1\" }, which the rule prices.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"owner": "0x1"}"#).unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn a_variable_too_large_for_32_bits_is_still_priced() {
+        let model = "query { swaps(first: $n) } => $n * 0.000000001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query = "query Q($n: Int) { swaps(first: $n) { id } }";
+        // 5,000,000,000 times 10^-9 GRT is 5 GRT.
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"n": 5000000000}"#).unwrap(),
+            5_000_000_000_000_000_000
+        );
+    }
+
+    #[test]
     fn a_deployment_model_with_no_price_for_a_query_refuses_it_despite_a_global_model() {
         let check = check_with_global_model("default => 0.0001;");
         check.cost_model_map.write().unwrap().insert(
@@ -957,8 +1205,82 @@ mod tests {
     }
 
     #[test]
+    fn a_query_with_more_than_1_operation_is_refused() {
+        let model = "query { a(first: $n) } => $n * 0.001; default => 0.0001;";
+        let check = check_with_global_model(model);
+        // graph-node runs no query that holds more than 1 operation, whatever name it is sent.
+        let query =
+            "query A($n: Int = 1) { a(first: $n) } query B($n: Int = 1000) { a(first: $n) }";
+        let error = expected_value_of(&check, query).unwrap_err();
+        assert!(error.to_string().contains("1 operation"), "{error}");
+        let error = expected_value_of(&check, "fragment F on Query { a }").unwrap_err();
+        assert!(error.to_string().contains("1 operation"), "{error}");
+    }
+    #[test]
+    fn a_variable_the_query_does_not_declare_is_read_as_unset() {
+        let model = "query { tokens(first: $n) } => $n * 0.0001; default => 0.01;";
+        let check = check_with_global_model(model);
+        // graph-node reads only declared variables, so it runs first: null, which means 100 rows.
+        let query = "query { tokens(first: $n) { id } }";
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"n": 1}"#).unwrap(),
+            10_000_000_000_000_000
+        );
+    }
+    #[test]
+    fn an_unset_skip_or_include_condition_reads_as_false() {
+        let check = check_with_global_model("query { b } => 1; default => 0.0001;");
+        let a_only = 100_000_000_000_000;
+        let a_and_b = 1_000_100_000_000_000_000;
+        // graph-node reads an unset condition as false: @include leaves b out, @skip keeps it.
+        let include = "query Q($c: Boolean) { a b @include(if: $c) }";
+        assert_eq!(expected_value_of(&check, include).unwrap(), a_only);
+        let skip = "query Q($c: Boolean) { a b @skip(if: $c) }";
+        assert_eq!(expected_value_of(&check, skip).unwrap(), a_and_b);
+        // An undeclared variable is unset as well, so it cannot skip b either.
+        let undeclared = "query { a b @skip(if: $x) }";
+        assert_eq!(
+            expected_value_with_variables(&check, undeclared, r#"{"x": true}"#).unwrap(),
+            a_and_b
+        );
+    }
+    #[test]
+    fn a_small_whole_number_float_still_matches_a_float_rule() {
+        let model = "query { trades(where: { price: 100.0 }) } => 0.1; default => 0.0001;";
+        let check = check_with_global_model(model);
+        let query = "query Q($p: BigDecimal) { trades(where: { price: $p }) { id } }";
+        assert_eq!(
+            expected_value_with_variables(&check, query, r#"{"p": 100.0}"#).unwrap(),
+            100_000_000_000_000_000
+        );
+    }
+    #[test]
+    fn a_query_that_defines_a_fragment_twice_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // The cost model prices the first F, while graph-node runs the last one.
+        let query = "query { ...F } fragment F on Query { a } fragment F on Query { a { b } }";
+        let error = expected_value_of(&check, query).unwrap_err();
+        assert!(error.to_string().contains("more than once"), "{error}");
+    }
+    #[test]
     fn a_query_priced_at_0_still_needs_1_wei() {
         let check = check_with_global_model("default => 0;");
         assert_eq!(expected_value_of(&check, "query { a }").unwrap(), 1);
+    }
+
+    #[test]
+    fn skip_and_include_apply_to_a_fragment_definition_but_not_its_spread() {
+        let check = check_with_global_model("query { b } => 1; default => 0.0001;");
+        let a_only = 100_000_000_000_000;
+        let a_and_b = 1_000_100_000_000_000_000;
+        // graph-node ignores these directives on a fragment spread, so it runs b.
+        let unset = "query Q($c: Boolean) { a ...F @include(if: $c) } fragment F on Query { b }";
+        assert_eq!(expected_value_of(&check, unset).unwrap(), a_and_b);
+        let literal = "query { a ...F @skip(if: true) } fragment F on Query { b }";
+        assert_eq!(expected_value_of(&check, literal).unwrap(), a_and_b);
+        // graph-node applies them on the fragment definition, reading an unset condition as false.
+        let on_definition =
+            "query Q($c: Boolean) { a ...F } fragment F on Query @include(if: $c) { b }";
+        assert_eq!(expected_value_of(&check, on_definition).unwrap(), a_only);
     }
 }
