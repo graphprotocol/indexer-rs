@@ -122,16 +122,22 @@ impl CostModelWatcher {
     }
 
     fn handle_insert(&self, deployment: String, model: String, variables: String) {
-        let model = compile_cost_model(model, variables).unwrap();
+        let model = match compile_model_row(Some(model), variables) {
+            Ok(model) => model,
+            Err(error) => return log_model_ignored(&deployment, &error),
+        };
 
         match deployment.as_str() {
             "global" => {
-                *self.global_model.write().unwrap() = Some(model);
+                *self.global_model.write().unwrap() = model;
             }
             deployment_id => match DeploymentId::from_str(deployment_id) {
                 Ok(deployment_id) => {
                     let mut cost_model_write = self.cost_models.write().unwrap();
-                    cost_model_write.insert(deployment_id, model);
+                    match model {
+                        Some(model) => cost_model_write.insert(deployment_id, model),
+                        None => cost_model_write.remove(&deployment_id),
+                    };
                 }
                 Err(_) => {
                     tracing::error!(
@@ -171,13 +177,16 @@ impl CostModelWatcher {
             "Unexpected cost model notification; reloading cache"
         );
 
-        MinimumValue::value_check_reload(
+        let reload = MinimumValue::value_check_reload(
             &self.pgpool,
             self.cost_models.clone(),
             self.global_model.clone(),
         )
-        .await
-        .expect("should be able to reload cost models");
+        .await;
+        if let Err(error) = reload {
+            tracing::error!(%error, "Could not reload cost models; keeping the ones already loaded");
+            return;
+        }
 
         *self.updated_at.write().unwrap() = Instant::now();
     }
@@ -296,30 +305,54 @@ impl MinimumValue {
         )
         .fetch_all(pgpool)
         .await?;
-        let models = models
+        let global_row = cost_model::global_cost_model(pgpool).await?;
+
+        // Compile before taking the locks, so request checks never wait on a recompile.
+        let mut broken = Vec::new();
+        let mut compiled: HashMap<_, _> = models
             .into_iter()
             .flat_map(|record| {
                 let deployment: String = record.try_get("deployment").ok()?;
                 let model: Option<String> = record.try_get("model").ok()?;
                 let variables: Option<String> = record.try_get("variables").ok()?;
-                let deployment_id = DeploymentId::from_str(&deployment).ok()?;
-                let model = compile_cost_model(model?, variables.unwrap_or_default()).ok()?;
-                Some((deployment_id, model))
+                let Ok(deployment_id) = DeploymentId::from_str(&deployment) else {
+                    tracing::error!(
+                        deployment,
+                        "Leaving out a cost model with an invalid deployment"
+                    );
+                    return None;
+                };
+                match compile_model_row(model, variables.unwrap_or_default()) {
+                    Ok(model) => model.map(|model| (deployment_id, model)),
+                    Err(error) => {
+                        log_model_ignored(&deployment, &error);
+                        broken.push(deployment_id);
+                        None
+                    }
+                }
             })
-            .collect::<HashMap<_, _>>();
+            .collect();
+        let global = global_row.map(|row| {
+            let variables = row.variables.map(|v| v.to_string()).unwrap_or_default();
+            compile_model_row(row.model, variables)
+                .inspect_err(|error| log_model_ignored("global", error))
+        });
 
-        *cost_model_map.write().unwrap() = models;
+        // A model that does not compile leaves the one already loaded in place.
+        let mut cost_models = cost_model_map.write().unwrap();
+        for deployment_id in broken {
+            if let Some(model) = cost_models.remove(&deployment_id) {
+                compiled.insert(deployment_id, model);
+            }
+        }
+        *cost_models = compiled;
+        drop(cost_models);
 
-        *global_model.write().unwrap() =
-            cost_model::global_cost_model(pgpool)
-                .await?
-                .and_then(|model| {
-                    compile_cost_model(
-                        model.model.unwrap_or_default(),
-                        model.variables.map(|v| v.to_string()).unwrap_or_default(),
-                    )
-                    .ok()
-                });
+        match global {
+            Some(Ok(model)) => *global_model.write().unwrap() = model,
+            Some(Err(_)) => {}
+            None => *global_model.write().unwrap() = None,
+        }
 
         Ok(())
     }
@@ -665,6 +698,32 @@ impl Shape {
     }
 }
 
+/// Compiles a cost model row. A row with no rules gives no model, since the cost model would read
+/// it as pricing nothing and refuse every query.
+fn compile_model_row(
+    model: Option<String>,
+    variables: String,
+) -> anyhow::Result<Option<CostModel>> {
+    let has_rules = |model: &String| {
+        model.lines().any(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+    };
+    match model.filter(has_rules) {
+        Some(model) => compile_cost_model(model, variables).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn log_model_ignored(deployment: &str, error: &anyhow::Error) {
+    tracing::error!(
+        deployment,
+        %error,
+        "Ignoring a cost model that does not compile; any model already loaded stays in use"
+    );
+}
+
 fn compile_cost_model(model: String, variables: String) -> anyhow::Result<CostModel> {
     if model.len() > (1 << 16) {
         return Err(anyhow!("CostModelTooLarge"));
@@ -698,9 +757,12 @@ mod tests {
     use tokio::{sync::mpsc, time::sleep};
     use tokio_util::sync::CancellationToken;
 
-    use super::{compile_cost_model, AgoraQuery, MinimumValue};
+    use super::{compile_cost_model, compile_model_row, AgoraQuery, MinimumValue};
     use crate::{
-        database::cost_model::test::{self, add_cost_models, global_cost_model, to_db_models},
+        database::cost_model::{
+            test::{self, add_cost_models, global_cost_model, to_db_models},
+            DbCostModel,
+        },
         tap::{CheckingReceipt, TapReceipt},
     };
 
@@ -741,9 +803,11 @@ mod tests {
 
         flush_messages(&mut check.msg_receiver).await;
 
+        // A row with no model text counts as no model.
+        let with_rules = test_models.iter().filter(|model| model.model.is_some());
         assert_eq!(
             check.cost_model_map.read().unwrap().len(),
-            test_models.len()
+            with_rules.count()
         );
     }
 
@@ -812,6 +876,72 @@ mod tests {
         check.msg_receiver.recv().await.expect("Channel failed");
 
         assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn should_treat_a_global_row_without_a_model_as_no_model() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let global_without_model = DbCostModel {
+            deployment: "global".to_string(),
+            model: None,
+            variables: None,
+        };
+        add_cost_models(&pgpool, vec![global_without_model]).await;
+
+        let check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
+        assert!(check.global_model.read().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn should_keep_watching_after_a_model_that_does_not_compile() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
+
+        let broken = DbCostModel {
+            deployment: test::test_data()[0].deployment.to_string(),
+            model: Some("not a cost model".to_string()),
+            variables: None,
+        };
+        add_cost_models(&pgpool, vec![broken]).await;
+        check.msg_receiver.recv().await.expect("Channel failed");
+        assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+
+        add_cost_models(&pgpool, vec![global_cost_model()]).await;
+        check.msg_receiver.recv().await.expect("Channel failed");
+        assert!(check.global_model.read().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_previous_model_when_an_update_does_not_compile() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let deployment = test::test_data()[1].deployment;
+        let deployment_model = DbCostModel {
+            deployment: deployment.to_string(),
+            model: Some("default => 1;".to_string()),
+            variables: None,
+        };
+        add_cost_models(&pgpool, vec![global_cost_model(), deployment_model]).await;
+        let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
+
+        // indexer-agent's trigger sends a change without its model text, so the service reloads.
+        for statement in [
+            r#"ALTER TABLE "CostModels" DISABLE TRIGGER cost_models_update"#,
+            r#"UPDATE "CostModels" SET model = 'not a cost model'"#,
+            r#"SELECT pg_notify('cost_models_update_notification', '{"tg_op": "INSERT"}')"#,
+        ] {
+            sqlx::query(statement).execute(&pgpool).await.unwrap();
+        }
+        check.msg_receiver.recv().await.expect("Channel failed");
+
+        assert!(check
+            .cost_model_map
+            .read()
+            .unwrap()
+            .contains_key(&deployment));
+        assert!(check.global_model.read().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1267,7 +1397,18 @@ mod tests {
         let check = check_with_global_model("default => 0;");
         assert_eq!(expected_value_of(&check, "query { a }").unwrap(), 1);
     }
-
+    #[test]
+    fn a_cost_model_row_without_rules_counts_as_no_model() {
+        assert!(compile_model_row(None, String::new()).unwrap().is_none());
+        let only_a_comment = Some(" \n# no rules yet\n".to_string());
+        assert!(compile_model_row(only_a_comment, String::new())
+            .unwrap()
+            .is_none());
+        let broken = Some("not a cost model".to_string());
+        assert!(compile_model_row(broken, String::new()).is_err());
+        let model = Some("default => 0.0001;".to_string());
+        assert!(compile_model_row(model, String::new()).unwrap().is_some());
+    }
     #[test]
     fn skip_and_include_apply_to_a_fragment_definition_but_not_its_spread() {
         let check = check_with_global_model("query { b } => 1; default => 0.0001;");
