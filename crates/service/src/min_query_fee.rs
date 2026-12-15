@@ -356,7 +356,7 @@ pub async fn warn_about_unused_cost_models(pool: PgPool) {
             "Cost models in the database no longer set a minimum query fee. Set \
             service.min_query_fee in the config instead"
         ),
-        Err(error) => tracing::debug!(%error, "Could not count cost models in the database"),
+        Err(error) => tracing::warn!(%error, "Could not count cost models in the database"),
     }
 }
 
