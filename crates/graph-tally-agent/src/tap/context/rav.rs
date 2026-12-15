@@ -395,4 +395,42 @@ mod test {
                 .unwrap();
         assert!(!redeemed, "a RAV that grew is no longer fully collected");
     }
+
+    #[tokio::test]
+    async fn update_notifies_indexer_service_only_when_it_clears_a_stamp() {
+        let context = horizon_adapter_with_testcontainers().await;
+        let channel = "tap_horizon_rav_redeemed_notification";
+        let mut listener = sqlx::postgres::PgListener::connect_with(&context.pgpool)
+            .await
+            .unwrap();
+        listener.listen(channel).await.unwrap();
+        let rav = |timestamp: u64, value: u128| {
+            Horizon::create_rav(ALLOCATION_ID_0, SIGNER.0.clone(), timestamp, value)
+        };
+        context.update_last_rav(rav(1, 10)).await.unwrap();
+        listener.recv().await.unwrap();
+
+        // Notices arrive in commit order, so a marker sent next shows the update sent none.
+        context.update_last_rav(rav(2, 15)).await.unwrap();
+        sqlx::query("SELECT pg_notify($1, 'marker')")
+            .bind(channel)
+            .execute(&context.pgpool)
+            .await
+            .unwrap();
+        assert_eq!(listener.recv().await.unwrap().payload(), "marker");
+
+        // Clearing a stamp still sends one, so indexer-service stops treating the RAV as redeemed.
+        sqlx::query("UPDATE tap_horizon_ravs SET last = true, redeemed_at = NOW()")
+            .execute(&context.pgpool)
+            .await
+            .unwrap();
+        listener.recv().await.unwrap();
+        context.update_last_rav(rav(3, 20)).await.unwrap();
+        let notice = listener.recv().await.unwrap();
+        assert!(
+            notice.payload().contains(r#""redeemed": false"#),
+            "{}",
+            notice.payload()
+        );
+    }
 }
