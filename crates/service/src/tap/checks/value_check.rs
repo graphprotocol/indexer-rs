@@ -332,7 +332,7 @@ impl Check<TapReceipt> for MinimumValue {
 }
 
 /// The price a cost model sets for each query, in GRT wei, or `None` if it sets none. It reads
-/// the model as gateways do: only `default => x;` counts, with `x` in GRT paid once per query.
+/// the model with the gateway's own rules: the first `default`, then `=>`, then `x;` in GRT.
 fn flat_price(model: &str) -> Option<u128> {
     let (_, rest) = model.split_once("default")?;
     let (_, rest) = rest.split_once("=>")?;
