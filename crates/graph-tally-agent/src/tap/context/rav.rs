@@ -24,11 +24,9 @@ use thegraph_core::{
 
 use super::{error::AdapterError, Horizon, TapAgentContext};
 
-/// Implements a [RavRead] for [graph_tally_graph::ReceiptAggregateVoucher]
-/// in case [super::NetworkVersion] is [Horizon]
-///
-/// This is important because RAVs for each network version
-/// are stored in a different database table
+/// Implements a [RavRead] for [graph_tally_graph::ReceiptAggregateVoucher] in case
+/// [super::NetworkVersion] is [Horizon], since RAVs for each network version are stored in a
+/// different database table
 #[async_trait::async_trait]
 impl RavRead<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
     type AdapterError = AdapterError;
@@ -192,11 +190,9 @@ impl RavRead<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Hor
     }
 }
 
-/// Implements a [RavStore] for [graph_tally_graph::ReceiptAggregateVoucher]
-/// in case [super::NetworkVersion] is [Horizon]
-///
-/// This is important because RAVs for each network version
-/// are stored in a different database table
+/// Implements a [RavStore] for [graph_tally_graph::ReceiptAggregateVoucher] in case
+/// [super::NetworkVersion] is [Horizon], since RAVs for each network version are stored in a
+/// different database table
 #[async_trait::async_trait]
 impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Horizon> {
     type AdapterError = AdapterError;
@@ -207,8 +203,17 @@ impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Ho
     ) -> Result<(), Self::AdapterError> {
         let signature_bytes: Vec<u8> = rav.signature.as_bytes().to_vec();
 
-        // A RAV that grows is no longer fully collected, so its collection stamp goes. A RAV that
-        // indexer-agent has marked final is never replaced, since it would not collect the rest.
+        let payer = rav.message.payer.encode_hex();
+        let data_service = rav.message.dataService.encode_hex();
+        let service_provider = rav.message.serviceProvider.encode_hex();
+        let collection_id = rav.message.collectionId.encode_hex();
+        let store_error = |e: sqlx::Error| AdapterError::RavStore {
+            error: e.to_string(),
+        };
+        let mut transaction = self.pgpool.begin().await.map_err(store_error)?;
+
+        // A RAV that indexer-agent has marked final is never replaced, since it would not collect
+        // the rest.
         let result = sqlx::query(
             r#"
                 INSERT INTO tap_horizon_ravs (
@@ -230,28 +235,47 @@ impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Ho
                     timestamp_ns = $7,
                     value_aggregate = $8,
                     updated_at = $9,
-                    metadata = $4,
-                    redeemed_at = NULL
+                    metadata = $4
                 WHERE NOT tap_horizon_ravs.final
             "#,
         )
-        .bind(rav.message.payer.encode_hex())
-        .bind(rav.message.dataService.encode_hex())
-        .bind(rav.message.serviceProvider.encode_hex())
+        .bind(&payer)
+        .bind(&data_service)
+        .bind(&service_provider)
         .bind(rav.message.metadata.as_ref())
         .bind(signature_bytes)
-        .bind(rav.message.collectionId.encode_hex())
+        .bind(&collection_id)
         .bind(BigDecimal::from(rav.message.timestampNs))
         .bind(BigDecimal::from(BigInt::from(rav.message.valueAggregate)))
         .bind(chrono::Utc::now())
-        .execute(&self.pgpool)
+        .execute(&mut *transaction)
         .await
-        .map_err(|e| AdapterError::RavStore {
-            error: e.to_string(),
-        })?;
+        .map_err(store_error)?;
         if result.rows_affected() == 0 {
             return Err(AdapterError::FinalRavSettled);
         }
+
+        // A RAV that grows is no longer fully collected, so its collection stamp goes. Only a RAV
+        // with a stamp is touched, since clearing one notifies indexer-service.
+        sqlx::query(
+            r#"
+                UPDATE tap_horizon_ravs
+                SET redeemed_at = NULL
+                WHERE payer = $1
+                    AND data_service = $2
+                    AND service_provider = $3
+                    AND collection_id = $4
+                    AND redeemed_at IS NOT NULL
+            "#,
+        )
+        .bind(&payer)
+        .bind(&data_service)
+        .bind(&service_provider)
+        .bind(&collection_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(store_error)?;
+        transaction.commit().await.map_err(store_error)?;
         Ok(())
     }
 }
