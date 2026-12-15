@@ -34,10 +34,7 @@ use crate::{
 // we only accept receipts with minimal 1 wei grt
 const MINIMAL_VALUE: u128 = 1;
 
-/// Represents a query that can be checked against an agora model
-///
-/// It contains the deployment_id to check which agora model evaluate
-/// and also the query and variables to perform the evaluation
+/// A query and its variables, priced with the cost model for its deployment
 pub struct AgoraQuery {
     pub deployment_id: DeploymentId,
     pub query: String,
@@ -48,10 +45,7 @@ type CostModelMap = Arc<RwLock<HashMap<DeploymentId, CostModel>>>;
 type GlobalModel = Arc<RwLock<Option<CostModel>>>;
 type GracePeriod = Arc<RwLock<Instant>>;
 
-/// Represents the check for minimum for a receipt
-///
-/// It contains all information needed in memory to
-/// make it as fast as possible
+/// Refuses a receipt worth less than the indexer's cost model charges for its query
 pub struct MinimumValue {
     cost_model_map: CostModelMap,
     global_model: GlobalModel,
@@ -246,29 +240,25 @@ impl MinimumValue {
     }
 
     fn expected_value(&self, agora_query: &AgoraQuery) -> anyhow::Result<u128> {
-        // get agora model for the deployment_id
-        let model = self.cost_model_map.read().unwrap();
-        let subgraph_model = model.get(&agora_query.deployment_id);
+        // A deployment's own model replaces the global one. Pricing the rest of a query with
+        // the global model would let 1 unpriced field drop the deployment's rules for the others.
+        let deployment_models = self.cost_model_map.read().unwrap();
         let global_model = self.global_model.read().unwrap();
-
-        let expected_value = match (subgraph_model, global_model.as_ref()) {
-            (Some(model), _) | (_, Some(model)) => {
-                match AgoraContext::new(&agora_query.query, &agora_query.variables) {
-                    Ok(context) => {
-                        ensure_query_is_bounded_for_pricing(&context)?;
-                        model
-                            .cost_with_context(&context)
-                            .map(|fee| fee.to_u128())
-                            .ok()
-                            .flatten()
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
+        let Some(model) = deployment_models
+            .get(&agora_query.deployment_id)
+            .or(global_model.as_ref())
+        else {
+            return Ok(MINIMAL_VALUE);
         };
-
-        Ok(expected_value.unwrap_or(MINIMAL_VALUE))
+        let context = AgoraContext::new(&agora_query.query, &agora_query.variables)
+            .map_err(|error| anyhow!("The cost model could not read the query: {error}"))?;
+        ensure_query_is_bounded_for_pricing(&context)?;
+        let fee = model
+            .cost_with_context(&context)
+            .map_err(|error| anyhow!("The cost model could not price the query: {error}"))?;
+        // A fee too large for a u128 is more than any receipt can carry, so no receipt meets it.
+        // A receipt always needs at least 1 wei, as it does when there is no cost model.
+        Ok(fee.to_u128().unwrap_or(u128::MAX).max(MINIMAL_VALUE))
     }
 
     async fn value_check_reload(
@@ -352,13 +342,9 @@ impl Check<TapReceipt> for MinimumValue {
     }
 }
 
-/// Refuses a query whose fragments spread each other in a loop, or that holds more than
-/// [`MAX_PRICED_QUERY_SELECTIONS`] selections or nests more than [`MAX_PRICED_QUERY_DEPTH`]
-/// levels deep once its fragments are expanded.
-///
-/// The cost model follows every fragment spread with no limit, on the request's own thread. A
-/// loop or a deep chain overflows the stack and aborts the whole service, and a fragment spread
-/// many times keeps it busy for seconds or minutes.
+/// Refuses a query whose fragments loop, or that expands past [`MAX_PRICED_QUERY_SELECTIONS`]
+/// selections or [`MAX_PRICED_QUERY_DEPTH`] levels. The cost model expands fragments without limit
+/// on the request's own thread, so such a query could crash the service or stall it for seconds.
 fn ensure_query_is_bounded_for_pricing(context: &AgoraContext) -> anyhow::Result<()> {
     let fragments = &context.fragments;
     // The cost model uses the first fragment with a given name, so this does too.
@@ -911,5 +897,68 @@ mod tests {
             expected_value_of(&check, "query { a { b } }").unwrap(),
             nested_rule_price
         );
+    }
+
+    #[test]
+    fn a_query_the_cost_model_cannot_price_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        // The cost model refuses directives it does not know.
+        let error = expected_value_of(&check, "query { a @unknown { b } }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_the_cost_model_has_no_price_for_is_refused() {
+        let check = check_with_global_model("query { a } => 0.001;");
+        let error = expected_value_of(&check, "query { b }").unwrap_err();
+        assert!(error.to_string().contains("could not price"), "{error}");
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_read_is_refused() {
+        let check = check_with_global_model(NESTED_MODEL);
+        let error = expected_value_of(&check, "query { a").unwrap_err();
+        assert!(error.to_string().contains("could not read"), "{error}");
+    }
+
+    #[test]
+    fn a_price_too_large_for_a_receipt_is_never_met() {
+        // 10^22 GRT is 10^40 wei, more than the largest value a receipt can carry.
+        let check = check_with_global_model("default => 10000000000000000000000;");
+        assert_eq!(expected_value_of(&check, "query { a }").unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn a_query_without_a_cost_model_still_needs_1_wei() {
+        let check = check_with_global_model(NESTED_MODEL);
+        *check.global_model.write().unwrap() = None;
+        assert_eq!(
+            expected_value_of(&check, "query { a @unknown }").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_deployment_model_with_no_price_for_a_query_refuses_it_despite_a_global_model() {
+        let check = check_with_global_model("default => 0.0001;");
+        check.cost_model_map.write().unwrap().insert(
+            test::test_data()[1].deployment,
+            compile_cost_model("query { pairs } => 0.01;".to_string(), String::new()).unwrap(),
+        );
+        assert_eq!(
+            expected_value_of(&check, "query { pairs }").unwrap(),
+            10_000_000_000_000_000
+        );
+        // The global price must not undercut the deployment's own rule for pairs.
+        for query in ["query { tokens }", "query { pairs tokens }"] {
+            let error = expected_value_of(&check, query).unwrap_err();
+            assert!(error.to_string().contains("could not price"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_query_priced_at_0_still_needs_1_wei() {
+        let check = check_with_global_model("default => 0;");
+        assert_eq!(expected_value_of(&check, "query { a }").unwrap(), 1);
     }
 }
