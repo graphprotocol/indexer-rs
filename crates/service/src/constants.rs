@@ -148,6 +148,27 @@ pub const TAP_RECEIPT_STORAGE_BATCH_SIZE: usize = 100;
 pub const STATUS_QUERY_MAX_SELECTION_DEPTH: usize = 10;
 
 // =============================================================================
+// QUERY PRICING
+// =============================================================================
+
+/// Most selections a query may hold before the cost model prices it, counting a
+/// fragment's selections again at every spread of it.
+///
+/// The cost model works through every selection on the request's own thread. In a
+/// test, pricing 100,000 plain fields took about 0.15 s. The limit does not weigh a
+/// selection's directives or argument values, so a query heavy in those can still take
+/// seconds to price. 100,000 is far more than real queries use.
+pub const MAX_PRICED_QUERY_SELECTIONS: usize = 100_000;
+
+/// Most levels a query may nest before the cost model prices it, counting the levels
+/// inside every fragment it spreads.
+///
+/// The cost model goes 1 call deeper for each level, on the request's own thread, so a
+/// deeper query could overflow that thread's stack and abort the service. A query about
+/// 18,000 levels deep did so in a test. 1,000 is far more than real queries use.
+pub const MAX_PRICED_QUERY_DEPTH: usize = 1_000;
+
+// =============================================================================
 // MONITORING AND BACKGROUND TASKS
 // =============================================================================
 
