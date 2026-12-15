@@ -109,6 +109,11 @@ impl CostModelWatcher {
             serde_json::from_str(payload);
 
         match cost_model_notification {
+            // The notification writes a null model and an empty one alike, but /cost serves a
+            // null model as the global one and an empty one as no price, so read the row itself.
+            Ok(CostModelNotification::Insert { model, .. }) if model.trim().is_empty() => {
+                self.reload().await
+            }
             Ok(CostModelNotification::Insert { deployment, model }) => {
                 self.handle_insert(deployment, model)
             }
@@ -122,26 +127,16 @@ impl CostModelWatcher {
     }
 
     fn handle_insert(&self, deployment: String, model: String) {
-        // The notification writes a model with no text as an empty string. Such a model sets
-        // no price of its own, so the deployment takes the global price.
-        let model = Some(model).filter(|model| !model.trim().is_empty());
-
         match deployment.as_str() {
             "global" => {
-                *self.global_price.write().unwrap() =
-                    model.and_then(|model| price_of(&deployment, &model));
+                *self.global_price.write().unwrap() = price_of(&deployment, &model);
             }
             deployment_id => match DeploymentId::from_str(deployment_id) {
                 Ok(deployment_id) => {
-                    let mut prices = self.deployment_prices.write().unwrap();
-                    match model {
-                        Some(model) => {
-                            prices.insert(deployment_id, price_of(&deployment, &model));
-                        }
-                        None => {
-                            prices.remove(&deployment_id);
-                        }
-                    }
+                    self.deployment_prices
+                        .write()
+                        .unwrap()
+                        .insert(deployment_id, price_of(&deployment, &model));
                 }
                 Err(_) => {
                     tracing::error!(
@@ -183,7 +178,10 @@ impl CostModelWatcher {
             payload = %payload,
             "Unexpected cost model notification; reloading cache"
         );
+        self.reload().await;
+    }
 
+    async fn reload(&self) {
         MinimumValue::value_check_reload(
             &self.pgpool,
             self.deployment_prices.clone(),
@@ -390,6 +388,7 @@ mod tests {
     use super::{flat_price, CostModelWatcher, MinimumValue};
     use crate::{
         database::cost_model::test::{self, add_cost_models, global_cost_model, to_db_models},
+        database::cost_model::CostModel,
         tap::{CheckingReceipt, QueriedDeployment, TapReceipt},
     };
 
@@ -430,10 +429,9 @@ mod tests {
 
         flush_messages(&mut check.msg_receiver).await;
 
-        assert_eq!(
-            check.deployment_prices.read().unwrap().len(),
-            test_models.len()
-        );
+        // A row with a null model takes the global price, so it gets no entry of its own.
+        let with_models = test_models.iter().filter(|m| m.model.is_some()).count();
+        assert_eq!(check.deployment_prices.read().unwrap().len(), with_models);
     }
 
     #[tokio::test]
@@ -501,6 +499,35 @@ mod tests {
         check.msg_receiver.recv().await.expect("Channel failed");
 
         assert_eq!(check.deployment_prices.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_empty_model_sets_no_price_and_a_null_one_takes_the_global_price() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        add_cost_models(&pgpool, vec![global_cost_model()]).await;
+        let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
+        let global_price = 10_000_000_000_000;
+
+        let empty = deployment(5);
+        let null = deployment(6);
+        for (deployment_id, model) in [(empty, Some(String::new())), (null, None)] {
+            let row = CostModel {
+                deployment: deployment_id,
+                model,
+                variables: None,
+            };
+            add_cost_models(&pgpool, to_db_models(vec![row])).await;
+            check.msg_receiver.recv().await.expect("Channel failed");
+        }
+
+        // The same prices /cost serves: none for the empty model, the global one for the null one.
+        assert_eq!(check.expected_value(&empty), 1);
+        assert_eq!(check.expected_value(&null), global_price);
+
+        let reloaded = MinimumValue::new(pgpool, Duration::from_secs(0)).await;
+        assert_eq!(reloaded.expected_value(&empty), 1);
+        assert_eq!(reloaded.expected_value(&null), global_price);
     }
 
     #[tokio::test]
@@ -750,9 +777,5 @@ mod tests {
             *check.global_price.read().unwrap(),
             Some(10_000_000_000_000)
         );
-
-        // A model with no text leaves the deployment to the global price.
-        watcher.handle_insert(format!("{deployment_id:#x}"), String::new());
-        assert_eq!(check.expected_value(&deployment_id), 10_000_000_000_000);
     }
 }
