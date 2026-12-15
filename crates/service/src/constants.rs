@@ -100,6 +100,9 @@ pub const STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL: Duration = Duration::fr
 /// How often the service reads the price of GRT to keep the minimum query fee in US dollars.
 pub const GRT_PRICE_READ_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long a read of the price of GRT may take before it counts as failed.
+pub const GRT_PRICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long receipts may still pay the minimum query fee from before its last change. Gateways
 /// read it from /cost about every 30 seconds, and service replicas read the price a minute apart.
 pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(120);

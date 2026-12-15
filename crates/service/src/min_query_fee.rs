@@ -4,7 +4,11 @@
 //! The lowest fee the service accepts for a paid query. The indexer sets it in US dollars, and
 //! the service turns it into GRT with the price of GRT, which it reads again every minute.
 
-use std::{str::FromStr, sync::LazyLock, time::Instant};
+use std::{
+    str::FromStr,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::{ensure, Context};
 use bigdecimal::{num_bigint::BigInt, BigDecimal, RoundingMode, ToPrimitive};
@@ -25,7 +29,9 @@ use tokio::{
     time::{interval, MissedTickBehavior},
 };
 
-use crate::constants::{GRT_PRICE_READ_INTERVAL, MIN_QUERY_FEE_GRACE_PERIOD};
+use crate::constants::{
+    GRT_PRICE_READ_INTERVAL, GRT_PRICE_READ_TIMEOUT, MIN_QUERY_FEE_GRACE_PERIOD,
+};
 
 /// The lowest value any receipt may carry, in GRT wei.
 const MINIMAL_VALUE: u128 = 1;
@@ -179,7 +185,7 @@ async fn keep_up_to_date(
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         timer.tick().await;
-        let usd_per_grt = match source.read().await {
+        let usd_per_grt = match read_price(&mut source, GRT_PRICE_READ_TIMEOUT).await {
             Ok(usd_per_grt) => usd_per_grt,
             Err(error) => {
                 GRT_PRICE_READ_FAILURES.inc();
@@ -225,6 +231,17 @@ async fn keep_up_to_date(
             break;
         }
     }
+}
+
+/// The price of 1 GRT in US dollars, or an error if `source` takes longer than `timeout`.
+async fn read_price(source: &mut PriceSource, timeout: Duration) -> anyhow::Result<BigDecimal> {
+    tokio::time::timeout(timeout, source.read())
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the price feed did not answer within {timeout:?}"
+            ))
+        })
 }
 
 enum PriceSource {
@@ -344,7 +361,7 @@ async fn count_cost_models(pool: &PgPool) -> Result<i64, sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::{str::FromStr, time::Duration};
+    use std::str::FromStr;
 
     use bigdecimal::BigDecimal;
     use serde_json::{json, Value};
@@ -450,6 +467,23 @@ mod tests {
         let mut feed = ChainlinkFeed::new(server.uri().parse().unwrap());
         let error = feed.read().await.unwrap_err();
         assert!(error.to_string().contains("not Arbitrum One"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_price_feed_that_does_not_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let mut source = PriceSource::Chainlink(ChainlinkFeed::new(server.uri().parse().unwrap()));
+
+        let read = read_price(&mut source, Duration::from_millis(100));
+        let error = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the read should give up on its own")
+            .unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
     }
 
     #[tokio::test]
