@@ -19,9 +19,9 @@ use serde_json::value::RawValue;
 use thegraph_core::DeploymentId;
 
 use super::sender::Sender;
-use crate::{error::IndexerServiceError, tap::AgoraQuery};
+use crate::{error::IndexerServiceError, tap::QueriedDeployment};
 
-/// Graphql query body to be decoded and passed to agora context
+/// The body of a GraphQL query request
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct QueryBody {
     pub query: String,
@@ -53,20 +53,11 @@ pub async fn context_middleware(
 
     let (mut parts, body) = request.into_parts();
     let bytes = to_bytes(body, state.max_request_body_size).await?;
-    let query_body: QueryBody = serde_json::from_slice(&bytes)?;
-
-    let variables = query_body
-        .variables
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    // Refuse a body that is not a GraphQL query before its receipt is checked.
+    serde_json::from_slice::<QueryBody>(&bytes)?;
 
     let mut ctx = Context::new();
-    ctx.insert(AgoraQuery {
-        deployment_id,
-        query: query_body.query.clone(),
-        variables,
-    });
+    ctx.insert(QueriedDeployment(deployment_id));
 
     if let Some(sender) = sender {
         ctx.insert(sender);
@@ -94,7 +85,7 @@ mod tests {
 
     use crate::{
         middleware::tap_context::{context_middleware, QueryBody, TapContextState},
-        tap::AgoraQuery,
+        tap::QueriedDeployment,
     };
 
     #[tokio::test]
@@ -114,16 +105,10 @@ mod tests {
             let ctx = extensions
                 .get::<Arc<Context>>()
                 .expect("Should contain context");
-            let agora = ctx.get::<AgoraQuery>().expect("should contain agora query");
-            assert_eq!(agora.deployment_id, deployment);
-            assert_eq!(agora.query, query_body.query);
-
-            let variables = query_body
-                .variables
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            assert_eq!(agora.variables, variables);
+            let queried = ctx
+                .get::<QueriedDeployment>()
+                .expect("should contain the queried deployment");
+            assert_eq!(queried.0, deployment);
             Body::empty()
         };
 

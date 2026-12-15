@@ -8,14 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::cost_model::{Context as AgoraContext, CostModel};
-use anyhow::{anyhow, bail};
-use bigdecimal::ToPrimitive;
+use anyhow::anyhow;
+use bigdecimal::{BigDecimal, ToPrimitive};
 use graph_tally_core::receipt::{
     checks::{Check, CheckError, CheckResult},
     Context, WithValueAndTimestamp,
 };
-use graphql::graphql_parser::query as q;
 use sqlx::Row;
 use sqlx::{
     postgres::{PgListener, PgNotification},
@@ -26,35 +24,25 @@ use thegraph_core::DeploymentId;
 use tokio::sync::mpsc;
 
 use crate::{
-    constants::{MAX_PRICED_QUERY_DEPTH, MAX_PRICED_QUERY_SELECTIONS},
     database::cost_model,
-    tap::{CheckingReceipt, TapReceipt},
+    tap::{CheckingReceipt, QueriedDeployment, TapReceipt},
 };
 
 // we only accept receipts with minimal 1 wei grt
 const MINIMAL_VALUE: u128 = 1;
 
-/// Represents a query that can be checked against an agora model
-///
-/// It contains the deployment_id to check which agora model evaluate
-/// and also the query and variables to perform the evaluation
-pub struct AgoraQuery {
-    pub deployment_id: DeploymentId,
-    pub query: String,
-    pub variables: String,
-}
-
-type CostModelMap = Arc<RwLock<HashMap<DeploymentId, CostModel>>>;
-type GlobalModel = Arc<RwLock<Option<CostModel>>>;
+/// The price of a query on each deployment with a cost model of its own, in GRT wei.
+/// `None` means its model is not of the form `default => x;`, so it sets no price.
+/// A deployment without a model of its own takes the global price.
+type DeploymentPrices = Arc<RwLock<HashMap<DeploymentId, Option<u128>>>>;
+type GlobalPrice = Arc<RwLock<Option<u128>>>;
 type GracePeriod = Arc<RwLock<Instant>>;
 
-/// Represents the check for minimum for a receipt
-///
-/// It contains all information needed in memory to
-/// make it as fast as possible
+/// Checks that a receipt pays at least the query price. It keeps every price in memory so
+/// the check stays fast.
 pub struct MinimumValue {
-    cost_model_map: CostModelMap,
-    global_model: GlobalModel,
+    deployment_prices: DeploymentPrices,
+    global_price: GlobalPrice,
     watcher_cancel_token: tokio_util::sync::CancellationToken,
     updated_at: GracePeriod,
     grace_period: Duration,
@@ -66,8 +54,8 @@ pub struct MinimumValue {
 struct CostModelWatcher {
     pgpool: PgPool,
 
-    cost_models: CostModelMap,
-    global_model: GlobalModel,
+    deployment_prices: DeploymentPrices,
+    global_price: GlobalPrice,
     updated_at: GracePeriod,
 
     #[cfg(test)]
@@ -78,16 +66,16 @@ impl CostModelWatcher {
     async fn cost_models_watcher(
         pgpool: PgPool,
         mut pglistener: PgListener,
-        cost_models: CostModelMap,
-        global_model: GlobalModel,
+        deployment_prices: DeploymentPrices,
+        global_price: GlobalPrice,
         cancel_token: tokio_util::sync::CancellationToken,
         grace_period: GracePeriod,
         #[cfg(test)] sender: mpsc::Sender<()>,
     ) {
         let cost_model_watcher = CostModelWatcher {
             pgpool,
-            global_model,
-            cost_models,
+            global_price,
+            deployment_prices,
             updated_at: grace_period,
             #[cfg(test)]
             sender,
@@ -113,11 +101,9 @@ impl CostModelWatcher {
             serde_json::from_str(payload);
 
         match cost_model_notification {
-            Ok(CostModelNotification::Insert {
-                deployment,
-                model,
-                variables,
-            }) => self.handle_insert(deployment, model, variables),
+            Ok(CostModelNotification::Insert { deployment, model }) => {
+                self.handle_insert(deployment, model)
+            }
             Ok(CostModelNotification::Delete { deployment }) => self.handle_delete(deployment),
             // UPDATE and TRUNCATE are not expected to happen. Reload the entire cost
             // model cache.
@@ -127,17 +113,27 @@ impl CostModelWatcher {
         self.sender.send(()).await.expect("Channel failed");
     }
 
-    fn handle_insert(&self, deployment: String, model: String, variables: String) {
-        let model = compile_cost_model(model, variables).unwrap();
+    fn handle_insert(&self, deployment: String, model: String) {
+        // The notification writes a model with no text as an empty string. Such a model sets
+        // no price of its own, so the deployment takes the global price.
+        let model = Some(model).filter(|model| !model.trim().is_empty());
 
         match deployment.as_str() {
             "global" => {
-                *self.global_model.write().unwrap() = Some(model);
+                *self.global_price.write().unwrap() =
+                    model.and_then(|model| price_of(&deployment, &model));
             }
             deployment_id => match DeploymentId::from_str(deployment_id) {
                 Ok(deployment_id) => {
-                    let mut cost_model_write = self.cost_models.write().unwrap();
-                    cost_model_write.insert(deployment_id, model);
+                    let mut prices = self.deployment_prices.write().unwrap();
+                    match model {
+                        Some(model) => {
+                            prices.insert(deployment_id, price_of(&deployment, &model));
+                        }
+                        None => {
+                            prices.remove(&deployment_id);
+                        }
+                    }
                 }
                 Err(_) => {
                     tracing::error!(
@@ -154,11 +150,14 @@ impl CostModelWatcher {
     fn handle_delete(&self, deployment: String) {
         match deployment.as_str() {
             "global" => {
-                *self.global_model.write().unwrap() = None;
+                *self.global_price.write().unwrap() = None;
             }
             deployment_id => match DeploymentId::from_str(deployment_id) {
                 Ok(deployment_id) => {
-                    self.cost_models.write().unwrap().remove(&deployment_id);
+                    self.deployment_prices
+                        .write()
+                        .unwrap()
+                        .remove(&deployment_id);
                 }
                 Err(_) => {
                     tracing::error!(
@@ -179,8 +178,8 @@ impl CostModelWatcher {
 
         MinimumValue::value_check_reload(
             &self.pgpool,
-            self.cost_models.clone(),
-            self.global_model.clone(),
+            self.deployment_prices.clone(),
+            self.global_price.clone(),
         )
         .await
         .expect("should be able to reload cost models");
@@ -199,10 +198,10 @@ impl Drop for MinimumValue {
 
 impl MinimumValue {
     pub async fn new(pgpool: PgPool, grace_period: Duration) -> Self {
-        let cost_model_map: CostModelMap = Default::default();
-        let global_model: GlobalModel = Default::default();
+        let deployment_prices: DeploymentPrices = Default::default();
+        let global_price: GlobalPrice = Default::default();
         let updated_at: GracePeriod = Arc::new(RwLock::new(Instant::now()));
-        Self::value_check_reload(&pgpool, cost_model_map.clone(), global_model.clone())
+        Self::value_check_reload(&pgpool, deployment_prices.clone(), global_price.clone())
             .await
             .expect("should be able to reload cost models");
 
@@ -222,16 +221,16 @@ impl MinimumValue {
         tokio::spawn(CostModelWatcher::cost_models_watcher(
             pgpool.clone(),
             pglistener,
-            cost_model_map.clone(),
-            global_model.clone(),
+            deployment_prices.clone(),
+            global_price.clone(),
             watcher_cancel_token.clone(),
             updated_at.clone(),
             #[cfg(test)]
             sender,
         ));
         Self {
-            global_model,
-            cost_model_map,
+            global_price,
+            deployment_prices,
             watcher_cancel_token,
             updated_at,
             grace_period,
@@ -245,40 +244,24 @@ impl MinimumValue {
         time_elapsed < self.grace_period
     }
 
-    fn expected_value(&self, agora_query: &AgoraQuery) -> anyhow::Result<u128> {
-        // get agora model for the deployment_id
-        let model = self.cost_model_map.read().unwrap();
-        let subgraph_model = model.get(&agora_query.deployment_id);
-        let global_model = self.global_model.read().unwrap();
-
-        let expected_value = match (subgraph_model, global_model.as_ref()) {
-            (Some(model), _) | (_, Some(model)) => {
-                match AgoraContext::new(&agora_query.query, &agora_query.variables) {
-                    Ok(context) => {
-                        ensure_query_is_bounded_for_pricing(&context)?;
-                        model
-                            .cost_with_context(&context)
-                            .map(|fee| fee.to_u128())
-                            .ok()
-                            .flatten()
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
+    /// The lowest value a receipt for a query on this deployment may carry, in GRT wei. Each
+    /// query costs the same, whatever it asks for.
+    fn expected_value(&self, deployment_id: &DeploymentId) -> u128 {
+        let price = match self.deployment_prices.read().unwrap().get(deployment_id) {
+            Some(price) => *price,
+            None => *self.global_price.read().unwrap(),
         };
-
-        Ok(expected_value.unwrap_or(MINIMAL_VALUE))
+        price.unwrap_or(MINIMAL_VALUE)
     }
 
     async fn value_check_reload(
         pgpool: &PgPool,
-        cost_model_map: CostModelMap,
-        global_model: GlobalModel,
+        deployment_prices: DeploymentPrices,
+        global_price: GlobalPrice,
     ) -> anyhow::Result<()> {
         let models = sqlx::query(
             r#"
-            SELECT deployment, model, variables
+            SELECT deployment, model
             FROM "CostModels"
             WHERE deployment != 'global'
             ORDER BY deployment ASC
@@ -286,30 +269,22 @@ impl MinimumValue {
         )
         .fetch_all(pgpool)
         .await?;
-        let models = models
+        let prices = models
             .into_iter()
             .flat_map(|record| {
                 let deployment: String = record.try_get("deployment").ok()?;
                 let model: Option<String> = record.try_get("model").ok()?;
-                let variables: Option<String> = record.try_get("variables").ok()?;
                 let deployment_id = DeploymentId::from_str(&deployment).ok()?;
-                let model = compile_cost_model(model?, variables.unwrap_or_default()).ok()?;
-                Some((deployment_id, model))
+                Some((deployment_id, price_of(&deployment, &model?)))
             })
             .collect::<HashMap<_, _>>();
 
-        *cost_model_map.write().unwrap() = models;
+        *deployment_prices.write().unwrap() = prices;
 
-        *global_model.write().unwrap() =
-            cost_model::global_cost_model(pgpool)
-                .await?
-                .and_then(|model| {
-                    compile_cost_model(
-                        model.model.unwrap_or_default(),
-                        model.variables.map(|v| v.to_string()).unwrap_or_default(),
-                    )
-                    .ok()
-                });
+        *global_price.write().unwrap() = cost_model::global_cost_model(pgpool)
+            .await?
+            .and_then(|global| global.model)
+            .and_then(|model| price_of("global", &model));
 
         Ok(())
     }
@@ -318,9 +293,9 @@ impl MinimumValue {
 #[async_trait::async_trait]
 impl Check<TapReceipt> for MinimumValue {
     async fn check(&self, ctx: &Context, receipt: &CheckingReceipt) -> CheckResult {
-        let agora_query = ctx
-            .get()
-            .ok_or(CheckError::Failed(anyhow!("Could not find agora query")))?;
+        let QueriedDeployment(deployment_id) = ctx.get().ok_or(CheckError::Failed(anyhow!(
+            "Could not find the queried deployment"
+        )))?;
         // get value
         let value = receipt.signed_receipt().value();
 
@@ -328,9 +303,7 @@ impl Check<TapReceipt> for MinimumValue {
             return Ok(());
         }
 
-        let expected_value = self
-            .expected_value(agora_query)
-            .map_err(CheckError::Failed)?;
+        let expected_value = self.expected_value(deployment_id);
 
         let should_accept = value >= expected_value;
 
@@ -352,170 +325,35 @@ impl Check<TapReceipt> for MinimumValue {
     }
 }
 
-/// Refuses a query whose fragments spread each other in a loop, or that holds more than
-/// [`MAX_PRICED_QUERY_SELECTIONS`] selections or nests more than [`MAX_PRICED_QUERY_DEPTH`]
-/// levels deep once its fragments are expanded.
-///
-/// The cost model follows every fragment spread with no limit, on the request's own thread. A
-/// loop or a deep chain overflows the stack and aborts the whole service, and a fragment spread
-/// many times keeps it busy for seconds or minutes.
-fn ensure_query_is_bounded_for_pricing(context: &AgoraContext) -> anyhow::Result<()> {
-    let fragments = &context.fragments;
-    // The cost model uses the first fragment with a given name, so this does too.
-    let mut by_name = HashMap::new();
-    for (index, fragment) in fragments.iter().enumerate() {
-        by_name.entry(fragment.name).or_insert(index);
-    }
-    let shapes: Vec<Shape> = fragments
-        .iter()
-        .map(|fragment| Shape::of(&fragment.selection_set, &by_name))
-        .collect();
+/// The price a cost model sets for each query, in GRT wei, or `None` if it sets none. It reads
+/// the model as gateways do: only `default => x;` counts, with `x` in GRT paid once per query.
+fn flat_price(model: &str) -> Option<u128> {
+    let (_, rest) = model.split_once("default")?;
+    let (_, rest) = rest.split_once("=>")?;
+    let (grt, _) = rest.split_once(';')?;
+    let grt = BigDecimal::from_str(grt.trim()).ok()?;
+    (grt * BigDecimal::from(1_000_000_000_000_000_000_u64))
+        .with_scale(0)
+        .to_u128()
+}
 
-    // Expand a fragment once every fragment it spreads is expanded, starting from those that
-    // spread none, so a long chain never recurses. A fragment left unexpanded spreads itself,
-    // directly or through others.
-    let mut spread_by = vec![Vec::new(); fragments.len()];
-    for (fragment, shape) in shapes.iter().enumerate() {
-        for &(target, _) in &shape.spreads {
-            spread_by[target].push(fragment);
-        }
-    }
-    let mut unexpanded_targets: Vec<usize> =
-        shapes.iter().map(|shape| shape.spreads.len()).collect();
-    let mut ready: Vec<usize> = (0..fragments.len())
-        .filter(|&fragment| unexpanded_targets[fragment] == 0)
-        .collect();
-    let mut expanded = vec![Expanded::default(); fragments.len()];
-    let mut expanded_count = 0;
-    while let Some(fragment) = ready.pop() {
-        expanded[fragment] = shapes[fragment].expand(&expanded);
-        expanded_count += 1;
-        for &parent in &spread_by[fragment] {
-            unexpanded_targets[parent] -= 1;
-            if unexpanded_targets[parent] == 0 {
-                ready.push(parent);
-            }
-        }
-    }
-    if expanded_count < fragments.len() {
-        bail!("The query's fragments spread each other in a loop");
-    }
-
-    let mut query = Expanded::default();
-    for operation in &context.operations {
-        let selection_set = match operation {
-            q::OperationDefinition::SelectionSet(selection_set) => selection_set,
-            q::OperationDefinition::Query(query) => &query.selection_set,
-            q::OperationDefinition::Mutation(mutation) => &mutation.selection_set,
-            q::OperationDefinition::Subscription(subscription) => &subscription.selection_set,
-        };
-        let operation = Shape::of(selection_set, &by_name).expand(&expanded);
-        query.selections = query.selections.saturating_add(operation.selections);
-        query.depth = query.depth.max(operation.depth);
-    }
-    if query.depth > MAX_PRICED_QUERY_DEPTH {
-        bail!("The query nests over {MAX_PRICED_QUERY_DEPTH} levels deep, counting its fragments");
-    }
-    if query.selections > MAX_PRICED_QUERY_SELECTIONS {
-        bail!(
-            "The query holds over {MAX_PRICED_QUERY_SELECTIONS} selections, counting its fragments"
+/// [`flat_price`], with a warning when a deployment's model sets no price.
+fn price_of(deployment: &str, model: &str) -> Option<u128> {
+    let price = flat_price(model);
+    if price.is_none() {
+        tracing::warn!(
+            deployment,
+            "Cost model is not of the form `default => x;`, so it sets no minimum query fee"
         );
     }
-    Ok(())
-}
-
-/// What a selection set holds before the fragments it spreads are expanded.
-struct Shape {
-    /// The fragments it spreads, once per spread, each with the level the spread sits at.
-    spreads: Vec<(usize, usize)>,
-    /// How many selections it holds itself, its spreads included.
-    selections: usize,
-    /// How many levels its own selections nest.
-    depth: usize,
-}
-
-/// What a selection set amounts to once every fragment it spreads is expanded.
-#[derive(Clone, Copy, Default)]
-struct Expanded {
-    selections: usize,
-    depth: usize,
-}
-
-impl Shape {
-    fn of<'q>(
-        selection_set: &q::SelectionSet<'q, &'q str>,
-        by_name: &HashMap<&'q str, usize>,
-    ) -> Self {
-        let mut shape = Shape {
-            spreads: Vec::new(),
-            selections: 0,
-            depth: 0,
-        };
-        shape.add(selection_set, by_name, 1);
-        shape
-    }
-
-    /// Adds the selections of a set that sits `level` levels deep. The query parser refuses
-    /// nesting deeper than 50 levels, so this recursion stays shallow.
-    fn add<'q>(
-        &mut self,
-        selection_set: &q::SelectionSet<'q, &'q str>,
-        by_name: &HashMap<&'q str, usize>,
-        level: usize,
-    ) {
-        for selection in &selection_set.items {
-            self.selections += 1;
-            self.depth = self.depth.max(level);
-            match selection {
-                q::Selection::Field(field) => self.add(&field.selection_set, by_name, level + 1),
-                q::Selection::InlineFragment(inline) => {
-                    self.add(&inline.selection_set, by_name, level + 1)
-                }
-                // A spread of a fragment the query never defines leads nowhere, so it is left out.
-                q::Selection::FragmentSpread(spread) => {
-                    if let Some(&target) = by_name.get(spread.fragment_name) {
-                        self.spreads.push((target, level));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Expands the spreads, given every fragment they name already expanded.
-    fn expand(&self, expanded: &[Expanded]) -> Expanded {
-        let mut result = Expanded {
-            selections: self.selections,
-            depth: self.depth,
-        };
-        for &(target, level) in &self.spreads {
-            result.selections = result
-                .selections
-                .saturating_add(expanded[target].selections);
-            result.depth = result
-                .depth
-                .max(level.saturating_add(expanded[target].depth));
-        }
-        result
-    }
-}
-
-fn compile_cost_model(model: String, variables: String) -> anyhow::Result<CostModel> {
-    if model.len() > (1 << 16) {
-        return Err(anyhow!("CostModelTooLarge"));
-    }
-    let model = CostModel::compile(&model, &variables)?;
-    Ok(model)
+    price
 }
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "tg_op")]
 enum CostModelNotification {
     #[serde(rename = "INSERT")]
-    Insert {
-        deployment: String,
-        model: String,
-        variables: String,
-    },
+    Insert { deployment: String, model: String },
     #[serde(rename = "DELETE")]
     Delete { deployment: String },
 }
@@ -532,10 +370,15 @@ mod tests {
     use tokio::{sync::mpsc, time::sleep};
     use tokio_util::sync::CancellationToken;
 
-    use super::{compile_cost_model, AgoraQuery, MinimumValue};
+    use std::collections::HashMap;
+
+    use sqlx::PgPool;
+    use thegraph_core::DeploymentId;
+
+    use super::{flat_price, CostModelWatcher, MinimumValue};
     use crate::{
         database::cost_model::test::{self, add_cost_models, global_cost_model, to_db_models},
-        tap::{CheckingReceipt, TapReceipt},
+        tap::{CheckingReceipt, QueriedDeployment, TapReceipt},
     };
 
     #[tokio::test]
@@ -543,7 +386,7 @@ mod tests {
         let test_db = test_assets::setup_shared_test_db().await;
         let pgpool = test_db.pool;
         let check = MinimumValue::new(pgpool, Duration::from_secs(0)).await;
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -556,10 +399,10 @@ mod tests {
         add_cost_models(&pgpool, to_db_models(test_models.clone())).await;
 
         let check = MinimumValue::new(pgpool, Duration::from_secs(0)).await;
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 2);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 2);
 
         // no global model
-        assert!(check.global_model.read().unwrap().is_none());
+        assert!(check.global_price.read().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -567,7 +410,7 @@ mod tests {
         let test_db = test_assets::setup_shared_test_db().await;
         let pgpool = test_db.pool;
         let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 0);
 
         // insert 2 cost models for different deployment_id
         let test_models = test::test_data();
@@ -576,7 +419,7 @@ mod tests {
         flush_messages(&mut check.msg_receiver).await;
 
         assert_eq!(
-            check.cost_model_map.read().unwrap().len(),
+            check.deployment_prices.read().unwrap().len(),
             test_models.len()
         );
     }
@@ -590,7 +433,7 @@ mod tests {
         add_cost_models(&pgpool, to_db_models(test_models.clone())).await;
 
         let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 2);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 2);
 
         // remove
         sqlx::query(r#"DELETE FROM "CostModels""#)
@@ -600,7 +443,7 @@ mod tests {
 
         check.msg_receiver.recv().await.expect("Channel failed");
 
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -611,7 +454,7 @@ mod tests {
         add_cost_models(&pgpool, vec![global_model.clone()]).await;
 
         let check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
-        assert!(check.global_model.read().unwrap().is_some());
+        assert!(check.global_price.read().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -625,7 +468,7 @@ mod tests {
 
         check.msg_receiver.recv().await.expect("Channel failed");
 
-        assert!(check.global_model.read().unwrap().is_some());
+        assert!(check.global_price.read().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -636,7 +479,7 @@ mod tests {
         add_cost_models(&pgpool, vec![global_model.clone()]).await;
 
         let mut check = MinimumValue::new(pgpool.clone(), Duration::from_secs(0)).await;
-        assert!(check.global_model.read().unwrap().is_some());
+        assert!(check.global_price.read().unwrap().is_some());
 
         sqlx::query(r#"DELETE FROM "CostModels""#)
             .execute(&pgpool)
@@ -645,7 +488,7 @@ mod tests {
 
         check.msg_receiver.recv().await.expect("Channel failed");
 
-        assert_eq!(check.cost_model_map.read().unwrap().len(), 0);
+        assert_eq!(check.deployment_prices.read().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -663,11 +506,7 @@ mod tests {
 
         let deployment_id = test_models[0].deployment;
         let mut ctx = Context::new();
-        ctx.insert(AgoraQuery {
-            deployment_id,
-            query: "query { a(skip: 10), b(bob: 5) }".into(),
-            variables: "".into(),
-        });
+        ctx.insert(QueriedDeployment(deployment_id));
 
         let signed_receipt = create_signed_receipt_v2().value(0).call().await;
         let receipt = CheckingReceipt::new(TapReceipt(signed_receipt));
@@ -686,12 +525,9 @@ mod tests {
 
         let deployment_id = test_models[1].deployment;
         let mut ctx = Context::new();
-        ctx.insert(AgoraQuery {
-            deployment_id,
-            query: "query { a(skip: 10), b(bob: 5) }".into(),
-            variables: "".into(),
-        });
-        let minimal_value = 500000000000000;
+        ctx.insert(QueriedDeployment(deployment_id));
+        // The model is `default => 0.00025;`, which every query pays once.
+        let minimal_value = 250000000000000;
 
         let signed_receipt = create_signed_receipt_v2()
             .value(minimal_value - 1)
@@ -747,13 +583,10 @@ mod tests {
 
         let deployment_id = test_models[0].deployment;
         let mut ctx = Context::new();
-        ctx.insert(AgoraQuery {
-            deployment_id,
-            query: "query { a(skip: 10), b(bob: 5) }".into(),
-            variables: "".into(),
-        });
+        ctx.insert(QueriedDeployment(deployment_id));
 
-        let minimal_global_value = 20000000000000;
+        // The global model is `default => 0.00001;`.
+        let minimal_global_value = 10000000000000;
 
         let signed_receipt = create_signed_receipt_v2()
             .value(minimal_global_value - 1)
@@ -788,17 +621,21 @@ mod tests {
             .expect("should accept more than global");
     }
 
-    /// Prices `a { b }` with its own rule, so the cost model follows fragments inside fields too.
-    const NESTED_MODEL: &str = "query { a { b } } => 0.001; default => 0.0001;";
+    const DEPLOYMENT_A: DeploymentId = DeploymentId::ZERO;
 
-    /// A check that prices every query with a global model, built without a database.
-    fn check_with_global_model(model: &str) -> MinimumValue {
+    fn deployment(byte: u8) -> DeploymentId {
+        DeploymentId::new([byte; 32].into())
+    }
+
+    /// A check with the given prices, built without a database.
+    fn check_with_prices(
+        deployment_prices: HashMap<DeploymentId, Option<u128>>,
+        global_price: Option<u128>,
+    ) -> MinimumValue {
         let (_, msg_receiver) = mpsc::channel(1);
         MinimumValue {
-            cost_model_map: Default::default(),
-            global_model: Arc::new(RwLock::new(Some(
-                compile_cost_model(model.to_string(), String::new()).unwrap(),
-            ))),
+            deployment_prices: Arc::new(RwLock::new(deployment_prices)),
+            global_price: Arc::new(RwLock::new(global_price)),
             watcher_cancel_token: CancellationToken::new(),
             updated_at: Arc::new(RwLock::new(Instant::now())),
             grace_period: Duration::ZERO,
@@ -806,110 +643,78 @@ mod tests {
         }
     }
 
-    fn expected_value_of(check: &MinimumValue, query: &str) -> anyhow::Result<u128> {
-        check.expected_value(&AgoraQuery {
-            deployment_id: test::test_data()[1].deployment,
-            query: query.to_string(),
-            variables: String::new(),
-        })
-    }
-
-    /// A query that spreads fragment F0, where each fragment spreads the next one `copies` times
-    /// and the last one selects a field.
-    fn fragment_tree(length: usize, copies: usize) -> String {
-        let mut query = String::from("query { ...F0 }");
-        for i in 0..length {
-            let spreads = format!(" ...F{}", i + 1).repeat(copies);
-            query.push_str(&format!(" fragment F{i} on Query {{{spreads} }}"));
+    #[test]
+    fn reads_the_price_from_a_default_model_as_gateways_do() {
+        let tests = [
+            ("default => 0;", Some(0)),
+            ("default => 1;", Some(1_000_000_000_000_000_000)),
+            ("default => 0.00001;", Some(10_000_000_000_000)),
+            ("  default  =>  0.004100  ; ", Some(4_100_000_000_000_000)),
+            ("default => 0.0014779;", Some(1_477_900_000_000_000)),
+            ("query { a } => 1;", None),
+            ("default => $DAI * 2;", None),
+            ("", None),
+        ];
+        for (model, expected) in tests {
+            assert_eq!(flat_price(model), expected, "{model}");
         }
-        query + &format!(" fragment F{length} on Query {{ a }}")
     }
 
-    /// A query that spreads fragment F0, where each fragment spreads the next one inside `wrap`
-    /// inline fragments and the last one selects a field.
-    fn wrapped_fragment_chain(length: usize, wrap: usize) -> String {
-        let mut query = String::from("query { ...F0 }");
-        for i in 0..length {
-            let open = "... on Query { ".repeat(wrap);
-            let close = "}".repeat(wrap);
-            query.push_str(&format!(
-                " fragment F{i} on Query {{ {open}...F{} {close} }}",
-                i + 1
-            ));
-        }
-        query + &format!(" fragment F{length} on Query {{ a }}")
-    }
+    #[tokio::test]
+    async fn a_query_pays_its_deployment_price_or_else_the_global_price() {
+        let priced = deployment(1);
+        let unpriced = deployment(2);
+        let check = check_with_prices(
+            HashMap::from([(priced, Some(250)), (unpriced, None)]),
+            Some(100),
+        );
 
-    #[test]
-    fn a_fragment_that_spreads_itself_is_refused() {
-        let check = check_with_global_model(NESTED_MODEL);
-        let query = "query { ...F } fragment F on Query { ...F }";
-        let error = expected_value_of(&check, query).unwrap_err();
-        assert!(error.to_string().contains("loop"), "{error}");
-    }
+        assert_eq!(check.expected_value(&priced), 250);
+        // Its own model sets no price, so the global price does not apply either, as on /cost.
+        assert_eq!(check.expected_value(&unpriced), 1);
+        assert_eq!(check.expected_value(&DEPLOYMENT_A), 100);
 
-    #[test]
-    fn a_fragment_loop_inside_a_field_is_refused() {
-        let check = check_with_global_model(NESTED_MODEL);
-        let query = "query { a { ...F } } fragment F on A { ...G } fragment G on A { ...F }";
-        let error = expected_value_of(&check, query).unwrap_err();
-        assert!(error.to_string().contains("loop"), "{error}");
-    }
-
-    #[test]
-    fn fragments_nested_past_the_depth_limit_are_refused() {
-        let check = check_with_global_model(NESTED_MODEL);
-        // Each fragment spreads the next one 9 inline fragments deep, so it adds 10 levels.
-        expected_value_of(&check, &wrapped_fragment_chain(99, 9)).expect("992 levels are allowed");
-        let error = expected_value_of(&check, &wrapped_fragment_chain(100, 9)).unwrap_err();
-        assert!(error.to_string().contains("levels deep"), "{error}");
-    }
-
-    #[test]
-    fn fragments_that_multiply_past_the_selection_limit_are_refused() {
-        let check = check_with_global_model(NESTED_MODEL);
-        // Each fragment spreads the next one twice, so 17 levels expand to over 200,000 spreads.
-        let error = expected_value_of(&check, &fragment_tree(17, 2)).unwrap_err();
-        assert!(error.to_string().contains("selections"), "{error}");
-    }
-
-    #[test]
-    fn a_wide_fragment_spread_past_the_selection_limit_is_refused() {
-        let check = check_with_global_model(NESTED_MODEL);
-        let spread_times = |times: usize| {
-            let fields = " c".repeat(1000);
-            format!(
-                "query {{{} }} fragment F on Query {{{fields} }}",
-                " ...F".repeat(times)
-            )
+        let mut ctx = Context::new();
+        ctx.insert(QueriedDeployment(priced));
+        let receipt = |value| async move {
+            CheckingReceipt::new(TapReceipt(
+                create_signed_receipt_v2().value(value).call().await,
+            ))
         };
-        // Each spread counts once, plus the 1,000 fields it brings in.
-        expected_value_of(&check, &spread_times(99)).expect("99,099 selections are allowed");
-        let error = expected_value_of(&check, &spread_times(100)).unwrap_err();
-        assert!(error.to_string().contains("selections"), "{error}");
+        assert!(check.check(&ctx, &receipt(249).await).await.is_err());
+        assert!(check.check(&ctx, &receipt(250).await).await.is_ok());
     }
 
-    #[test]
-    fn a_query_past_the_selection_limit_is_refused_without_fragments() {
-        let check = check_with_global_model(NESTED_MODEL);
-        let query = format!("query {{{} }}", " a".repeat(100_001));
-        let error = expected_value_of(&check, &query).unwrap_err();
-        assert!(error.to_string().contains("selections"), "{error}");
-    }
+    #[tokio::test]
+    async fn a_model_of_another_form_sets_no_price() {
+        let check = check_with_prices(HashMap::new(), None);
+        let (sender, _receiver) = mpsc::channel(1);
+        let watcher = CostModelWatcher {
+            pgpool: PgPool::connect_lazy("postgres://unused").unwrap(),
+            deployment_prices: check.deployment_prices.clone(),
+            global_price: check.global_price.clone(),
+            updated_at: check.updated_at.clone(),
+            sender,
+        };
+        let deployment_id = deployment(3);
 
-    #[test]
-    fn a_query_with_fragments_is_priced_like_the_same_query_without_them() {
-        let check = check_with_global_model(NESTED_MODEL);
-        let with_fragments =
-            "query { ...F } fragment F on Query { a { ...G } } fragment G on A { b }";
-        let nested_rule_price = 1_000_000_000_000_000;
-        assert_eq!(
-            expected_value_of(&check, with_fragments).unwrap(),
-            nested_rule_price
+        watcher.handle_insert(
+            format!("{deployment_id:#x}"),
+            "query { a { b } } => 0.001;".to_string(),
         );
         assert_eq!(
-            expected_value_of(&check, "query { a { b } }").unwrap(),
-            nested_rule_price
+            check.deployment_prices.read().unwrap().get(&deployment_id),
+            Some(&None)
         );
+
+        watcher.handle_insert("global".to_string(), "default => 0.00001;".to_string());
+        assert_eq!(
+            *check.global_price.read().unwrap(),
+            Some(10_000_000_000_000)
+        );
+
+        // A model with no text leaves the deployment to the global price.
+        watcher.handle_insert(format!("{deployment_id:#x}"), String::new());
+        assert_eq!(check.expected_value(&deployment_id), 10_000_000_000_000);
     }
 }

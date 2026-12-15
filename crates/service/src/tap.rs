@@ -34,7 +34,7 @@
 //! 6. [`ReceiptMaxValueCheck`](checks::receipt_max_val_check::ReceiptMaxValueCheck) -
 //!    Caps maximum receipt value to prevent abuse
 //! 7. [`MinimumValue`](checks::value_check::MinimumValue) -
-//!    Ensures receipt meets minimum cost model requirements
+//!    Ensures the receipt pays at least the query price the indexer's cost model sets
 //! 8. [`ServiceProviderCheck`](checks::service_provider::ServiceProviderCheck) -
 //!    Verifies the service provider matches the indexer
 //! 9. [`PayerCheck`](checks::payer_check::PayerCheck) -
@@ -55,7 +55,10 @@ use indexer_allocation::Allocation;
 use indexer_monitor::EscrowAccounts;
 use receipt_store::{DatabaseReceipt, InnerContext};
 use sqlx::PgPool;
-use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
+use thegraph_core::{
+    alloy::{primitives::Address, sol_types::Eip712Domain},
+    DeploymentId,
+};
 use tokio::sync::{
     mpsc::{self, Sender},
     watch::Receiver,
@@ -77,11 +80,13 @@ mod checks;
 mod receipt_store;
 
 pub use ::indexer_receipt::TapReceipt;
-pub use checks::value_check::AgoraQuery;
 
 use self::checks::service_provider::ServiceProviderCheck;
 
 pub type CheckingReceipt = ReceiptWithState<Checking, TapReceipt>;
+
+/// The deployment a paid query was sent to, which the receipt checks compare against.
+pub struct QueriedDeployment(pub DeploymentId);
 
 /// Configuration for TAP receipt checks.
 pub struct TapChecksConfig {
