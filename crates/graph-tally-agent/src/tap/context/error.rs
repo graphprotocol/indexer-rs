@@ -33,6 +33,10 @@ pub enum AdapterError {
         error: String,
     },
 
+    /// The RAV was not stored, because indexer-agent has already settled the one it would replace
+    #[error("Not replacing a RAV that indexer-agent has already settled")]
+    FinalRavSettled,
+
     /// Database error while reading receipt
     #[error("Error in while reading Ravs: {error}")]
     RavRead {

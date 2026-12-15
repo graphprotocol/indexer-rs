@@ -207,7 +207,9 @@ impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Ho
     ) -> Result<(), Self::AdapterError> {
         let signature_bytes: Vec<u8> = rav.signature.as_bytes().to_vec();
 
-        let _fut = sqlx::query(
+        // A RAV that grows is no longer fully collected, so its collection stamp goes. A RAV that
+        // indexer-agent has marked final is never replaced, since it would not collect the rest.
+        let result = sqlx::query(
             r#"
                 INSERT INTO tap_horizon_ravs (
                     payer,
@@ -228,7 +230,9 @@ impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Ho
                     timestamp_ns = $7,
                     value_aggregate = $8,
                     updated_at = $9,
-                    metadata = $4
+                    metadata = $4,
+                    redeemed_at = NULL
+                WHERE NOT tap_horizon_ravs.final
             "#,
         )
         .bind(rav.message.payer.encode_hex())
@@ -245,6 +249,9 @@ impl RavStore<graph_tally_graph::ReceiptAggregateVoucher> for TapAgentContext<Ho
         .map_err(|e| AdapterError::RavStore {
             error: e.to_string(),
         })?;
+        if result.rows_affected() == 0 {
+            return Err(AdapterError::FinalRavSettled);
+        }
         Ok(())
     }
 }
@@ -348,5 +355,44 @@ mod test {
         // Check that the last rav is the last one we inserted
         let last_rav = context.last_rav().await.unwrap();
         assert_eq!(TestableRav::<T>(new_rav), TestableRav(last_rav.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn update_refuses_to_replace_a_final_rav() {
+        let context = horizon_adapter_with_testcontainers().await;
+        let settled = Horizon::create_rav(ALLOCATION_ID_0, SIGNER.0.clone(), 1, 10);
+        context.update_last_rav(settled).await.unwrap();
+        sqlx::query("UPDATE tap_horizon_ravs SET last = true, final = true, redeemed_at = NOW()")
+            .execute(&context.pgpool)
+            .await
+            .unwrap();
+
+        let bigger = Horizon::create_rav(ALLOCATION_ID_0, SIGNER.0.clone(), 2, 15);
+        let result = context.update_last_rav(bigger).await;
+
+        assert!(result.is_err(), "a final RAV must not be replaced");
+        let last_rav = context.last_rav().await.unwrap().unwrap();
+        assert_eq!(last_rav.message.valueAggregate, 10);
+    }
+
+    #[tokio::test]
+    async fn update_clears_redeemed_at_when_a_collected_rav_grows() {
+        let context = horizon_adapter_with_testcontainers().await;
+        let collected = Horizon::create_rav(ALLOCATION_ID_0, SIGNER.0.clone(), 1, 10);
+        context.update_last_rav(collected).await.unwrap();
+        sqlx::query("UPDATE tap_horizon_ravs SET last = true, redeemed_at = NOW()")
+            .execute(&context.pgpool)
+            .await
+            .unwrap();
+
+        let bigger = Horizon::create_rav(ALLOCATION_ID_0, SIGNER.0.clone(), 2, 15);
+        context.update_last_rav(bigger).await.unwrap();
+
+        let redeemed: bool =
+            sqlx::query_scalar("SELECT redeemed_at IS NOT NULL FROM tap_horizon_ravs")
+                .fetch_one(&context.pgpool)
+                .await
+                .unwrap();
+        assert!(!redeemed, "a RAV that grew is no longer fully collected");
     }
 }

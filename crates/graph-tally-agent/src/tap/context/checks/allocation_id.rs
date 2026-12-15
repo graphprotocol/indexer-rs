@@ -18,8 +18,8 @@ use crate::tap::{CheckingReceipt, TapReceipt};
 pub struct AllocationId {
     allocation_id: Address,
     collection_id: CollectionId,
-    /// Set by [crate::agent::sender_allocation::SenderAllocation] when it closes the allocation
-    /// and finds its final RAV already settled by indexer-agent.
+    /// Set by [crate::agent::sender_allocation::SenderAllocation] when it finds the final RAV
+    /// settled by indexer-agent, either as it closes the allocation or when storing a RAV fails.
     final_rav_settled: Arc<AtomicBool>,
 }
 

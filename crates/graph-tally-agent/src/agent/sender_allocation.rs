@@ -42,7 +42,7 @@ use crate::{
     tap::{
         context::{
             checks::{AllocationId, Signature},
-            Horizon, NetworkVersion, TapAgentContext,
+            AdapterError, Horizon, NetworkVersion, TapAgentContext,
         },
         signers_trimmed, TapReceipt,
     },
@@ -115,6 +115,10 @@ pub enum RavError {
     /// All receipts are invalid
     #[error("All receipts are invalid")]
     AllReceiptsInvalid,
+
+    /// indexer-agent settled the final RAV while a bigger one was being made
+    #[error("The final RAV was settled before the new RAV could be stored")]
+    FinalRavSettled,
 
     /// Other kind of error
     #[error(transparent)]
@@ -355,10 +359,11 @@ where
         // Request a RAV and mark the allocation as final.
         while state.unaggregated_fees.value > 0 {
             if let Err(err) = state.request_rav().await {
-                // Those receipts are already recorded as invalid, so carry on without waiting.
+                // The receipts are already recorded as invalid, or the check now rejects them, so
+                // carry on without waiting.
                 if matches!(
                     err.downcast_ref::<RavError>(),
-                    Some(RavError::AllReceiptsInvalid)
+                    Some(RavError::AllReceiptsInvalid | RavError::FinalRavSettled)
                 ) {
                     continue;
                 }
@@ -724,9 +729,15 @@ where
 
                     // Adapter errors are local software errors. Shouldn't be a problem with the sender.
                     Err(graph_tally_core::Error::AdapterError { source_error: e }) => {
-                        return Err(
-                            anyhow::anyhow!("TAP Adapter error while storing RAV: {:?}", e).into(),
+                        if let Some(AdapterError::FinalRavSettled) = e.downcast_ref() {
+                            self.final_rav_settled.store(true, Ordering::Release);
+                            return Err(RavError::FinalRavSettled);
+                        }
+                        return Err(anyhow::anyhow!(
+                            "TAP Adapter error while storing RAV: {:?}",
+                            e
                         )
+                        .into());
                     }
 
                     // The 3 errors below signal an invalid RAV, which should be about problems with the
@@ -1596,6 +1607,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(invalid, 0);
+    }
+
+    #[tokio::test]
+    async fn test_rav_request_rejects_receipts_when_final_rav_settles_meanwhile() {
+        let test_db = test_assets::setup_shared_test_db().await;
+
+        let collected_rav = create_rav_v2(
+            *CollectionId::from(ALLOCATION_ID_0),
+            SIGNER.0.clone(),
+            1,
+            10,
+        );
+        store_rav_v2_with_options()
+            .pgpool(&test_db.pool)
+            .signed_rav(collected_rav)
+            .sender(SENDER.1)
+            .last(true)
+            .final_rav(false)
+            .call()
+            .await
+            .unwrap();
+        for i in 0..5 {
+            let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i + 2, 1);
+            let signed = receipt.signed_receipt().0.clone();
+            store_receipt(&test_db.pool, &signed).await.unwrap();
+        }
+        let mut state = build_state(test_db.pool.clone()).await;
+
+        // indexer-agent marks the RAV final after the close-time lookup found it was not.
+        sqlx::query("UPDATE tap_horizon_ravs SET final = true, redeemed_at = NOW()")
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+        assert!(
+            state.request_rav().await.is_err(),
+            "the final RAV must not be replaced"
+        );
+        assert!(
+            state.request_rav().await.is_err(),
+            "the leftover receipts must be rejected"
+        );
+
+        let value: String =
+            sqlx::query_scalar("SELECT value_aggregate::TEXT FROM tap_horizon_ravs")
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(value, "10");
+        let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts_invalid")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(invalid, 5);
     }
 
     #[tokio::test]
