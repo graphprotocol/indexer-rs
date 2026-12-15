@@ -116,8 +116,9 @@ pub enum RavError {
     #[error("All receipts are invalid")]
     AllReceiptsInvalid,
 
-    /// indexer-agent settled the final RAV while a bigger one was being made
-    #[error("The final RAV was settled before the new RAV could be stored")]
+    /// indexer-agent has settled the final RAV, so no new RAV is stored and leftover receipts are
+    /// dropped
+    #[error("The final RAV is already settled, so no more receipts can be collected")]
     FinalRavSettled,
 
     /// Other kind of error
@@ -337,7 +338,7 @@ where
             }
         }
         // After a restart, receipts can be left on an allocation whose final RAV indexer-agent has
-        // already settled for good. Reject them rather than overwrite that RAV with a bigger one.
+        // already settled for good. Drop them rather than overwrite that RAV with a bigger one.
         if state.unaggregated_fees.value > 0 {
             loop {
                 match state.final_rav_settled().await {
@@ -359,7 +360,7 @@ where
         // Request a RAV and mark the allocation as final.
         while state.unaggregated_fees.value > 0 {
             if let Err(err) = state.request_rav().await {
-                // The receipts are already recorded as invalid, or the check now rejects them, so
+                // The receipts were recorded as invalid or dropped, or the next pass drops them, so
                 // carry on without waiting.
                 if matches!(
                     err.downcast_ref::<RavError>(),
@@ -575,7 +576,7 @@ where
                 Ok(())
             }
             Err(e) => {
-                if let RavError::AllReceiptsInvalid = e {
+                if matches!(e, RavError::AllReceiptsInvalid | RavError::FinalRavSettled) {
                     self.unaggregated_fees = self.calculate_unaggregated_fee().await?;
                 }
                 RAVS_FAILED_BY_VERSION
@@ -614,12 +615,18 @@ where
         ) {
             // All receipts are invalid
             (Err(AggregationError::NoValidReceiptsForRavRequest), true, false) => {
-                tracing::warn!(
-                    invalid_count = invalid_receipts.len(),
-                    allocation_id = %self.allocation_id,
-                    sender = %self.sender,
-                    "Found invalid receipts",
-                );
+                // Once indexer-agent has settled the final RAV, the check rejects every receipt
+                // left on the allocation. The sender sent them in good faith, so they are dropped
+                // rather than recorded as invalid, which would count toward denying the sender.
+                let final_rav_settled = self.final_rav_settled.load(Ordering::Acquire);
+                if !final_rav_settled {
+                    tracing::warn!(
+                        invalid_count = invalid_receipts.len(),
+                        allocation_id = %self.allocation_id,
+                        sender = %self.sender,
+                        "Found invalid receipts",
+                    );
+                }
                 // Obtain min/max timestamps to define query
                 let min_timestamp = invalid_receipts
                     .iter()
@@ -636,11 +643,29 @@ where
                 // held open across that await.
                 let signers = signers_trimmed(self.escrow_accounts.clone(), self.sender).await?;
 
+                let pool = self.pgpool.clone();
+                let mut tx = pool.begin().await?;
+                if final_rav_settled {
+                    let dropped_value: u128 = invalid_receipts
+                        .iter()
+                        .map(|receipt| receipt.signed_receipt().value())
+                        .sum();
+                    self.delete_receipts_between(&signers, min_timestamp, max_timestamp, &mut tx)
+                        .await?;
+                    tx.commit().await?;
+                    tracing::warn!(
+                        dropped_count = invalid_receipts.len(),
+                        dropped_value,
+                        allocation_id = %self.allocation_id,
+                        sender = %self.sender,
+                        "Dropped receipts left after indexer-agent settled the final RAV, since they \
+                        can never be collected",
+                    );
+                    return Err(RavError::FinalRavSettled);
+                }
                 // Record the invalid receipts and delete them from the live table in one
                 // transaction, so a crash or delete failure can't leave them in both tables
                 // or delete them without a record.
-                let pool = self.pgpool.clone();
-                let mut tx = pool.begin().await?;
                 let fees = self
                     .store_invalid_receipts(invalid_receipts, &mut tx)
                     .await?;
@@ -1496,7 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_close_allocation_rejects_receipts_after_final_rav_settled() {
+    async fn test_close_allocation_drops_receipts_after_final_rav_settled() {
         let test_db = test_assets::setup_shared_test_db().await;
 
         // indexer-agent has collected this allocation's final RAV in full and marked it final.
@@ -1527,7 +1552,7 @@ mod tests {
             store_receipt(&test_db.pool, &signed).await.unwrap();
         }
 
-        let (sender_allocation, _receiver) = spawn_sender_allocation(test_db.pool.clone()).await;
+        let (sender_allocation, mut receiver) = spawn_sender_allocation(test_db.pool.clone()).await;
         sender_allocation.stop_and_wait(None, None).await.unwrap();
 
         let value: String =
@@ -1537,18 +1562,18 @@ mod tests {
                 .unwrap();
         assert_eq!(value, "10", "the collected RAV must not be overwritten");
 
-        let errors: Vec<String> =
-            sqlx::query_scalar("SELECT error_log FROM tap_horizon_receipts_invalid")
-                .fetch_all(&test_db.pool)
-                .await
-                .unwrap();
-        assert_eq!(errors.len(), LATE_RECEIPTS as usize);
-        assert!(
-            errors
-                .iter()
-                .all(|error| error.contains("already redeemed")),
-            "unexpected rejection reasons: {errors:?}"
-        );
+        // The sender sent these receipts in good faith, so they must not count toward denying it.
+        let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts_invalid")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(invalid, 0);
+        while let Ok(message) = receiver.try_recv() {
+            assert!(
+                !matches!(message, SenderAccountMessage::UpdateInvalidReceiptFees(..)),
+                "receipts left after the final RAV was settled were reported as invalid"
+            );
+        }
 
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts")
             .fetch_one(&test_db.pool)
@@ -1610,7 +1635,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rav_request_rejects_receipts_when_final_rav_settles_meanwhile() {
+    async fn test_rav_request_drops_receipts_when_final_rav_settles_meanwhile() {
         let test_db = test_assets::setup_shared_test_db().await;
 
         let collected_rav = create_rav_v2(
@@ -1647,7 +1672,7 @@ mod tests {
         );
         assert!(
             state.request_rav().await.is_err(),
-            "the leftover receipts must be rejected"
+            "the leftover receipts must not be aggregated"
         );
 
         let value: String =
@@ -1656,11 +1681,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(value, "10");
+        // The sender sent these receipts in good faith, so they must not count toward denying it.
         let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts_invalid")
             .fetch_one(&test_db.pool)
             .await
             .unwrap();
-        assert_eq!(invalid, 5);
+        assert_eq!(invalid, 0);
+        assert_eq!(state.invalid_receipts_fees.value, 0);
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tap_horizon_receipts")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(state.unaggregated_fees.value, 0);
     }
 
     #[tokio::test]
