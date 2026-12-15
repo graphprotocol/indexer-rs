@@ -82,43 +82,45 @@ static MIN_QUERY_FEE_GRT: LazyLock<Gauge> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// The minimum fee and how it last changed, in GRT wei.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// The minimum fee and the minimums it recently replaced, in GRT wei.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Minimum {
     /// `None` until the price of GRT has been read.
     current: Option<u128>,
-    /// The minimum before the last change, which receipts may still pay for a while.
-    previous: Option<u128>,
-    changed_at: Option<Instant>,
+    /// Each minimum replaced within the last [`MIN_QUERY_FEE_GRACE_PERIOD`], with when.
+    replaced: Vec<(u128, Instant)>,
 }
 
 impl Minimum {
-    fn changed_to(self, minimum: u128, now: Instant) -> Self {
+    fn changed_to(mut self, minimum: u128, now: Instant) -> Self {
         if self.current == Some(minimum) {
             return self;
         }
-        Self {
-            current: Some(minimum),
-            previous: self.current,
-            changed_at: Some(now),
-        }
+        self.replaced.retain(|(_, replaced_at)| {
+            now.duration_since(*replaced_at) < MIN_QUERY_FEE_GRACE_PERIOD
+        });
+        // Before the first minimum the service accepted any fee.
+        let replaced = self.current.unwrap_or(MINIMAL_VALUE);
+        self.replaced.push((replaced, now));
+        self.current = Some(minimum);
+        self
     }
 
     /// The lowest receipt value to accept at `now`. A gateway can take up to
-    /// [`MIN_QUERY_FEE_GRACE_PERIOD`] to see a change, so until then the lower of the previous
-    /// and current minimums applies, and a first minimum applies only after that.
+    /// [`MIN_QUERY_FEE_GRACE_PERIOD`] to see a change, so the lowest minimum in force at any
+    /// time in that period applies.
     fn lowest_accepted(&self, now: Instant) -> u128 {
         let Some(current) = self.current else {
             return MINIMAL_VALUE;
         };
-        let changed_recently = self
-            .changed_at
-            .is_some_and(|changed_at| now.duration_since(changed_at) < MIN_QUERY_FEE_GRACE_PERIOD);
-        let lowest = match self.previous {
-            _ if !changed_recently => current,
-            Some(previous) => current.min(previous),
-            None => MINIMAL_VALUE,
-        };
+        let lowest = self
+            .replaced
+            .iter()
+            .filter(|(_, replaced_at)| {
+                now.duration_since(*replaced_at) < MIN_QUERY_FEE_GRACE_PERIOD
+            })
+            .map(|(minimum, _)| *minimum)
+            .fold(current, u128::min);
         (lowest - lowest / TOLERANCE).max(MINIMAL_VALUE)
     }
 }
@@ -169,8 +171,7 @@ impl MinQueryFee {
     pub fn fixed_for_test(wei: u128) -> Self {
         Self::of(Minimum {
             current: Some(wei),
-            previous: None,
-            changed_at: None,
+            replaced: Vec::new(),
         })
     }
 }
@@ -226,7 +227,9 @@ async fn keep_up_to_date(
                 "Minimum query fee set"
             );
         }
-        sender.send_modify(|current| *current = current.changed_to(minimum, Instant::now()));
+        sender.send_modify(|current| {
+            *current = std::mem::take(current).changed_to(minimum, Instant::now())
+        });
         if let PriceSource::Fixed(_) = source {
             break;
         }
@@ -417,6 +420,21 @@ mod tests {
         let just_after = start + Duration::from_secs(601);
         assert_eq!(minimum.lowest_accepted(just_after), 1_000_000_000 - 1_000);
         let later = just_after + MIN_QUERY_FEE_GRACE_PERIOD;
+        assert_eq!(minimum.lowest_accepted(later), 2_000_000_000 - 2_000);
+    }
+
+    #[test]
+    fn every_minimum_replaced_within_the_grace_period_is_accepted() {
+        let start = Instant::now();
+        let minimum = Minimum::default()
+            .changed_to(1_000_000_000, start)
+            .changed_to(2_000_000_000, start + Duration::from_secs(600))
+            .changed_to(3_000_000_000, start + Duration::from_secs(660));
+
+        // A gateway may still pay the first minimum, replaced only 61 seconds ago.
+        let just_after = start + Duration::from_secs(661);
+        assert_eq!(minimum.lowest_accepted(just_after), 1_000_000_000 - 1_000);
+        let later = start + Duration::from_secs(600) + MIN_QUERY_FEE_GRACE_PERIOD;
         assert_eq!(minimum.lowest_accepted(later), 2_000_000_000 - 2_000);
     }
 

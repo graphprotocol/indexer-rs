@@ -103,9 +103,9 @@ pub const GRT_PRICE_READ_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a read of the price of GRT may take before it counts as failed.
 pub const GRT_PRICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long receipts may still pay the minimum query fee from before its last change. Gateways
-/// read it from /cost about every 30 seconds, and service replicas read the price a minute apart.
-pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(120);
+/// How long receipts may still pay a minimum query fee after it was replaced. Gateways read /cost
+/// about every 30 seconds, and a replica that misses 1 price read serves its old fee for 2 minutes.
+pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(180);
 
 /// Maximum number of receipts that can be queued for storage.
 ///
