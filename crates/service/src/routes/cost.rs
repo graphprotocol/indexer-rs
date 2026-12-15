@@ -10,10 +10,9 @@ use prometheus::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 use thegraph_core::DeploymentId;
 
-use crate::database::cost_model::{self, CostModel};
+use crate::min_query_fee::MinQueryFee;
 
 pub static COST_MODEL_METRIC: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
@@ -81,12 +80,13 @@ pub struct GraphQlCostModel {
     pub variables: Option<Value>,
 }
 
-impl From<CostModel> for GraphQlCostModel {
-    fn from(model: CostModel) -> Self {
+impl GraphQlCostModel {
+    /// The minimum query fee as a cost model for a deployment, the same for every deployment.
+    fn for_deployment(deployment: DeploymentId, model: String) -> Self {
         Self {
-            deployment: model.deployment.to_string(),
-            model: model.model,
-            variables: model.variables,
+            deployment: deployment.to_string(),
+            model: Some(model),
+            variables: None,
         }
     }
 }
@@ -158,9 +158,13 @@ impl Query {
         ctx: &Context<'_>,
         deployment_ids: Vec<DeploymentId>,
     ) -> Result<Vec<GraphQlCostModel>, anyhow::Error> {
-        let pool = &ctx.data_unchecked::<PgPool>();
-        let cost_models = cost_model::cost_models(pool, &deployment_ids).await?;
-        Ok(cost_models.into_iter().map(|m| m.into()).collect())
+        let Some(model) = ctx.data_unchecked::<MinQueryFee>().cost_model() else {
+            return Ok(Vec::new());
+        };
+        Ok(deployment_ids
+            .into_iter()
+            .map(|deployment| GraphQlCostModel::for_deployment(deployment, model.clone()))
+            .collect())
     }
 
     async fn _cost_model(
@@ -168,17 +172,15 @@ impl Query {
         ctx: &Context<'_>,
         deployment_id: DeploymentId,
     ) -> Result<Option<GraphQlCostModel>, anyhow::Error> {
-        let pool = &ctx.data_unchecked::<PgPool>();
-        Ok(cost_model::cost_model(pool, &deployment_id)
-            .await
-            .map(|model_opt| model_opt.map(GraphQlCostModel::from))?)
+        let model = ctx.data_unchecked::<MinQueryFee>().cost_model();
+        Ok(model.map(|model| GraphQlCostModel::for_deployment(deployment_id, model)))
     }
 }
 
 pub type CostSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 
-pub async fn build_schema(data: PgPool, max_batch_size: usize) -> CostSchema {
+pub async fn build_schema(min_query_fee: MinQueryFee, max_batch_size: usize) -> CostSchema {
     Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
-        .data(data)
+        .data(min_query_fee)
         .finish()
 }

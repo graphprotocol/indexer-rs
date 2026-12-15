@@ -97,18 +97,12 @@ pub const STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL: Duration = Duration::fr
 // TAP RECEIPT PROCESSING
 // =============================================================================
 
-/// Grace period for TAP receipt value checks.
-///
-/// When validating minimum receipt values against cost models, receipts
-/// within this grace period of their timestamp are allowed even if
-/// the cost model has changed. This prevents race conditions where
-/// a receipt is generated just before a cost model update.
-///
-/// 60 seconds provides buffer for:
-/// - Network propagation delays
-/// - Clock skew between gateway and indexer
-/// - Cost model update propagation
-pub const TAP_RECEIPT_GRACE_PERIOD: Duration = Duration::from_secs(60);
+/// How often the service reads the price of GRT to keep the minimum query fee in US dollars.
+pub const GRT_PRICE_READ_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long receipts may still pay the minimum query fee from before its last change. Gateways
+/// read it from /cost about every 30 seconds, and service replicas read the price a minute apart.
+pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(120);
 
 /// Maximum number of receipts that can be queued for storage.
 ///

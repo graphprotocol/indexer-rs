@@ -26,7 +26,7 @@ This section lists the routes currently exposed by the Subgraph Service. Each ro
 
 | Route                   | Description                                                                                  |
 |-------------------------|----------------------------------------------------------------------------------------------|
-| `/cost`                 | Provides access to the Cost Model GraphQL API.                                               |
+| `/cost`                 | Serves the minimum query fee as a cost model, the price gateways read.                       |
 
 ## Subgraph Routes
 

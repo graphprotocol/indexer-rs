@@ -33,6 +33,14 @@
 | `indexer_cost_model_batch_failed_total`     | Total number of failed batch `cost_model` queries.                                          | -               |
 | `indexer_cost_model_batch_invalid_total`    | Total number of batch `cost_model` queries with invalid deployment IDs.                     | -               |
 
+### Minimum query fee
+
+| Metric Name                                 | Description                                                                                 | Labels          |
+|---------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
+| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT, 0 while no minimum is in force.                                   | -               |
+| `indexer_grt_price_usd`                     | Price of 1 GRT in US dollars that sets the minimum, 0 until one is read.                    | -               |
+| `indexer_grt_price_read_failures_total`     | Failed reads of the price of GRT. While no price has been read, the service accepts any fee. | -               |
+
 ### DIPs
 
 Only 1 of these 4 carries the `indexer_` prefix, so a dashboard or alert selector has to cover both spellings.

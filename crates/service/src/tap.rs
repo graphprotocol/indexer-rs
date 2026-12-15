@@ -34,7 +34,7 @@
 //! 6. [`ReceiptMaxValueCheck`](checks::receipt_max_val_check::ReceiptMaxValueCheck) -
 //!    Caps maximum receipt value to prevent abuse
 //! 7. [`MinimumValue`](checks::value_check::MinimumValue) -
-//!    Ensures the receipt pays at least the query price the indexer's cost model sets
+//!    Ensures the receipt pays at least the minimum query fee
 //! 8. [`ServiceProviderCheck`](checks::service_provider::ServiceProviderCheck) -
 //!    Verifies the service provider matches the indexer
 //! 9. [`PayerCheck`](checks::payer_check::PayerCheck) -
@@ -66,7 +66,8 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    constants::{TAP_RECEIPT_GRACE_PERIOD, TAP_RECEIPT_MAX_QUEUE_SIZE},
+    constants::TAP_RECEIPT_MAX_QUEUE_SIZE,
+    min_query_fee::MinQueryFee,
     tap::checks::{
         allocation_eligible::AllocationEligible, allocation_redeemed::AllocationRedeemedCheck,
         data_service_check::DataServiceCheck, deny_list_check::DenyListCheck,
@@ -97,6 +98,7 @@ pub struct TapChecksConfig {
     pub receipt_max_value: u128,
     pub allowed_data_services: Option<Vec<Address>>,
     pub service_provider: Address,
+    pub min_query_fee: MinQueryFee,
 }
 
 #[derive(Clone)]
@@ -135,7 +137,7 @@ impl IndexerTapContext {
             Arc::new(TimestampCheck::new(config.timestamp_error_tolerance)),
             Arc::new(DenyListCheck::new(config.pgpool.clone()).await),
             Arc::new(ReceiptMaxValueCheck::new(config.receipt_max_value)),
-            Arc::new(MinimumValue::new(config.pgpool, TAP_RECEIPT_GRACE_PERIOD).await),
+            Arc::new(MinimumValue::new(config.min_query_fee)),
             Arc::new(ServiceProviderCheck::new(config.service_provider)),
             Arc::new(PayerCheck::new()),
         ];

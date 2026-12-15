@@ -47,6 +47,7 @@ use crate::{
         sender_middleware, signer_middleware, AllocationState, AttestationState,
         PrometheusMetricsMiddlewareLayer, SenderState, TapContextState,
     },
+    min_query_fee::{warn_about_unused_cost_models, MinQueryFee},
     routes::{
         self, dips_info, health, healthz, request_handler, static_subgraph_request_handler,
         DipsInfoState, HealthzState,
@@ -109,12 +110,16 @@ impl ServiceRouter {
             max_cost_model_batch_size,
             max_request_body_size,
             max_status_request_body_size,
+            min_query_fee,
             ..
         } = self.service;
 
+        let min_query_fee = MinQueryFee::start(min_query_fee.as_ref(), max_receipt_value_grt.wei());
+        tokio::spawn(warn_about_unused_cost_models(self.database.clone()));
+
         // COST
         let cost_schema =
-            routes::cost::build_schema(self.database.clone(), max_cost_model_batch_size).await;
+            routes::cost::build_schema(min_query_fee.clone(), max_cost_model_batch_size).await;
         let post_cost = post_service(GraphQL::new(cost_schema));
 
         // STATUS
@@ -228,6 +233,7 @@ impl ServiceRouter {
                     receipt_max_value,
                     allowed_data_services,
                     service_provider: self.indexer.indexer_address,
+                    min_query_fee,
                 })
                 .await;
 
