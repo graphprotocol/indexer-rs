@@ -31,6 +31,10 @@ use crate::{
 // we only accept receipts with minimal 1 wei grt
 const MINIMAL_VALUE: u128 = 1;
 
+/// Gateways turn a price into wei with floating-point maths, which can land a few wei short of
+/// the exact price. A receipt may therefore fall short of it by up to 1 part in this many.
+const PRICE_TOLERANCE: u128 = 1_000_000;
+
 /// The price of a query on each deployment with a cost model of its own, in GRT wei.
 /// `None` means its model is not of the form `default => x;`, so it sets no price.
 /// A deployment without a model of its own takes the global price.
@@ -305,7 +309,7 @@ impl Check<TapReceipt> for MinimumValue {
 
         let expected_value = self.expected_value(deployment_id);
 
-        let should_accept = value >= expected_value;
+        let should_accept = value >= expected_value - expected_value / PRICE_TOLERANCE;
 
         tracing::trace!(
             value,
@@ -658,6 +662,26 @@ mod tests {
         for (model, expected) in tests {
             assert_eq!(flat_price(model), expected, "{model}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_the_gateway_rounded_down_is_accepted() {
+        let deployment_id = deployment(4);
+        let price = flat_price("default => 0.000035;").unwrap();
+        let check = check_with_prices(HashMap::from([(deployment_id, Some(price))]), None);
+        // The gateway turns the same model into wei with floating-point maths.
+        let gateway_fee = (0.000035_f64 * 1e18) as u128;
+        assert!(gateway_fee < price);
+
+        let mut ctx = Context::new();
+        ctx.insert(QueriedDeployment(deployment_id));
+        let receipt = |value| async move {
+            CheckingReceipt::new(TapReceipt(
+                create_signed_receipt_v2().value(value).call().await,
+            ))
+        };
+        assert!(check.check(&ctx, &receipt(gateway_fee).await).await.is_ok());
+        assert!(check.check(&ctx, &receipt(price / 2).await).await.is_err());
     }
 
     #[tokio::test]
