@@ -4,27 +4,26 @@
 
 
 
-## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/graph-tally-agent-v2.2.2...graph-tally-agent-v2.2.2) (2026-12-16)
+## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.2...graph-tally-agent-v2.2.2) (2026-12-16)
 
 
 ### ⚠ BREAKING CHANGES
 
 * rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170))
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168))
+* **dips:** the DIPs migration deletes the old indexing_agreements table, and config loading is stricter for everyone, rejecting zero for the metrics port and size limits.
 
 ### Features
 
+* **dips:** introduce recurring on-chain Direct Indexing Payments ([#1038](https://github.com/graphprotocol/indexer-rs/issues/1038)) ([85b6d86](https://github.com/graphprotocol/indexer-rs/commit/85b6d867786b603aceb5ce74a41d7677c18e4019))
 * rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170)) ([199baf9](https://github.com/graphprotocol/indexer-rs/commit/199baf99c18523f22e5eb4553c61701bab57d1eb))
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168)) ([605d242](https://github.com/graphprotocol/indexer-rs/commit/605d24206707152d987e690b8819757aa6e4154e))
 
 
 ### Bug Fixes
 
 * **agent:** keep collected final RAVs from being overwritten ([#1183](https://github.com/graphprotocol/indexer-rs/issues/1183)) ([ac0d30d](https://github.com/graphprotocol/indexer-rs/commit/ac0d30d42ac6058679f20897e4af6cf0d00179eb))
-* empty commit to trigger release pipeline for audit fixes ([#1011](https://github.com/graphprotocol/indexer-rs/issues/1011)) ([bc5f93f](https://github.com/graphprotocol/indexer-rs/commit/bc5f93f23deafea273d0097c008daa3a50a04271))
-* ship Debian trixie runtime images ([#1127](https://github.com/graphprotocol/indexer-rs/issues/1127)) ([e1df064](https://github.com/graphprotocol/indexer-rs/commit/e1df064c1657fad811580bd23d2dce43b5aa4161))
 * **tap-agent:** accept receipts newer than the last redemption ([#1086](https://github.com/graphprotocol/indexer-rs/issues/1086)) ([8aebbe7](https://github.com/graphprotocol/indexer-rs/commit/8aebbe7a7c13a51c5e281a1c3528dd7521c7552f))
-* trigger release for recent dependency updates ([#730](https://github.com/graphprotocol/indexer-rs/issues/730)) ([f3ca43f](https://github.com/graphprotocol/indexer-rs/commit/f3ca43f9780f24e8b62c5478ccadfb2f6b10cc00))
-* trigger release-please after branch cleanup ([#794](https://github.com/graphprotocol/indexer-rs/issues/794)) ([400af6d](https://github.com/graphprotocol/indexer-rs/commit/400af6d4102f23a643f10778f01509f7d1f120dd))
-* trigger tap agent and service releases ([#809](https://github.com/graphprotocol/indexer-rs/issues/809)) ([2da2bd7](https://github.com/graphprotocol/indexer-rs/commit/2da2bd780c35cc5f71fe5aa509ce8378d296570a))
 * update prometheus label API usage for prometheus 0.14 ([#1081](https://github.com/graphprotocol/indexer-rs/issues/1081)) ([be6f2be](https://github.com/graphprotocol/indexer-rs/commit/be6f2bed606bbadde419adb82d792e8d899c2860))
 
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.1...indexer-tap-agent-v2.2.2) (2026-11-23)
