@@ -122,6 +122,7 @@ impl Query {
         })
     }
 
+    #[graphql(complexity = "deployments.len()")]
     async fn cost_models(
         &self,
         ctx: &Context<'_>,
@@ -191,6 +192,9 @@ pub type CostSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 pub async fn build_schema(min_query_fee: MinQueryFee, max_batch_size: usize) -> CostSchema {
     Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
         .data(min_query_fee)
+        // A request can name costModels many times, so this caps the deployments across all of
+        // them. At twice the per-field limit, 1 oversized field still reaches its own check.
+        .limit_complexity(max_batch_size.saturating_mul(2))
         .finish()
 }
 
@@ -205,6 +209,47 @@ mod tests {
 
     use super::build_schema;
     use crate::min_query_fee::MinQueryFee;
+
+    /// A request can name costModels many times, each under the per-field limit.
+    #[tokio::test]
+    async fn caps_the_deployments_across_a_whole_request() {
+        let deployments: Vec<String> = (0..600u64)
+            .map(|i| DeploymentId::new(B256::from(U256::from(i))).to_string())
+            .collect();
+        let schema = build_schema(MinQueryFee::fixed_for_test(1_000_000_000), 1_000).await;
+        let request = Request::new(
+            "query($d: [String!]!) { a: costModels(deployments: $d) { model } \
+             b: costModels(deployments: $d) { model } c: costModels(deployments: $d) { model } \
+             d: costModels(deployments: $d) { model } }",
+        )
+        .variables(Variables::from_json(json!({ "d": deployments })));
+
+        let response = schema.execute(request).await;
+        assert!(
+            !response.errors.is_empty(),
+            "2,400 deployments were answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_field_over_the_limit_gets_its_own_error() {
+        let deployments: Vec<String> = (0..1_001u64)
+            .map(|i| DeploymentId::new(B256::from(U256::from(i))).to_string())
+            .collect();
+        let schema = build_schema(MinQueryFee::fixed_for_test(1_000_000_000), 1_000).await;
+        let request =
+            Request::new("query($d: [String!]!) { costModels(deployments: $d) { model } }")
+                .variables(Variables::from_json(json!({ "d": deployments })));
+
+        let response = schema.execute(request).await;
+        assert!(
+            response.errors[0]
+                .message
+                .contains("exceeds maximum allowed"),
+            "{:?}",
+            response.errors
+        );
+    }
 
     #[tokio::test]
     async fn serves_the_minimum_for_every_requested_deployment() {
