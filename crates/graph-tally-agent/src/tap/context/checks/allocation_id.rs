@@ -1,31 +1,39 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use anyhow::anyhow;
 use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
 use thegraph_core::{alloy::primitives::Address, CollectionId};
 
 use crate::tap::{CheckingReceipt, TapReceipt};
 
-/// AllocationId check
-///
-/// Verifies that a receipt is addressed to the allocation this actor serves.
-///
-/// Replay protection is deliberately not done here. `graph_tally_core` only collects receipts newer than
-/// the last RAV, the sender's aggregator refuses to sign a RAV containing a receipt at or below
-/// the previous RAV's timestamp, and `GraphTallyCollector` pays out only the delta over what it
-/// has already collected for the collection.
+/// Verifies that a receipt is addressed to this allocation, and rejects every receipt once
+/// indexer-agent has settled the allocation's final RAV. Replay protection is left to
+/// `graph_tally_core`, the sender's aggregator and `GraphTallyCollector`, which pays only the rest.
 pub struct AllocationId {
     allocation_id: Address,
     collection_id: CollectionId,
+    /// Set by [crate::agent::sender_allocation::SenderAllocation] when it finds the final RAV
+    /// settled by indexer-agent, either as it closes the allocation or when storing a RAV fails.
+    final_rav_settled: Arc<AtomicBool>,
 }
 
 impl AllocationId {
     /// Creates a new allocation id check
-    pub fn new(allocation_id: Address, collection_id: CollectionId) -> Self {
+    pub fn new(
+        allocation_id: Address,
+        collection_id: CollectionId,
+        final_rav_settled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             allocation_id,
             collection_id,
+            final_rav_settled,
         }
     }
 }
@@ -56,21 +64,38 @@ impl Check<TapReceipt> for AllocationId {
             return Err(CheckError::Failed(anyhow!("Receipt allocation_id different from expected: allocation_id: {:?}, expected_allocation_id: {}", allocation_id, self.allocation_id)));
         };
 
+        if self.final_rav_settled.load(Ordering::Acquire) {
+            return Err(CheckError::Failed(anyhow!(
+                "Allocation {} already redeemed: indexer-agent has settled its final RAV",
+                self.collection_id
+            )));
+        }
+
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{atomic::AtomicBool, Arc};
+
     use graph_tally_core::receipt::{checks::Check, Context};
     use test_assets::{ALLOCATION_ID_0, ALLOCATION_ID_1, COLLECTION_ID_0, TAP_SIGNER as SIGNER};
     use thegraph_core::CollectionId;
 
     use crate::test::create_received_receipt_v2;
 
+    fn allocation_id_check(final_rav_settled: bool) -> super::AllocationId {
+        super::AllocationId::new(
+            ALLOCATION_ID_0,
+            COLLECTION_ID_0,
+            Arc::new(AtomicBool::new(final_rav_settled)),
+        )
+    }
+
     #[tokio::test]
     async fn test_receipt_for_this_allocation_is_accepted() {
-        let check = super::AllocationId::new(ALLOCATION_ID_0, COLLECTION_ID_0);
+        let check = allocation_id_check(false);
         let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
 
         let result = check.check(&Context::new(), &receipt).await;
@@ -83,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_receipt_for_another_allocation_is_rejected() {
-        let check = super::AllocationId::new(ALLOCATION_ID_0, COLLECTION_ID_0);
+        let check = allocation_id_check(false);
         let receipt = create_received_receipt_v2(&ALLOCATION_ID_1, &SIGNER.0, 1, 1, 1);
 
         let result = check.check(&Context::new(), &receipt).await;
@@ -98,7 +123,7 @@ mod tests {
     async fn test_receipt_is_accepted_regardless_of_timestamp() {
         // Anti-replay is enforced by graph_tally_core's min_timestamp, the sender's aggregator and the
         // collector contract -- never by this check. An old receipt is not this check's problem.
-        let check = super::AllocationId::new(ALLOCATION_ID_0, COLLECTION_ID_0);
+        let check = allocation_id_check(false);
         let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 0, 1);
 
         let result = check.check(&Context::new(), &receipt).await;
@@ -106,6 +131,20 @@ mod tests {
         assert!(
             result.is_ok(),
             "expected timestamp to be irrelevant to the allocation id check, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_receipt_is_rejected_once_final_rav_is_settled() {
+        let check = allocation_id_check(true);
+        let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, 1, 1, 1);
+
+        let result = check.check(&Context::new(), &receipt).await;
+
+        let error = result.expect_err("a receipt after the final RAV was settled must fail");
+        assert!(
+            error.to_string().contains("already redeemed"),
+            "unexpected error: {error}"
         );
     }
 
