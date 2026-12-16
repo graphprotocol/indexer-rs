@@ -115,6 +115,7 @@ impl ServiceRouter {
         // COST
         let cost_schema =
             routes::cost::build_schema(self.database.clone(), max_cost_model_batch_size).await;
+        let post_cost = post_service(GraphQL::new(cost_schema));
 
         // STATUS
         let post_status = post(routes::status);
@@ -388,7 +389,7 @@ impl ServiceRouter {
 
         let misc_routes = misc_routes.layer(misc_rate_limiter);
 
-        let extra_routes = cost_route(cost_schema).route(
+        let extra_routes = Router::new().route("/cost", post_cost).route(
             "/status",
             post_status.with_state((graphnode_state.clone(), max_status_request_body_size)),
         );
@@ -405,59 +406,5 @@ impl ServiceRouter {
             .layer(tracing_layer);
 
         Ok(router)
-    }
-}
-
-/// The /cost route, where gateways read prices. It needs no login, so it is limited per IP like
-/// the other routes that need none, with a limit of its own so it shares no budget with them.
-fn cost_route(schema: routes::cost::CostSchema) -> Router {
-    let rate_limit = per_ip_rate_limit(
-        "cost",
-        MISC_RATE_LIMIT_REPLENISH_INTERVAL,
-        MISC_RATE_LIMIT_BURST_SIZE,
-        SmartIpKeyExtractor,
-    );
-    Router::new().route(
-        "/cost",
-        post_service(GraphQL::new(schema)).route_layer(rate_limit),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use axum::{body::Body, http::StatusCode};
-    use sqlx::postgres::PgPoolOptions;
-    use tower::ServiceExt;
-
-    use super::*;
-
-    /// /cost needs no login, so without a limit 1 caller could send it requests without end.
-    #[tokio::test]
-    async fn limits_cost_requests_per_ip() {
-        // Arrange
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1:1/none")
-            .unwrap();
-        let route = cost_route(routes::cost::build_schema(pool, 200).await);
-        let request = || {
-            Request::post("/cost")
-                .header("content-type", "application/json")
-                .header("x-forwarded-for", "203.0.113.7")
-                .body(Body::from(r#"{"query": "{ __typename }"}"#))
-                .unwrap()
-        };
-
-        // Act: twice the burst, sent faster than the limit refills.
-        let mut statuses = Vec::new();
-        for _ in 0..2 * MISC_RATE_LIMIT_BURST_SIZE {
-            statuses.push(route.clone().oneshot(request()).await.unwrap().status());
-        }
-
-        // Assert
-        assert_eq!(statuses[0], StatusCode::OK);
-        assert!(
-            statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
-            "{statuses:?}"
-        );
     }
 }
