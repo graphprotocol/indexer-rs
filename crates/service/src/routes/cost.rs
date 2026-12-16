@@ -4,10 +4,7 @@
 use std::{str::FromStr, sync::LazyLock};
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
-use prometheus::{
-    register_counter, register_counter_vec, register_histogram, register_histogram_vec, Counter,
-    CounterVec, Histogram, HistogramVec,
-};
+use prometheus::{register_counter, register_histogram, Counter, Histogram};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -15,19 +12,19 @@ use thegraph_core::DeploymentId;
 
 use crate::database::cost_model::{self, CostModel};
 
-pub static COST_MODEL_METRIC: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec!(
+// No deployment label: the caller picks the deployment, so a label per deployment would let any
+// caller add metric series, and memory, without end.
+pub static COST_MODEL_METRIC: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram!(
         "indexer_cost_model_seconds",
         "Histogram metric for single cost model query",
-        &["deployment"]
     )
     .unwrap()
 });
-pub static COST_MODEL_FAILED: LazyLock<CounterVec> = LazyLock::new(|| {
-    register_counter_vec!(
+pub static COST_MODEL_FAILED: LazyLock<Counter> = LazyLock::new(|| {
+    register_counter!(
         "indexer_cost_model_failed_total",
         "Total failed Cost Model query",
-        &["deployment"]
     )
     .unwrap()
 });
@@ -111,15 +108,10 @@ impl Query {
         let deployment_id =
             DeploymentId::from_str(&deployment).inspect_err(|_| COST_MODEL_INVALID.inc())?;
 
-        let metric_deployment = deployment.clone();
-        let _timer = COST_MODEL_METRIC
-            .with_label_values(&[&metric_deployment])
-            .start_timer();
-        self._cost_model(ctx, deployment_id).await.inspect_err(|_| {
-            COST_MODEL_FAILED
-                .with_label_values(&[&metric_deployment])
-                .inc()
-        })
+        let _timer = COST_MODEL_METRIC.start_timer();
+        self._cost_model(ctx, deployment_id)
+            .await
+            .inspect_err(|_| COST_MODEL_FAILED.inc())
     }
 
     async fn cost_models(
@@ -181,4 +173,43 @@ pub async fn build_schema(data: PgPool, max_batch_size: usize) -> CostSchema {
     Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
         .data(data)
         .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sqlx::postgres::PgPoolOptions;
+    use thegraph_core::alloy::primitives::B256;
+
+    use super::*;
+
+    fn series(name: &str) -> usize {
+        prometheus::gather()
+            .iter()
+            .find(|family| family.name() == name)
+            .map_or(0, |family| family.get_metric().len())
+    }
+
+    /// Callers choose the deployment, so a series per deployment let them grow memory without end.
+    #[tokio::test]
+    async fn cost_model_metrics_keep_1_series_whatever_the_deployment() {
+        // Arrange: a database that refuses connections, so every query fails quickly.
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .unwrap();
+        let schema = build_schema(pool, 200).await;
+
+        // Act
+        for byte in [1, 2] {
+            let deployment = DeploymentId::new(B256::repeat_byte(byte));
+            let query = format!(r#"{{ costModel(deployment: "{deployment}") {{ model }} }}"#);
+            schema.execute(query).await;
+        }
+
+        // Assert
+        assert_eq!(series("indexer_cost_model_seconds"), 1);
+        assert_eq!(series("indexer_cost_model_failed_total"), 1);
+    }
 }
