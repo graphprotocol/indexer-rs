@@ -114,6 +114,16 @@ impl RcaStore for PsqlRcaStore {
         Ok(count.max(0) as u64)
     }
 
+    async fn live_payloads(&self) -> Result<Vec<(Uuid, Vec<u8>)>, DipsError> {
+        sqlx::query_as(
+            "SELECT id, signed_payload FROM pending_rca_proposals
+             WHERE status IN ('pending', 'accepted')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DipsError::UnknownError(e.into()))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -207,5 +217,28 @@ mod tests {
             .unwrap();
 
         assert_eq!(count, 2, "only pending and accepted rows should count");
+    }
+
+    #[tokio::test]
+    async fn live_payloads_returns_only_pending_and_accepted_rows() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let store = PsqlRcaStore {
+            pool: test_db.pool.clone(),
+        };
+        insert_at(&test_db.pool, Uuid::from_u128(1), 1, "pending").await;
+        insert_at(&test_db.pool, Uuid::from_u128(2), 48, "accepted").await;
+        insert_at(&test_db.pool, Uuid::from_u128(3), 1, "rejected").await;
+        insert_at(&test_db.pool, Uuid::from_u128(4), 1, "completed").await;
+
+        let mut ids: Vec<Uuid> = store
+            .live_payloads()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+
+        assert_eq!(ids, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
     }
 }
