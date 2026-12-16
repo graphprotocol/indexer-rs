@@ -325,6 +325,28 @@ pub(crate) fn try_extract_deployment_id(rca_bytes: &[u8]) -> Option<String> {
 /// Window over which the cap counts live agreements (pending or accepted).
 const CAPACITY_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// Decode an agreement's metadata and its pricing terms, which must be V1.
+fn decode_terms(
+    agreement: &RecurringCollectionAgreement,
+) -> Result<(AcceptIndexingAgreementMetadata, IndexingAgreementTermsV1), DipsError> {
+    let metadata = AcceptIndexingAgreementMetadata::abi_decode(agreement.metadata.as_ref())
+        .map_err(|e| {
+            DipsError::AbiDecoding(format!(
+                "Failed to decode AcceptIndexingAgreementMetadata: {e}"
+            ))
+        })?;
+
+    // Only support V1 terms (IndexingAgreementVersion.V1 = 0 in Solidity enum)
+    if metadata.version != 0 {
+        return Err(DipsError::UnsupportedMetadataVersion(metadata.version));
+    }
+
+    let terms = IndexingAgreementTermsV1::abi_decode(metadata.terms.as_ref()).map_err(|e| {
+        DipsError::AbiDecoding(format!("Failed to decode IndexingAgreementTermsV1: {e}"))
+    })?;
+    Ok((metadata, terms))
+}
+
 /// Validate and create a RecurringCollectionAgreement.
 ///
 /// Runs the 10 validation steps in the order the crate-level docs list them, from
@@ -432,24 +454,7 @@ pub async fn validate_and_create_rca(
         }
     }
 
-    // Decode metadata
-    let metadata =
-        AcceptIndexingAgreementMetadata::abi_decode(signed_rca.agreement.metadata.as_ref())
-            .map_err(|e| {
-                DipsError::AbiDecoding(format!(
-                    "Failed to decode AcceptIndexingAgreementMetadata: {e}"
-                ))
-            })?;
-
-    // Only support V1 terms (IndexingAgreementVersion.V1 = 0 in Solidity enum)
-    if metadata.version != 0 {
-        return Err(DipsError::UnsupportedMetadataVersion(metadata.version));
-    }
-
-    // Decode terms
-    let terms = IndexingAgreementTermsV1::abi_decode(metadata.terms.as_ref()).map_err(|e| {
-        DipsError::AbiDecoding(format!("Failed to decode IndexingAgreementTermsV1: {e}"))
-    })?;
+    let (metadata, terms) = decode_terms(&signed_rca.agreement)?;
 
     // Convert bytes32 deployment ID to IPFS hash
     let deployment_id = bytes32_to_ipfs_hash(&metadata.subgraphDeploymentId.0);
