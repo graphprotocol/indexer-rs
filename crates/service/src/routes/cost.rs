@@ -73,6 +73,13 @@ pub static COST_MODEL_BATCH_LIMIT_EXCEEDED: LazyLock<Counter> = LazyLock::new(||
     .unwrap()
 });
 
+/// What each costModels field counts towards a request's complexity, whatever its size, since its
+/// own check limits its size. A request can name the field many times.
+const COST_MODELS_FIELD_WEIGHT: usize = 1_000;
+
+/// Lets a request hold at most 2 costModels fields, and a few hundred other small fields.
+const MAX_REQUEST_COMPLEXITY: usize = 3 * COST_MODELS_FIELD_WEIGHT - 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize, SimpleObject)]
 pub struct GraphQlCostModel {
     pub deployment: String,
@@ -122,7 +129,7 @@ impl Query {
         })
     }
 
-    #[graphql(complexity = "deployments.len()")]
+    #[graphql(complexity = "COST_MODELS_FIELD_WEIGHT")]
     async fn cost_models(
         &self,
         ctx: &Context<'_>,
@@ -192,9 +199,7 @@ pub type CostSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 pub async fn build_schema(min_query_fee: MinQueryFee, max_batch_size: usize) -> CostSchema {
     Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
         .data(min_query_fee)
-        // A request can name costModels many times, so this caps the deployments across all of
-        // them. At twice the per-field limit, 1 oversized field still reaches its own check.
-        .limit_complexity(max_batch_size.saturating_mul(2))
+        .limit_complexity(MAX_REQUEST_COMPLEXITY)
         .finish()
 }
 
@@ -212,7 +217,7 @@ mod tests {
 
     /// A request can name costModels many times, each under the per-field limit.
     #[tokio::test]
-    async fn caps_the_deployments_across_a_whole_request() {
+    async fn refuses_a_request_naming_costmodels_more_than_twice() {
         let deployments: Vec<String> = (0..600u64)
             .map(|i| DeploymentId::new(B256::from(U256::from(i))).to_string())
             .collect();
@@ -232,8 +237,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_single_field_over_the_limit_gets_its_own_error() {
-        let deployments: Vec<String> = (0..1_001u64)
+    async fn a_single_field_of_any_size_gets_its_own_error() {
+        let deployments: Vec<String> = (0..2_001u64)
             .map(|i| DeploymentId::new(B256::from(U256::from(i))).to_string())
             .collect();
         let schema = build_schema(MinQueryFee::fixed_for_test(1_000_000_000), 1_000).await;
