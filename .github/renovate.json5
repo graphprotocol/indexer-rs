@@ -10,7 +10,8 @@
     'on Monday',
   ],
   // Renovate runs only a few times inside the schedule, so the default cap of 2 new PRs an hour
-  // let updates pile up. The default limit of 10 open PRs at a time still caps the volume.
+  // let updates pile up. The default limit of 10 open PRs now decides when new PRs open; ticking
+  // a box on the dependency dashboard overrides both limits.
   prHourlyLimit: 0,
   configMigration: true,
   rebaseWhen: 'behind-base-branch',
