@@ -77,12 +77,12 @@ impl MinQueryFee {
             return Self(None);
         };
         MIN_QUERY_FEE_GRT.set(minimum as f64 / WEI_PER_GRT as f64);
-        if minimum > max_receipt_value {
+        if refuses_every_receipt(minimum, max_receipt_value) {
             tracing::error!(
                 min_query_fee = format_grt(minimum),
                 max_receipt_value_grt = format_grt(max_receipt_value),
-                "The minimum query fee is above service.tap.max_receipt_value_grt, so the \
-                service refuses every paid query"
+                "The minimum query fee is at or above service.tap.max_receipt_value_grt, so \
+                the service refuses every paid query"
             );
         }
         tracing::info!(
@@ -115,6 +115,12 @@ impl MinQueryFee {
             applies_from: now,
         }))
     }
+}
+
+/// Whether a minimum leaves no receipt the receipt value cap accepts, since it refuses a receipt
+/// worth `max_receipt_value` or more.
+fn refuses_every_receipt(minimum: u128, max_receipt_value: u128) -> bool {
+    minimum >= max_receipt_value
 }
 
 /// `usd` US dollars in GRT wei, at `usd_per_grt` US dollars per GRT, rounded up.
@@ -185,6 +191,13 @@ mod tests {
         assert_eq!(minimum.lowest_accepted(start), MINIMAL_VALUE);
         let later = start + MIN_QUERY_FEE_GRACE_PERIOD;
         assert_eq!(minimum.lowest_accepted(later), 1_000_000_000 - 1_000);
+    }
+
+    #[test]
+    fn a_minimum_at_the_receipt_value_cap_refuses_every_receipt() {
+        assert!(refuses_every_receipt(1_000, 1_000));
+        assert!(refuses_every_receipt(1_001, 1_000));
+        assert!(!refuses_every_receipt(999, 1_000));
     }
 
     #[test]
