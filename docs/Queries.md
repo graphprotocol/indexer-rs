@@ -221,7 +221,7 @@ curl -X GET \
   "data": {
     "costModels": [
       {
-        "deployment": "0xbd499f7673ca32ef4a642207a8bebdd0fb03888cf2678b298438e3a1ae5206ea",
+        "deployment": "Qmb5Ysp5oCUXhLA8NmxmYKDAX2nCMnh7Vvb5uffb9n5vss",
         "model": "default => 0.000738877674367743;",
         "variables": null
       }
