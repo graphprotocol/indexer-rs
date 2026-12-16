@@ -6,18 +6,20 @@
 
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.2...graph-tally-agent-v2.2.2) (2026-12-16)
 
+This is the first release under the graph-tally-agent name. It is not the indexer-tap-agent 2.2.2 further down, and its breaking changes are released again as 3.0.0.
+
 
 ### ⚠ BREAKING CHANGES
 
 * rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170))
-* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168))
-* **dips:** the DIPs migration deletes the old indexing_agreements table, and config loading is stricter for everyone, rejecting zero for the metrics port and size limits.
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregator service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168))
+* **dips:** config loading is stricter, rejecting zero for the metrics port and size limits ([#1038](https://github.com/graphprotocol/indexer-rs/issues/1038))
 
 ### Features
 
 * **dips:** introduce recurring on-chain Direct Indexing Payments ([#1038](https://github.com/graphprotocol/indexer-rs/issues/1038)) ([85b6d86](https://github.com/graphprotocol/indexer-rs/commit/85b6d867786b603aceb5ce74a41d7677c18e4019))
 * rename tap-agent to graph-tally-agent  ([#1170](https://github.com/graphprotocol/indexer-rs/issues/1170)) ([199baf9](https://github.com/graphprotocol/indexer-rs/commit/199baf99c18523f22e5eb4553c61701bab57d1eb))
-* **tap-agent:** use graph-tally crates and the GraphTallyAggregat service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168)) ([605d242](https://github.com/graphprotocol/indexer-rs/commit/605d24206707152d987e690b8819757aa6e4154e))
+* **tap-agent:** use graph-tally crates and the GraphTallyAggregator service ([#1168](https://github.com/graphprotocol/indexer-rs/issues/1168)) ([605d242](https://github.com/graphprotocol/indexer-rs/commit/605d24206707152d987e690b8819757aa6e4154e))
 
 
 ### Bug Fixes
