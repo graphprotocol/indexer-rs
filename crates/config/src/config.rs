@@ -702,9 +702,8 @@ pub struct ServiceConfig {
     pub url_prefix: String,
     pub tap: ServiceTapConfig,
     pub free_query_auth_token: Option<String>,
-    /// Maximum number of deployments allowed in a single costModels batch query.
-    /// Prevents DoS attacks via unbounded input.
-    /// Default: 200
+    /// Maximum number of deployments allowed in a single costModels batch query. Gateways ask
+    /// about every deployment an indexer serves at once. Default: 10,000
     #[serde(default = "default_max_cost_model_batch_size")]
     pub max_cost_model_batch_size: usize,
     /// Maximum request body size in bytes for every HTTP endpoint.
@@ -787,7 +786,7 @@ impl MinQueryFeeConfig {
 }
 
 fn default_max_cost_model_batch_size() -> usize {
-    200
+    10_000
 }
 
 /// Default max request body size: 2MB
@@ -1477,6 +1476,18 @@ mod tests {
             "0.0135".parse::<bigdecimal::BigDecimal>().unwrap()
         );
         assert_eq!(unquoted.fixed_grt_price_usd, "0.5".parse().unwrap());
+    }
+
+    /// Gateways ask /cost about every deployment an indexer serves in 1 request, so the default
+    /// limit must cover the largest indexers.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_default_cost_model_batch_size_covers_large_indexers() {
+        let config = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+        assert!(config.service.max_cost_model_batch_size >= 10_000);
     }
 
     fn min_query_fee_problem(usd: &str, fixed_grt_price_usd: &str) -> Option<String> {

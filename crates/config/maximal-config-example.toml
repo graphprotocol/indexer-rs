@@ -133,9 +133,9 @@ serve_network_subgraph = false
 # Lets anyone presenting this token query for FREE, with no TAP receipt required. Share sparingly.
 # free_query_auth_token = "i-am-authorized-right?"
 ipfs_url = "https://api.thegraph.com/ipfs/"
-# Maximum number of deployments allowed in a single /cost GraphQL batch query.
-# Prevents DoS attacks via unbounded input. Adjust if you serve many subgraphs.
-max_cost_model_batch_size = 200
+# Maximum number of deployments allowed in a single /cost GraphQL batch query. Gateways ask
+# about every deployment an indexer serves at once, so keep it above that count.
+max_cost_model_batch_size = 10000
 # Maximum request body size in bytes for every HTTP endpoint, /status included.
 # Prevents DoS attacks via unbounded request buffering.
 # Default: 2MB (2097152 bytes). Increase if you need to support larger GraphQL queries.

@@ -129,6 +129,15 @@ impl Query {
     ) -> Result<Vec<GraphQlCostModel>, anyhow::Error> {
         if deployments.len() > self.max_batch_size {
             COST_MODEL_BATCH_LIMIT_EXCEEDED.inc();
+            if ctx.data_unchecked::<MinQueryFee>().cost_model().is_some() {
+                tracing::warn!(
+                    requested = deployments.len(),
+                    max_batch_size = self.max_batch_size,
+                    "Refused a /cost request for more deployments than \
+                    service.max_cost_model_batch_size allows, so the gateway that sent it cannot \
+                    see the minimum query fee"
+                );
+            }
             return Err(anyhow::anyhow!(
                 "Batch size {} exceeds maximum allowed ({})",
                 deployments.len(),
@@ -183,4 +192,37 @@ pub async fn build_schema(min_query_fee: MinQueryFee, max_batch_size: usize) -> 
     Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
         .data(min_query_fee)
         .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use async_graphql::{Request, Variables};
+    use serde_json::json;
+    use thegraph_core::{
+        alloy::primitives::{B256, U256},
+        DeploymentId,
+    };
+
+    use super::build_schema;
+    use crate::min_query_fee::MinQueryFee;
+
+    #[tokio::test]
+    async fn serves_the_minimum_for_every_requested_deployment() {
+        let deployments: Vec<String> = (0..1_000u64)
+            .map(|i| DeploymentId::new(B256::from(U256::from(i))).to_string())
+            .collect();
+        let schema = build_schema(MinQueryFee::fixed_for_test(1_000_000_000), 1_000).await;
+        let request = Request::new(
+            "query($deployments: [String!]!) { costModels(deployments: $deployments) { deployment model } }",
+        )
+        .variables(Variables::from_json(json!({ "deployments": deployments })));
+
+        let response = schema.execute(request).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = response.data.into_json().unwrap();
+        let cost_models = data["costModels"].as_array().unwrap();
+        assert_eq!(cost_models.len(), 1_000);
+        assert_eq!(cost_models[0]["deployment"], deployments[0]);
+        assert_eq!(cost_models[0]["model"], "default => 0.000000001;");
+    }
 }
