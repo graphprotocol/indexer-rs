@@ -10,10 +10,7 @@ use prometheus::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 use thegraph_core::DeploymentId;
-
-use crate::database::cost_model::{self, CostModel};
 
 pub static COST_MODEL_METRIC: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
@@ -81,16 +78,6 @@ pub struct GraphQlCostModel {
     pub variables: Option<Value>,
 }
 
-impl From<CostModel> for GraphQlCostModel {
-    fn from(model: CostModel) -> Self {
-        Self {
-            deployment: model.deployment.to_string(),
-            model: model.model,
-            variables: model.variables,
-        }
-    }
-}
-
 pub struct Query {
     max_batch_size: usize,
 }
@@ -152,33 +139,28 @@ impl Query {
     }
 }
 
+/// The service sets no price, so no deployment has a cost model and gateways pay their own minimum
+/// fee.
 impl Query {
     async fn _cost_models(
         &self,
-        ctx: &Context<'_>,
-        deployment_ids: Vec<DeploymentId>,
+        _ctx: &Context<'_>,
+        _deployment_ids: Vec<DeploymentId>,
     ) -> Result<Vec<GraphQlCostModel>, anyhow::Error> {
-        let pool = &ctx.data_unchecked::<PgPool>();
-        let cost_models = cost_model::cost_models(pool, &deployment_ids).await?;
-        Ok(cost_models.into_iter().map(|m| m.into()).collect())
+        Ok(Vec::new())
     }
 
     async fn _cost_model(
         &self,
-        ctx: &Context<'_>,
-        deployment_id: DeploymentId,
+        _ctx: &Context<'_>,
+        _deployment_id: DeploymentId,
     ) -> Result<Option<GraphQlCostModel>, anyhow::Error> {
-        let pool = &ctx.data_unchecked::<PgPool>();
-        Ok(cost_model::cost_model(pool, &deployment_id)
-            .await
-            .map(|model_opt| model_opt.map(GraphQlCostModel::from))?)
+        Ok(None)
     }
 }
 
 pub type CostSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 
-pub async fn build_schema(data: PgPool, max_batch_size: usize) -> CostSchema {
-    Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
-        .data(data)
-        .finish()
+pub async fn build_schema(max_batch_size: usize) -> CostSchema {
+    Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription).finish()
 }
