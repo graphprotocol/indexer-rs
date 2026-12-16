@@ -13,7 +13,7 @@ use indexer_config::{
 };
 use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use indexer_service_rs::{
-    service::{IndexerServiceRelease, ServiceRouter, TapHeader},
+    service::{ServiceRouter, TapHeader},
     QueryBody,
 };
 use prost::Message;
@@ -28,8 +28,6 @@ use wiremock::{
 };
 
 const MAX_REQUEST_BODY_SIZE: usize = 2 * 1024 * 1024;
-
-build_info::build_info!(fn build_info);
 
 struct RouterInputs {
     database: sqlx::PgPool,
@@ -48,7 +46,6 @@ fn build_service_router(inputs: RouterInputs) -> ServiceRouter {
         .database(inputs.database)
         .domain_separator_v2(test_assets::TAP_EIP712_DOMAIN_V2.clone())
         .http_client(inputs.http_client)
-        .release(IndexerServiceRelease::from(build_info()))
         .graph_node(GraphNodeConfig {
             query_url: inputs.graph_node_url.clone(),
             status_url: inputs.graph_node_url,

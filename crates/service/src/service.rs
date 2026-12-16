@@ -57,7 +57,6 @@ mod tap_receipt_header;
 
 use grpc_error_to_response::GrpcErrorToResponseLayer;
 
-pub use release::IndexerServiceRelease;
 pub use router::ServiceRouter;
 pub use tap_receipt_header::TapHeader;
 
@@ -100,8 +99,6 @@ pub async fn run() -> anyhow::Result<()> {
         })?;
 
     // Parse basic configurations
-    build_info::build_info!(fn build_info);
-    let release = IndexerServiceRelease::from(build_info());
 
     let http_client =
         create_http_client(HTTP_CLIENT_TIMEOUT, true).context("Failed to create HTTP client")?;
@@ -228,7 +225,6 @@ pub async fn run() -> anyhow::Result<()> {
         .domain_separator_v2(domain_separator_v2.clone())
         .graph_node(config.graph_node)
         .http_client(http_client)
-        .release(release)
         .indexer(config.indexer)
         .service(config.service)
         .blockchain(config.blockchain)

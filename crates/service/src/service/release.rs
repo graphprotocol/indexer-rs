@@ -12,6 +12,15 @@ pub struct IndexerServiceRelease {
     dependencies: HashMap<String, String>,
 }
 
+build_info::build_info!(fn build_info);
+
+impl IndexerServiceRelease {
+    /// The release this binary was built as, which the `/version` endpoint reports.
+    pub(crate) fn current() -> Self {
+        Self::from(build_info())
+    }
+}
+
 impl From<&BuildInfo> for IndexerServiceRelease {
     fn from(value: &BuildInfo) -> Self {
         Self {
