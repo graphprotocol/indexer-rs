@@ -30,7 +30,6 @@ use indexer_dips::{
 };
 use indexer_monitor::{DeploymentDetails, SubgraphClient};
 use ipnet::IpNet;
-use release::IndexerServiceRelease;
 use reqwest::Url;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
@@ -58,6 +57,7 @@ mod tap_receipt_header;
 
 use grpc_error_to_response::GrpcErrorToResponseLayer;
 
+pub use release::IndexerServiceRelease;
 pub use router::ServiceRouter;
 pub use tap_receipt_header::TapHeader;
 

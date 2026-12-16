@@ -13,7 +13,7 @@ use indexer_config::{
 };
 use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use indexer_service_rs::{
-    service::{ServiceRouter, TapHeader},
+    service::{IndexerServiceRelease, ServiceRouter, TapHeader},
     QueryBody,
 };
 use prost::Message;
@@ -28,6 +28,8 @@ use wiremock::{
 };
 
 const MAX_REQUEST_BODY_SIZE: usize = 2 * 1024 * 1024;
+
+build_info::build_info!(fn build_info);
 
 struct RouterInputs {
     database: sqlx::PgPool,
@@ -46,6 +48,7 @@ fn build_service_router(inputs: RouterInputs) -> ServiceRouter {
         .database(inputs.database)
         .domain_separator_v2(test_assets::TAP_EIP712_DOMAIN_V2.clone())
         .http_client(inputs.http_client)
+        .release(IndexerServiceRelease::from(build_info()))
         .graph_node(GraphNodeConfig {
             query_url: inputs.graph_node_url.clone(),
             status_url: inputs.graph_node_url,
@@ -212,6 +215,29 @@ async fn full_integration_test() {
     let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
     let healthz: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(healthz["status"], "healthy");
+
+    // The gateway sends queries only to indexers whose `version` here meets its minimum.
+    let res = app
+        .call(Request::get("/version").body(String::new()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let release: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(release["version"], env!("CARGO_PKG_VERSION"));
+
+    // Despite its name, `publicKey` holds the address of the operator key the test mnemonic gives.
+    let res = app
+        .call(Request::get("/info").body(String::new()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        info["publicKey"],
+        "0x9858effd232b4033e47d90003d41ec34ecaeda94"
+    );
 
     let fail_server = MockServer::start().await;
     fail_server
