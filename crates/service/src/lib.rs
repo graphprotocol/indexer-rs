@@ -7,6 +7,7 @@ mod database;
 mod error;
 mod metrics;
 mod middleware;
+mod min_query_fee;
 mod routes;
 pub mod service;
 mod tap;

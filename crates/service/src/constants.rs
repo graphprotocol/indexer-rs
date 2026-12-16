@@ -97,6 +97,10 @@ pub const STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL: Duration = Duration::fr
 // TAP RECEIPT PROCESSING
 // =============================================================================
 
+/// How long after the service starts receipts may pay less than the minimum query fee. Gateways
+/// read /cost about every 30 seconds, and replicas restarted one by one serve different fees.
+pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(180);
+
 /// Maximum number of receipts that can be queued for storage.
 ///
 /// The receipt storage pipeline uses an async channel to decouple

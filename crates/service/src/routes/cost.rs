@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thegraph_core::DeploymentId;
 
+use crate::min_query_fee::MinQueryFee;
+
 pub static COST_MODEL_METRIC: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
         "indexer_cost_model_seconds",
@@ -78,6 +80,17 @@ pub struct GraphQlCostModel {
     pub variables: Option<Value>,
 }
 
+impl GraphQlCostModel {
+    /// The minimum query fee as a cost model for a deployment, the same for every deployment.
+    fn for_deployment(deployment: DeploymentId, model: String) -> Self {
+        Self {
+            deployment: deployment.to_string(),
+            model: Some(model),
+            variables: None,
+        }
+    }
+}
+
 pub struct Query {
     max_batch_size: usize,
 }
@@ -139,28 +152,35 @@ impl Query {
     }
 }
 
-/// The service sets no price, so no deployment has a cost model and gateways pay their own minimum
-/// fee.
 impl Query {
     async fn _cost_models(
         &self,
-        _ctx: &Context<'_>,
-        _deployment_ids: Vec<DeploymentId>,
+        ctx: &Context<'_>,
+        deployment_ids: Vec<DeploymentId>,
     ) -> Result<Vec<GraphQlCostModel>, anyhow::Error> {
-        Ok(Vec::new())
+        let Some(model) = ctx.data_unchecked::<MinQueryFee>().cost_model() else {
+            return Ok(Vec::new());
+        };
+        Ok(deployment_ids
+            .into_iter()
+            .map(|deployment| GraphQlCostModel::for_deployment(deployment, model.clone()))
+            .collect())
     }
 
     async fn _cost_model(
         &self,
-        _ctx: &Context<'_>,
-        _deployment_id: DeploymentId,
+        ctx: &Context<'_>,
+        deployment_id: DeploymentId,
     ) -> Result<Option<GraphQlCostModel>, anyhow::Error> {
-        Ok(None)
+        let model = ctx.data_unchecked::<MinQueryFee>().cost_model();
+        Ok(model.map(|model| GraphQlCostModel::for_deployment(deployment_id, model)))
     }
 }
 
 pub type CostSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 
-pub async fn build_schema(max_batch_size: usize) -> CostSchema {
-    Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription).finish()
+pub async fn build_schema(min_query_fee: MinQueryFee, max_batch_size: usize) -> CostSchema {
+    Schema::build(Query::new(max_batch_size), EmptyMutation, EmptySubscription)
+        .data(min_query_fee)
+        .finish()
 }

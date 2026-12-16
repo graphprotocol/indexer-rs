@@ -33,6 +33,12 @@
 | `indexer_cost_model_batch_failed_total`     | Total number of failed batch `cost_model` queries.                                          | -               |
 | `indexer_cost_model_batch_invalid_total`    | Total number of batch `cost_model` queries with invalid deployment IDs.                     | -               |
 
+### Minimum query fee
+
+| Metric Name                                 | Description                                                                                 | Labels          |
+|---------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
+| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT served to gateways.                                                | -               |
+
 ### DIPs
 
 Only 1 of these 4 carries the `indexer_` prefix, so a dashboard or alert selector has to cover both spellings.

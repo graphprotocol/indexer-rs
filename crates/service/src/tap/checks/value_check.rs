@@ -7,24 +7,33 @@ use graph_tally_core::receipt::{
     Context, WithValueAndTimestamp,
 };
 
-use crate::tap::{CheckingReceipt, TapReceipt};
+use crate::{
+    min_query_fee::MinQueryFee,
+    tap::{CheckingReceipt, TapReceipt},
+};
 
-/// The lowest value any receipt may carry, in GRT wei.
-const MINIMAL_VALUE: u128 = 1;
+/// Checks that a receipt pays at least the minimum query fee.
+pub struct MinimumValue {
+    min_query_fee: MinQueryFee,
+}
 
-/// Checks that a receipt pays something for the query.
-pub struct MinimumValue;
+impl MinimumValue {
+    pub fn new(min_query_fee: MinQueryFee) -> Self {
+        Self { min_query_fee }
+    }
+}
 
 #[async_trait::async_trait]
 impl Check<TapReceipt> for MinimumValue {
     async fn check(&self, _: &Context, receipt: &CheckingReceipt) -> CheckResult {
         let value = receipt.signed_receipt().value();
-        if value >= MINIMAL_VALUE {
+        let expected_value = self.min_query_fee.lowest_accepted();
+        if value >= expected_value {
             Ok(())
         } else {
             Err(CheckError::Failed(anyhow!(
                 "Query receipt does not have the minimum value. Expected value: {}. Received value: {}.",
-                MINIMAL_VALUE, value,
+                expected_value, value,
             )))
         }
     }
@@ -36,7 +45,10 @@ mod tests {
     use test_assets::create_signed_receipt_v2;
 
     use super::MinimumValue;
-    use crate::tap::{CheckingReceipt, TapReceipt};
+    use crate::{
+        min_query_fee::MinQueryFee,
+        tap::{CheckingReceipt, TapReceipt},
+    };
 
     async fn receipt(value: u128) -> CheckingReceipt {
         CheckingReceipt::new(TapReceipt(
@@ -45,9 +57,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_any_fee_but_zero() {
+    async fn refuses_a_receipt_below_the_minimum_query_fee() {
+        let check = MinimumValue::new(MinQueryFee::fixed_for_test(1_000_000_000));
         let ctx = Context::new();
-        assert!(MinimumValue.check(&ctx, &receipt(1).await).await.is_ok());
-        assert!(MinimumValue.check(&ctx, &receipt(0).await).await.is_err());
+        assert!(check
+            .check(&ctx, &receipt(1_000_000_000).await)
+            .await
+            .is_ok());
+        assert!(check
+            .check(&ctx, &receipt(500_000_000).await)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn accepts_any_fee_but_zero_without_a_minimum() {
+        let check = MinimumValue::new(MinQueryFee::start(None, u128::MAX));
+        let ctx = Context::new();
+        assert!(check.check(&ctx, &receipt(1).await).await.is_ok());
+        assert!(check.check(&ctx, &receipt(0).await).await.is_err());
     }
 }

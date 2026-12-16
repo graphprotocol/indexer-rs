@@ -148,6 +148,15 @@ max_request_body_size = 2097152
 # to the sender for the duration of RAV request timestamp buffer.
 max_receipt_value_grt = "0.001" # 0.001 GRT. We use strings to prevent rounding errors
 
+# Optional: the lowest fee for a paid query, in US dollars. Leave it out to accept any fee.
+# Gateways read it in GRT on /cost. In GRT it must stay below max_receipt_value_grt, or every
+# paid query is refused.
+[service.min_query_fee]
+# US dollars per query. Use a string to prevent rounding errors.
+usd = "0.00001"
+# The price of 1 GRT in US dollars, which turns the fee into GRT.
+fixed_grt_price_usd = "0.0135"
+
 ################################################
 # Specific configurations to graph-tally-agent #
 ################################################
