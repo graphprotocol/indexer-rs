@@ -6,6 +6,8 @@
   "packages": {
     "crates/config": {},
     "crates/service": {},
-    "crates/graph-tally-agent": {}
+    "crates/graph-tally-agent": {
+      "release-as": "3.0.0"
+    }
   }
 }
