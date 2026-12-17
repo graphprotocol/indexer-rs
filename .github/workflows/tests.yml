@@ -11,9 +11,9 @@ jobs:
     name: cargo fmt
     runs-on: ubuntu-latest
     container:
-      image: rust:1.91-bookworm
+      image: rust:1.100-bookworm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup component add rustfmt
       - run: cargo fmt --all -- --check
 
@@ -21,17 +21,17 @@ jobs:
     name: cargo clippy
     runs-on: ubuntu-latest
     container:
-      image: rust:1.91-bookworm
+      image: rust:1.100-bookworm
     env:
       DATABASE_URL: postgres://postgres@postgres:5432
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install libsasl2-dev
         run: apt-get update && apt-get install -y libsasl2-dev
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
@@ -48,13 +48,13 @@ jobs:
     name: cargo test and coverage
     runs-on: ubuntu-latest
     container:
-      image: rust:1.91-bookworm
+      image: rust:1.100-bookworm
       options: --privileged -v /var/run/docker.sock:/var/run/docker.sock
     env:
       CI: true
       DOCKER_HOST: unix:///var/run/docker.sock
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Docker CLI and verify
         run: |
           curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.2.1.tgz | tar xz --strip-components=1 -C /usr/local/bin docker/docker
@@ -66,7 +66,7 @@ jobs:
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
@@ -77,7 +77,7 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@e69b7c43b3048e1a85079189804787fb0c941f13 # cargo-llvm-cov
+        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
       - name: Run tests and generate coverage report
         run: cargo llvm-cov test --all-features --workspace --lcov --output-path lcov.info
       - name: Upload coverage to Coveralls
@@ -90,12 +90,12 @@ jobs:
     name: cargo test docs code snippets
     runs-on: ubuntu-latest
     container:
-      image: rust:1.91-bookworm
+      image: rust:1.100-bookworm
       options: --privileged -v /var/run/docker.sock:/var/run/docker.sock
     env:
       DOCKER_HOST: unix:///var/run/docker.sock
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Docker CLI and verify
         run: |
           curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.2.1.tgz | tar xz --strip-components=1 -C /usr/local/bin docker/docker
@@ -107,7 +107,7 @@ jobs:
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
