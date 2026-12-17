@@ -3733,7 +3733,7 @@ dependencies = [
  "lazy_static",
  "log",
  "prometheus",
- "prost 0.14.4",
+ "prost 0.14.6",
  "rayon",
  "rdkafka 0.37.0",
  "serde",
@@ -4570,7 +4570,7 @@ dependencies = [
  "indexer-query",
  "ipfs-api-backend-hyper",
  "prometheus",
- "prost 0.14.4",
+ "prost 0.14.6",
  "rand 0.8.6",
  "reqwest 0.12.24",
  "serde",
@@ -4677,7 +4677,7 @@ dependencies = [
  "pin-project 1.2.0",
  "profiler",
  "prometheus",
- "prost 0.14.4",
+ "prost 0.14.6",
  "reqwest 0.12.24",
  "rstest",
  "serde",
@@ -4782,7 +4782,7 @@ dependencies = [
  "graph_tally_core",
  "graph_tally_graph",
  "num_cpus",
- "prost 0.14.4",
+ "prost 0.14.6",
  "rand 0.9.5",
  "rdkafka 0.40.0",
  "regex",
@@ -6500,12 +6500,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.14.4"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "528ac67416ff8646872a3c02cad9cc4ee5dc9f9540c9b10771855c95cb2e5ae1"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
 dependencies = [
  "bytes",
- "prost-derive 0.14.4",
+ "prost-derive 0.14.6",
 ]
 
 [[package]]
@@ -6515,13 +6515,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6c3320f9abac597dcbc668774ef006702672474aad53c6d596b62e487b40b1"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "once_cell",
  "petgraph",
  "prettyplease 0.2.37",
- "prost 0.14.4",
+ "prost 0.14.6",
  "prost-types 0.14.4",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
@@ -6550,7 +6550,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -6558,12 +6558,12 @@ dependencies = [
 
 [[package]]
 name = "prost-derive"
-version = "0.14.4"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -6593,7 +6593,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f94967dc7688f3054c7fac87473ffae4cc4c3904800e2d9f5b857246d8963b0a"
 dependencies = [
- "prost 0.14.4",
+ "prost 0.14.6",
 ]
 
 [[package]]
@@ -7729,7 +7729,7 @@ version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "662c7f8e99d46c9d3a87561d771a970c29efaccbab4bbdc6ab65d099d2358077"
 dependencies = [
- "prost 0.14.4",
+ "prost 0.14.6",
  "prost-types 0.14.4",
  "serde",
  "serde_json",
@@ -9337,7 +9337,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
- "prost 0.14.4",
+ "prost 0.14.6",
  "tonic 0.14.11",
 ]
 
@@ -10520,7 +10520,7 @@ source = "git+https://github.com/suchapalaver/wiremock-grpc-rs.git?branch=main#c
 dependencies = [
  "http-body 1.0.1",
  "log",
- "prost 0.14.4",
+ "prost 0.14.6",
  "rand 0.8.6",
  "tokio",
  "tonic 0.14.11",
