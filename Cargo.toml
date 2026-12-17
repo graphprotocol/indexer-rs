@@ -118,7 +118,7 @@ tracing-subscriber = { version = "0.3", features = [
 uuid = { version = "1.11.0", features = ["v7"] }
 wiremock = "0.6.1"
 wiremock-grpc = { git = "https://github.com/suchapalaver/wiremock-grpc-rs.git", branch = "main" }
-rdkafka = { version = "0.38.0", features = ["gssapi", "tracing"] }
+rdkafka = { version = "0.40.0", features = ["gssapi", "tracing"] }
 regex = "1"
 toml = "0.8"
 
