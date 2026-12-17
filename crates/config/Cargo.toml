@@ -22,5 +22,5 @@ sealed_test = "1.1.0"
 serde_json.workspace = true
 serde_test = "1.0.177"
 tempfile = "3.10.1"
-toml = { version = "1.0.0", default-features = false }
+toml = { version = "0.8.12", default-features = false }
 tracing-test = "0.2.5"
