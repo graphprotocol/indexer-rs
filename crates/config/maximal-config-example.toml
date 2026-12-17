@@ -47,6 +47,16 @@ port = 7300
 # The URL of the Postgres database used for the indexer components. The same database
 # that is used by the `indexer-agent`. It is expected that `indexer-agent` will create
 # the necessary tables.
+#
+# TLS follows libpq's `sslmode`, given as a URL query parameter:
+# - `disable`: never use TLS;
+# - `prefer` (the default): use TLS if the server offers it, without verifying it;
+# - `require`: always use TLS, without verifying the server;
+# - `verify-ca`: always use TLS, and verify the server certificate against a trusted CA
+#   (sqlx 0.8 also checks the host name here, like `verify-full`: launchbadge/sqlx#3861);
+# - `verify-full`: as `verify-ca`, and check that the certificate names the host.
+# `sslrootcert` names a PEM file of CAs to trust, in addition to the system trust store:
+# postgres_url = "postgres://postgres@postgres:5432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/postgres-ca.pem"
 postgres_url = "postgres://postgres@postgres:5432/postgres"
 # You can also use the following fields to specify the connection details separately.
 # either use `postgres_url` or the following fields.
@@ -55,6 +65,8 @@ postgres_url = "postgres://postgres@postgres:5432/postgres"
 # user = "user"
 # password = "pwd"
 # database = "postgres"
+# sslmode = "verify-full"
+# sslrootcert = "/etc/ssl/postgres-ca.pem"
 
 [graph_node]
 # URL to your graph-node's query endpoint
