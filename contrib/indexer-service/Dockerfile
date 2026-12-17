@@ -1,4 +1,4 @@
-FROM rust:1.100-bookworm as build
+FROM rust:1.91-bookworm as build
 WORKDIR /root
 # Copy from the root project directory (two levels up)
 COPY ../../ .
