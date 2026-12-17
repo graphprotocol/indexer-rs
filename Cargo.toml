@@ -41,7 +41,7 @@ bon = "3.3"
 build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
 clap = "4.4.3"
-educe = "0.6.0"
+educe = "0.8.0"
 env_logger = { version = "0.11.0", default-features = false }
 futures = "0.3"
 futures-util = { version = "0.3.28", default-features = false }
@@ -65,7 +65,7 @@ reqwest = { version = "0.12", features = [
     "charset",
     "h2",
 ], default-features = false }
-rstest = "0.24.0"
+rstest = "0.29.0"
 ruint = { version = "1.12.3", features = [
     "num-traits",
 ], default-features = false }
@@ -73,7 +73,7 @@ serde = { version = "1.0.206", default-features = false }
 serde_json = "1.0.124"
 serde_yaml = "0.9.21"
 serial_test = "3.2.0"
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx = { version = "0.8.2", features = [
     "bigdecimal",
     "chrono",
@@ -118,9 +118,9 @@ tracing-subscriber = { version = "0.3", features = [
 uuid = { version = "1.11.0", features = ["v7"] }
 wiremock = "0.6.1"
 wiremock-grpc = { git = "https://github.com/suchapalaver/wiremock-grpc-rs.git", branch = "main" }
-rdkafka = { version = "0.38.0", features = ["gssapi", "tracing"] }
+rdkafka = { version = "0.40.0", features = ["gssapi", "tracing"] }
 regex = "1"
-toml = "0.8"
+toml = "1.0"
 
 # Insta benefits from being compiled in release mode, even as dev dependency
 # see https://insta.rs/docs/quickstart
