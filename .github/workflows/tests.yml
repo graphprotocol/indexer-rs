@@ -31,7 +31,7 @@ jobs:
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
@@ -66,7 +66,7 @@ jobs:
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
@@ -107,7 +107,7 @@ jobs:
       - name: Install protobuf compiler
         run: apt-get update && apt-get install protobuf-compiler -y
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.head_ref, 'renovate/') }}
       - name: Configure sccache
         run: |
