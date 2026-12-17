@@ -41,7 +41,7 @@ bon = "3.3"
 build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
 clap = "4.4.3"
-educe = "0.6.0"
+educe = "0.8.0"
 env_logger = { version = "0.11.0", default-features = false }
 futures = "0.3"
 futures-util = { version = "0.3.28", default-features = false }
