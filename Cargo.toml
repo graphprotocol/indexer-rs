@@ -65,7 +65,7 @@ reqwest = { version = "0.12", features = [
     "charset",
     "h2",
 ], default-features = false }
-rstest = "0.24.0"
+rstest = "0.29.0"
 ruint = { version = "1.12.3", features = [
     "num-traits",
 ], default-features = false }
