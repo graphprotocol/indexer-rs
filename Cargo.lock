@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "graph-tally-agent"
-version = "2.2.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
