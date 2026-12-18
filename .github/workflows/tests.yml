@@ -45,7 +45,9 @@ jobs:
       - run: cargo clippy --all-features --all-targets -- -A dead-code -D warnings
       # The dips build script rewrites this tracked folder, so a generator update must commit its output
       - name: Check the committed DIPs gRPC code is up to date
-        run: git diff --exit-code -- crates/dips/src/proto
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --exit-code -- crates/dips/src/proto
 
   test-and-coverage:
     name: cargo test and coverage
