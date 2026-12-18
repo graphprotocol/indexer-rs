@@ -375,6 +375,22 @@ fn aggregator_endpoint(url: &Url, config: &SenderAccountConfig) -> anyhow::Resul
         .timeout(config.rav_request_timeout))
 }
 
+/// Connects to a sender's aggregator.
+async fn connect_aggregator(
+    url: &Url,
+    config: &SenderAccountConfig,
+) -> anyhow::Result<GraphTallyAggregatorClient<Channel>> {
+    let endpoint = aggregator_endpoint(url, config)?;
+    GraphTallyAggregatorClient::connect(endpoint.clone())
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to connect to the GraphTallyAggregator endpoint '{}'",
+                endpoint.uri()
+            )
+        })
+}
+
 /// Stops a spawned task when dropped, so the tasks a [SenderAccount] starts end with it, including
 /// when it fails to start.
 struct AbortOnDrop(JoinHandle<()>);
@@ -847,16 +863,7 @@ impl Actor for SenderAccount {
             .with_label_values(&[&sender_id.to_string()])
             .set(config.trigger_value as f64);
 
-        let endpoint = aggregator_endpoint(&sender_aggregator_endpoint, config)?;
-
-        let aggregator = GraphTallyAggregatorClient::connect(endpoint.clone())
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to connect to the GraphTallyAggregator endpoint '{}'",
-                    endpoint.uri()
-                )
-            })?;
+        let aggregator = connect_aggregator(&sender_aggregator_endpoint, config).await?;
         // wiremock_grpc used for tests doesn't support Zstd compression
         #[cfg(not(test))]
         let aggregator = aggregator.send_compressed(tonic::codec::CompressionEncoding::Zstd);
@@ -1692,9 +1699,9 @@ pub mod tests {
     };
 
     use super::{
-        aggregator_endpoint, update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
-        ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER,
-        RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
+        aggregator_endpoint, connect_aggregator, update_balance_and_last_ravs, RavInformation,
+        SenderAccountMessage, ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES,
+        MAX_FEE_PER_SENDER, RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
         UNAGGREGATED_FEES_BY_VERSION,
     };
     use crate::{
@@ -3393,6 +3400,31 @@ pub mod tests {
         assert!(
             matches!(connection, Ok(Err(_))),
             "Connecting to the aggregator should give up with an error, got {connection:?}"
+        );
+    }
+    #[tokio::test]
+    async fn test_aggregator_connection_gives_up_on_a_tls_handshake_that_never_finishes() {
+        // The agent installs ring as its TLS provider at startup. Installing it fails only when
+        // another test installed a provider first.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The kernel completes TCP connections to this listener, but nothing ever answers, as with
+        // an aggregator whose process hangs.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = reqwest::Url::parse(&format!("https://{address}")).unwrap();
+        let config = Box::leak(Box::new(super::SenderAccountConfig {
+            rav_request_timeout: Duration::from_secs(1),
+            ..get_sender_account_config().clone()
+        }));
+
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), connect_aggregator(&url, config)).await;
+
+        assert!(
+            matches!(connection, Ok(Err(_))),
+            "Connecting to the aggregator should give up with an error, got {:?}",
+            connection.map(|result| result.map(|_| ()))
         );
     }
 }
