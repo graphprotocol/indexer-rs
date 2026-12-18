@@ -807,4 +807,57 @@ templates:
         inflight.store(0, Ordering::Relaxed);
         assert_eq!(client.max_attempts(), IPFS_MAX_ATTEMPTS);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_retries_does_not_retry_a_failure_that_cannot_change() {
+        // Arrange: IPFS content never changes, so a file over the size cap or a manifest
+        // that does not parse fails the same way on every attempt.
+        let client =
+            IpfsClient::new("http://localhost:5001", Arc::new(AtomicUsize::new(0))).unwrap();
+        let permanent: [fn() -> crate::DipsError; 2] = [
+            || crate::DipsError::ManifestTooLarge {
+                file: "QmBig".to_string(),
+                limit_bytes: crate::ipfs::IPFS_MAX_MANIFEST_BYTES,
+            },
+            || crate::DipsError::InvalidSubgraphManifest("QmBad".to_string()),
+        ];
+
+        for make_error in permanent {
+            let attempts = &AtomicUsize::new(0);
+
+            // Act
+            let result: Result<(), _> = client
+                .with_retries("QmFile", || async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(make_error())
+                })
+                .await;
+
+            // Assert
+            assert!(result.is_err());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{result:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_retries_retries_a_failure_that_may_pass_later() {
+        // Arrange
+        let client =
+            IpfsClient::new("http://localhost:5001", Arc::new(AtomicUsize::new(0))).unwrap();
+        let attempts = &AtomicUsize::new(0);
+
+        // Act
+        let result: Result<(), _> = client
+            .with_retries("QmFile", || async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(crate::DipsError::SubgraphManifestUnavailable(
+                    "QmFile: timeout".to_string(),
+                ))
+            })
+            .await;
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), IPFS_MAX_ATTEMPTS as usize);
+    }
 }
