@@ -42,7 +42,7 @@ graph_tally_graph.workspace = true
 graph_tally_aggregator.workspace = true
 uuid.workspace = true
 bon.workspace = true
-tower_governor = { version = "0.7.0", features = ["axum"] }
+tower_governor = { version = "0.8.0", features = ["axum"] }
 governor = "0.8.0"
 tower-http = { version = "0.7.0", features = [
     "auth",
