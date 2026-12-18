@@ -3288,9 +3288,10 @@ pub mod tests {
         )
         .await;
 
+        let update = tokio::time::timeout(Duration::from_millis(200), messages.recv()).await;
         assert!(
-            messages.try_recv().is_err(),
-            "A failed RAV lookup should skip the balance update"
+            update.is_err(),
+            "A failed RAV lookup should skip the balance update, got {update:?}"
         );
     }
 

@@ -333,14 +333,16 @@ impl Actor for SenderAccountsManager {
                 async move {
                     let start = state_ref
                         .create_or_deny_sender(supervisor, sender_id, allocation_ids)
-                        .await;
-                    (start == SenderAccountStart::Failed).then_some(sender_id)
+                        .await?;
+                    anyhow::Ok((start == SenderAccountStart::Failed).then_some(sender_id))
                 }
             })
             .buffer_unordered(10) // Limit concurrency to 10 senders at a time
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
+            .collect::<Vec<anyhow::Result<Option<Address>>>>()
+            .await
+            .into_iter()
+            .filter_map(Result::transpose)
+            .collect::<anyhow::Result<_>>()?;
         state.schedule_restart_round(&myself, failed_senders);
 
         // Start the new_receipts_watcher task that will consume from the `pglistener`
@@ -390,7 +392,7 @@ impl Actor for SenderAccountsManager {
                 for sender in target_senders.difference(&state.sender_ids_v2) {
                     let start = state
                         .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new())
-                        .await;
+                        .await?;
                     if start == SenderAccountStart::Failed {
                         failed_senders.push(*sender);
                     }
@@ -416,7 +418,7 @@ impl Actor for SenderAccountsManager {
                 if senders.is_empty() {
                     state.failed_restart_rounds = 0;
                 } else {
-                    state.restart_sender_accounts(&myself, senders).await;
+                    state.restart_sender_accounts(&myself, senders).await?;
                 }
             }
         }
@@ -465,7 +467,7 @@ impl Actor for SenderAccountsManager {
                 };
 
                 if state.should_restart(&sender_id) {
-                    state.restart_sender_account(&myself, sender_id).await;
+                    state.restart_sender_account(&myself, sender_id).await?;
                 }
             }
             _ => {}
@@ -487,13 +489,13 @@ impl State {
     }
 
     /// Starts a sender's [SenderAccount] under the manager. When that fails, it denies the sender
-    /// so it can no longer send queries.
+    /// so it can no longer send queries, and returns an error if the denial fails too.
     async fn create_or_deny_sender(
         &self,
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
-    ) -> SenderAccountStart {
+    ) -> anyhow::Result<SenderAccountStart> {
         tracing::info!(
             sender = %sender_id,
             initial_allocations = allocation_ids.len(),
@@ -513,24 +515,18 @@ impl State {
             .create_sender_account(supervisor, sender_id, allocation_ids)
             .await
         else {
-            return SenderAccountStart::Started;
+            return Ok(SenderAccountStart::Started);
         };
         tracing::error!(
             "There was an error while starting the sender {}, denying it. Error: {:?}",
             sender_id,
             e
         );
-        if let Err(error) = SenderAccount::deny_sender(&self.pgpool, sender_id).await {
-            tracing::error!(
-                %sender_id,
-                error = format!("{error:#}"),
-                "Could not deny the sender"
-            );
-        }
+        SenderAccount::deny_sender(&self.pgpool, sender_id).await?;
         if known_sender {
-            SenderAccountStart::Failed
+            Ok(SenderAccountStart::Failed)
         } else {
-            SenderAccountStart::UnknownSender
+            Ok(SenderAccountStart::UnknownSender)
         }
     }
 
@@ -593,14 +589,14 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         sender_id: Address,
-    ) {
+    ) -> anyhow::Result<()> {
         if !self.senders_awaiting_restart.is_empty() {
             tracing::info!(%sender_id, "SenderAccount will restart with the next restart round");
             self.senders_awaiting_restart.insert(sender_id);
-            return;
+            return Ok(());
         }
         self.restart_sender_accounts(myself, HashSet::from([sender_id]))
-            .await;
+            .await
     }
 
     /// Restarts the [SenderAccount]s of `senders` after 1 lookup of pending allocations. When the
@@ -609,7 +605,7 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         senders: HashSet<Address>,
-    ) {
+    ) -> anyhow::Result<()> {
         let lookup_timeout = self.config.tap_sender_timeout;
         let error =
             match tokio::time::timeout(lookup_timeout, self.get_pending_sender_allocation_id_v2())
@@ -622,7 +618,7 @@ impl State {
                             pending_allocations.remove(&sender_id).unwrap_or_default();
                         let start = self
                             .create_or_deny_sender(myself.get_cell(), sender_id, allocations)
-                            .await;
+                            .await?;
                         if start == SenderAccountStart::Failed {
                             failed_senders.push(sender_id);
                         }
@@ -632,7 +628,7 @@ impl State {
                     } else {
                         self.schedule_restart_round(myself, failed_senders);
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(Err(error)) => error,
                 Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
@@ -643,6 +639,7 @@ impl State {
             "Could not load pending allocations to restart SenderAccounts, retrying later"
         );
         self.schedule_restart_round(myself, senders);
+        Ok(())
     }
 
     /// Adds `senders` to the next restart round, and schedules that round unless 1 is already
@@ -1368,7 +1365,8 @@ mod tests {
         let (_prefix, state) = create_state(pgpool.clone()).await;
         state
             .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
-            .await;
+            .await
+            .unwrap();
 
         let denied = sqlx::query(
             r#"
@@ -2113,13 +2111,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_denying_a_sender_without_a_database_does_not_panic_the_manager() {
-        let (_, state) = create_state(unreachable_pgpool()).await;
-        let supervisor = DummyActor::spawn().await;
+    async fn test_new_sender_that_can_neither_start_nor_be_denied_fails_the_manager() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, _received) = spawn_manager_stand_in().await;
 
-        // INDEXER has no aggregator endpoint, so the manager cannot start it and denies it.
-        state
-            .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
+        // INDEXER has no aggregator endpoint, so the manager cannot start it, and without a
+        // database it cannot deny it either.
+        let result = SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
+                &mut state,
+            )
             .await;
+
+        assert!(
+            result.is_err(),
+            "The manager should fail rather than serve a sender it could neither start nor deny"
+        );
     }
 }
