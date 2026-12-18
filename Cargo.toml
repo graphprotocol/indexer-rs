@@ -36,7 +36,7 @@ axum = { version = "0.8.6", default-features = false, features = [
 ] }
 base64 = "0.22.1"
 bigdecimal = "0.4.3"
-bip39 = "2.0.0"
+bip39 = "3.0.0"
 bon = "3.3"
 build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
@@ -56,7 +56,7 @@ ipnet = "2.11.0"
 itertools = "0.14.0"
 prometheus = "0.14.0"
 prost = "0.14.1"
-ractor = { version = "0.15.7", features = [
+ractor = { version = "0.16.0", features = [
     "async-trait",
     "tokio_runtime",
 ], default-features = false }
@@ -88,8 +88,8 @@ sqlx = { version = "0.9.0", features = [
 stdext = "0.3.3"
 tempfile = "3.8.0"
 test-log = { version = "0.2.12", default-features = false }
-testcontainers-modules = { version = "0.12.1", features = ["postgres"] }
-test-with = "0.14.6"
+testcontainers-modules = { version = "0.16.0", features = ["postgres"] }
+test-with = "0.17.0"
 thegraph-core = { version = "0.15.2", features = [
     "attestation",
     "alloy-eip712",
