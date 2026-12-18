@@ -37,7 +37,7 @@ pub async fn check_deployment_status(
     let req_body = DeploymentStatusQuery::build_query(deployment_status_query::Variables {
         ids: vec![deployment.to_string()],
     });
-    let client = reqwest::Client::new();
+    let client = crate::http_client_builder().build()?;
     let response = client.post(status_url).json(&req_body).send().await?;
     let graphql_response: graphql_client::Response<deployment_status_query::ResponseData> =
         response.json().await?;
