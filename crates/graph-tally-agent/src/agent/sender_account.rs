@@ -367,6 +367,13 @@ pub struct State {
     watcher_tasks: Vec<AbortOnDrop>,
 }
 
+/// The endpoint of a sender's aggregator, with a time limit on each request.
+fn aggregator_endpoint(url: &Url, config: &SenderAccountConfig) -> anyhow::Result<Endpoint> {
+    Ok(Endpoint::new(url.to_string())
+        .context("Failed to create an endpoint for the sender aggregator")?
+        .timeout(config.rav_request_timeout))
+}
+
 /// Stops a spawned task when dropped, so the tasks a [SenderAccount] starts end with it, including
 /// when it fails to start.
 struct AbortOnDrop(JoinHandle<()>);
@@ -839,9 +846,7 @@ impl Actor for SenderAccount {
             .with_label_values(&[&sender_id.to_string()])
             .set(config.trigger_value as f64);
 
-        let endpoint = Endpoint::new(sender_aggregator_endpoint.to_string())
-            .context("Failed to create an endpoint for the sender aggregator")?
-            .timeout(config.rav_request_timeout);
+        let endpoint = aggregator_endpoint(&sender_aggregator_endpoint, config)?;
 
         let aggregator = GraphTallyAggregatorClient::connect(endpoint.clone())
             .await
@@ -1686,7 +1691,7 @@ pub mod tests {
     };
 
     use super::{
-        update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
+        aggregator_endpoint, update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
         ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER,
         RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
         UNAGGREGATED_FEES_BY_VERSION,
@@ -3364,6 +3369,29 @@ pub mod tests {
         assert!(
             state.denied,
             "A sender should stay denied when the denylist cannot be updated"
+        );
+    }
+    #[tokio::test]
+    async fn test_aggregator_connection_gives_up_on_a_host_that_never_answers() {
+        // The kernel drops connection attempts to a listener whose accept queue is full, as a
+        // firewall that drops packets would.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _queued = std::net::TcpStream::connect(address).unwrap();
+        let url = reqwest::Url::parse(&format!("http://{address}")).unwrap();
+        let config = Box::leak(Box::new(super::SenderAccountConfig {
+            rav_request_timeout: Duration::from_secs(1),
+            ..get_sender_account_config().clone()
+        }));
+        let endpoint = aggregator_endpoint(&url, config).unwrap();
+
+        let connection = tokio::time::timeout(Duration::from_secs(10), endpoint.connect()).await;
+
+        assert!(
+            matches!(connection, Ok(Err(_))),
+            "Connecting to the aggregator should give up with an error, got {connection:?}"
         );
     }
 }
