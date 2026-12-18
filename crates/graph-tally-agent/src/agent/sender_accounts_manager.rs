@@ -385,15 +385,7 @@ impl Actor for SenderAccountsManager {
                 state.sender_ids_v2 = target_senders;
             }
             SenderAccountsManagerMessage::RetrySenderAccountRestart { sender_id, attempt } => {
-                if !state.sender_ids_v2.contains(&sender_id) {
-                    tracing::info!(%sender_id, "Sender was removed while its restart was pending, not restarting it");
-                } else if ActorRef::<SenderAccountMessage>::where_is(
-                    state.format_sender_account(&sender_id),
-                )
-                .is_some()
-                {
-                    tracing::info!(%sender_id, "SenderAccount is already running, skipping its pending restart");
-                } else {
+                if state.should_restart(&sender_id) {
                     state
                         .restart_sender_account(&myself, sender_id, attempt)
                         .await;
@@ -444,7 +436,9 @@ impl Actor for SenderAccountsManager {
                     }
                 };
 
-                state.restart_sender_account(&myself, sender_id, 1).await;
+                if state.should_restart(&sender_id) {
+                    state.restart_sender_account(&myself, sender_id, 1).await;
+                }
             }
             _ => {}
         }
@@ -539,6 +533,22 @@ impl State {
         )
         .await?;
         Ok(())
+    }
+
+    /// Whether a failed sender's [SenderAccount] should start again: the sender must still be in
+    /// escrow, and no [SenderAccount] of that name may be running already.
+    fn should_restart(&self, sender_id: &Address) -> bool {
+        if !self.sender_ids_v2.contains(sender_id) {
+            tracing::info!(%sender_id, "Sender is no longer in escrow, not restarting its SenderAccount");
+            return false;
+        }
+        if ActorRef::<SenderAccountMessage>::where_is(self.format_sender_account(sender_id))
+            .is_some()
+        {
+            tracing::info!(%sender_id, "SenderAccount is already running, not restarting it");
+            return false;
+        }
+        true
     }
 
     /// Restarts a sender's failed [SenderAccount]. When the sender's pending allocations cannot be
