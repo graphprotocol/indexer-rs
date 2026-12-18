@@ -47,11 +47,8 @@ struct StatusRequest {
     query: String,
 }
 
-/// Recursively extracts all field names from a selection set, including those
-/// inside inline fragments and fragment spreads.
-///
-/// This function prevents bypass attacks where forbidden fields are hidden inside
-/// inline fragments (`... { forbiddenField }`) or named fragment spreads (`...FragmentName`).
+/// Collects every root field name in a selection set, including those inside inline fragments
+/// and fragment spreads, so a forbidden field cannot get through hidden inside a fragment.
 fn extract_root_fields<'a>(
     selection_set: &'a q::SelectionSet<String>,
     fragments: &'a HashMap<String, q::FragmentDefinition<String>>,
@@ -107,10 +104,8 @@ fn extract_root_fields<'a>(
     Ok(fields)
 }
 
-/// Forwards GraphQL status queries to graph-node after validating allowed root fields.
-///
-/// This handler uses direct HTTP forwarding for optimal performance, avoiding
-/// the overhead of multiple serialization/deserialization layers.
+/// Forwards a status query to graph-node once its root fields are allowed, and passes the reply
+/// on as it is rather than parsing it into types and back.
 pub async fn status(
     State((state, max_request_body_size)): State<(GraphNodeState, usize)>,
     body: Bytes,
