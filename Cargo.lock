@@ -4709,6 +4709,7 @@ dependencies = [
  "indexer-monitor",
  "indexer-query",
  "indexer-receipt",
+ "indexer-watcher",
  "insta",
  "ipnet",
  "itertools 0.14.0",
@@ -4745,6 +4746,7 @@ name = "indexer-watcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "sqlx",
  "tokio",
  "tracing",
 ]

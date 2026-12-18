@@ -124,6 +124,9 @@ impl AllocationRedeemedCheck {
         cancel_token: tokio_util::sync::CancellationToken,
         #[cfg(test)] notify: std::sync::Arc<tokio::sync::Notify>,
     ) {
+        // Make try_recv return Ok(None) when the connection drops instead of retrying inside
+        // sqlx without a pause. The Ok(None) branch below then reconnects, sleeping on failure.
+        pglistener.eager_reconnect(false);
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
