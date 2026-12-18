@@ -50,7 +50,7 @@ graph-networks-registry = "0.6.1"
 graph_tally_aggregator = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
 graph_tally_core = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a", default-features = false }
 graph_tally_graph = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
-hex-literal = "0.4.1"
+hex-literal = "1.0.0"
 insta = "1.42.2"
 ipnet = "2.11.0"
 itertools = "0.14.0"
