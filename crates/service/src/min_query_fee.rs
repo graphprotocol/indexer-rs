@@ -475,7 +475,8 @@ async fn listen(database: &PgPool) -> sqlx::Result<PgListener> {
     Ok(listener)
 }
 
-/// Uses `price`, read by this replica, and sends it to the other replicas if it is used.
+/// Uses `price`, read by this replica, and sends it to the other replicas. A read of an earlier
+/// round than the price in use still keeps their minimum applying, so it is sent as well.
 async fn use_and_share(
     sender: &watch::Sender<Minimum>,
     usd: &BigDecimal,
@@ -483,7 +484,7 @@ async fn use_and_share(
     price: Price,
 ) -> Offer {
     let offered = offer(sender, usd, price.clone(), "this replica");
-    if offered == Offer::Used {
+    if offered != Offer::TooLarge {
         share(database, &Message::Price(price)).await;
     }
     offered
@@ -1122,6 +1123,34 @@ mod tests {
 
         assert_eq!(offered, Offer::Used);
         assert_eq!(next_message(&mut other_replica).await, Message::Price(read));
+    }
+
+    #[tokio::test]
+    async fn a_replica_sends_the_others_a_read_of_an_earlier_round_too() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let mut other_replica = listen_as_another_replica(&test_db.pool).await;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let read_at = UNIX_EPOCH + Duration::from_millis(now_ms as u64);
+        let now = Instant::now();
+        let in_use = Minimum::default().priced_at(
+            price(2, "0.01", read_at),
+            1_000_000_000,
+            now,
+            now + MIN_QUERY_FEE_STALE_AFTER,
+        );
+        let (sender, _receiver) = watch::channel(in_use);
+
+        let earlier = price(1, "0.02", read_at);
+        let offered = use_and_share(&sender, &usd("0.00001"), &test_db.pool, earlier.clone()).await;
+
+        assert_eq!(offered, Offer::Older);
+        assert_eq!(
+            next_message(&mut other_replica).await,
+            Message::Price(earlier)
+        );
     }
 
     #[tokio::test]
