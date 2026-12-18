@@ -367,10 +367,11 @@ pub struct State {
     watcher_tasks: Vec<AbortOnDrop>,
 }
 
-/// The endpoint of a sender's aggregator, with a time limit on each request.
+/// The endpoint of a sender's aggregator, with a time limit on connecting and on each request.
 fn aggregator_endpoint(url: &Url, config: &SenderAccountConfig) -> anyhow::Result<Endpoint> {
     Ok(Endpoint::new(url.to_string())
         .context("Failed to create an endpoint for the sender aggregator")?
+        .connect_timeout(config.rav_request_timeout)
         .timeout(config.rav_request_timeout))
 }
 
