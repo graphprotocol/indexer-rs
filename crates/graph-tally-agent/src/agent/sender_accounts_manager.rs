@@ -1095,6 +1095,7 @@ pub fn init_metrics() {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
+        io::{Read, Write},
         time::Duration,
     };
 
@@ -1526,6 +1527,31 @@ mod tests {
             .unwrap()
     }
 
+    /// A pool whose only connection completes the Postgres handshake and is then closed by the
+    /// server, so the connection opens fine but its first query fails.
+    fn pgpool_that_hangs_up_after_connecting() -> PgPool {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut length = [0; 4];
+            socket.read_exact(&mut length).unwrap();
+            let mut startup_message = vec![0; u32::from_be_bytes(length) as usize - 4];
+            socket.read_exact(&mut startup_message).unwrap();
+            // AuthenticationOk, then ReadyForQuery. The socket closes when it goes out of scope.
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+        });
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&format!(
+                "postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable"
+            ))
+            .unwrap()
+    }
+
     /// Stands in for the manager's own actor when a test calls its handlers directly, and passes
     /// on every message the handlers send it.
     struct ManagerStandIn {
@@ -1815,5 +1841,30 @@ mod tests {
         .await;
 
         assert_eq!(result.unwrap(), 3);
+    }
+    #[tokio::test]
+    async fn test_receipts_watcher_stops_the_manager_when_listen_fails() {
+        let pgpool = pgpool_that_hangs_up_after_connecting();
+        let pglistener = PgListener::connect_with(&pgpool).await.unwrap();
+        let manager = DummyActor::spawn().await;
+
+        let watcher_result = tokio::spawn(
+            new_receipts_watcher()
+                .actor_cell(manager.get_cell())
+                .pglistener(pglistener)
+                .escrow_accounts_rx(watch::channel(EscrowAccounts::default()).1)
+                .call(),
+        )
+        .await;
+
+        assert_eq!(
+            manager.get_status(),
+            ActorStatus::Stopped,
+            "The manager should stop when the receipts watcher cannot subscribe to notifications"
+        );
+        assert!(
+            watcher_result.is_ok(),
+            "The receipts watcher should not panic when it cannot subscribe to notifications"
+        );
     }
 }
