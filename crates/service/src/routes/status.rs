@@ -806,4 +806,61 @@ mod tests {
 
         assert!(json["message"].as_str().unwrap().contains("invalid"));
     }
+
+    #[tokio::test]
+    async fn test_reply_over_the_limit_returns_bad_gateway() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"indexingStatuses": [{"subgraph": "Qm123", "health": "healthy"}]}
+            })))
+            .mount(&mock_server)
+            .await;
+        let app = setup_test_router_with_reply_limit(&mock_server, 10).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph health}}"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("10 bytes"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_error_reply_over_the_limit_is_not_passed_on() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("x".repeat(100)))
+            .mount(&mock_server)
+            .await;
+        let app = setup_test_router_with_reply_limit(&mock_server, 10).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph}}"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["message"].as_str().unwrap();
+        assert!(!message.contains("xxxxxxxxxxx"), "{message}");
+        assert!(message.contains("10 bytes"), "{message}");
+    }
 }

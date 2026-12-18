@@ -110,3 +110,72 @@ pub async fn healthz(State(state): State<HealthzState>) -> impl IntoResponse {
         Json(json!({ "status": status, "checks": checks })),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+        routing::get,
+        Router,
+    };
+    use serde_json::{json, Value};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    use super::{healthz, HealthzState};
+
+    /// The database check fails fast against a port nothing listens on; only graph-node's is read.
+    async fn graph_node_check(_max_response_body_size: usize) -> Value {
+        let graph_node = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"__typename": "Query"}})),
+            )
+            .mount(&graph_node)
+            .await;
+        let state = HealthzState {
+            db: PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(100))
+                .connect_lazy("postgres://postgres@127.0.0.1:1/none")
+                .unwrap(),
+            http_client: reqwest::Client::new(),
+            graph_node_status_url: format!("{}/status", graph_node.uri()).parse().unwrap(),
+        };
+        let app = Router::new().route("/healthz", get(healthz).with_state(state));
+
+        let request = Request::builder()
+            .uri("/healthz")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["checks"]["graph_node"].clone()
+    }
+
+    #[tokio::test]
+    async fn graph_node_reply_under_the_limit_is_healthy() {
+        let check = graph_node_check(1024).await;
+
+        assert_eq!(check["status"], "healthy", "{check}");
+    }
+
+    #[tokio::test]
+    async fn graph_node_reply_over_the_limit_is_unhealthy() {
+        let check = graph_node_check(10).await;
+
+        assert_eq!(check["status"], "unhealthy", "{check}");
+        assert!(
+            check["error"].as_str().unwrap().contains("10 bytes"),
+            "{check}"
+        );
+    }
+}
