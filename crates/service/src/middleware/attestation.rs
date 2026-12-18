@@ -112,7 +112,7 @@ mod attestation_tests {
         body::{to_bytes, Body},
         http::{Request, Response},
         middleware::from_fn,
-        routing::get,
+        routing::{get, MethodRouter},
         Router,
     };
     use indexer_allocation::Allocation;
@@ -128,6 +128,13 @@ mod attestation_tests {
 
     const REQUEST: &str = "request";
     const RESPONSE: &str = "response";
+    const MAX_RESPONSE_BODY_SIZE: usize = 1024;
+
+    fn app_with_limit(route: MethodRouter, _max_response_body_size: usize) -> Router {
+        Router::new()
+            .route("/", route)
+            .layer(from_fn(attestation_middleware))
+    }
 
     fn allocation_signer() -> (Allocation, AttestationSigner) {
         let allocation = INDEXER_ALLOCATIONS
@@ -163,7 +170,6 @@ mod attestation_tests {
     #[tokio::test]
     async fn test_create_attestation() {
         let (allocation, signer) = allocation_signer();
-        let middleware = from_fn(attestation_middleware);
 
         let handle = move |_: Request<Body>| async move {
             let mut res = Response::new(RESPONSE.to_string());
@@ -173,7 +179,7 @@ mod attestation_tests {
             res
         };
 
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         // with signer
         let res = send_request(app, Some(signer.clone())).await;
@@ -193,8 +199,7 @@ mod attestation_tests {
         let (_, signer) = allocation_signer();
         let handle = move |_: Request<Body>| async move { Response::new(RESPONSE.to_string()) };
 
-        let middleware = from_fn(attestation_middleware);
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         let res = send_request(app, Some(signer.clone())).await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -210,10 +215,20 @@ mod attestation_tests {
             Response::new(RESPONSE.to_string());
         };
 
-        let middleware = from_fn(attestation_middleware);
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         let res = send_request(app, None).await;
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_reply_over_the_limit_is_refused() {
+        let (_, signer) = allocation_signer();
+        let handle = move |_: Request<Body>| async move { Response::new(RESPONSE.to_string()) };
+
+        let app = app_with_limit(get(handle), RESPONSE.len() - 1);
+
+        let res = send_request(app, Some(signer)).await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 }

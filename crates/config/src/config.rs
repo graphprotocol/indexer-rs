@@ -2076,6 +2076,21 @@ mod tests {
         assert!(result.unwrap_err().contains("metrics.port"));
     }
 
+    /// Test that config validation rejects a graph-node reply size limit of 0.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_validation_rejects_zero_max_response_body_size() {
+        env::set_var("INDEXER_SERVICE_SERVICE__MAX_RESPONSE_BODY_SIZE", "0");
+        let result = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        );
+
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("service.max_response_body_size"));
+    }
+
     // === DIPS Startup Validation Tests ===
 
     /// Test that minimal config has no DIPS section (safe default for existing indexers).
