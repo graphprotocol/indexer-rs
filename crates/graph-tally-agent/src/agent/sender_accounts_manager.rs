@@ -28,7 +28,7 @@ use thegraph_core::{
     alloy::{hex::ToHexExt, primitives::Address, sol_types::Eip712Domain},
     AllocationId as AllocationIdCore, CollectionId,
 };
-use tokio::{select, sync::watch::Receiver};
+use tokio::sync::watch::Receiver;
 
 use super::sender_account::{
     SenderAccount, SenderAccountArgs, SenderAccountConfig, SenderAccountMessage,
@@ -49,6 +49,10 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Startup tries each database step this many times before it gives up, waiting 1s, 2s, 4s and 8s.
 const STARTUP_ATTEMPTS: u32 = 5;
 const STARTUP_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// A failed sender restart is tried again after 1s, with the wait doubling up to 60s.
+const SENDER_RESTART_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const SENDER_RESTART_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Notification received by pgnotify for V2 (Horizon) receipts
 ///
@@ -173,6 +177,15 @@ pub enum SenderAccountsManagerMessage {
     ///
     /// This tracks only v2 accounts
     UpdateSenderAccountsV2(HashSet<Address>),
+
+    /// Tries again to restart a sender's failed [SenderAccount], after an earlier attempt could not
+    /// load the sender's pending allocations from the database
+    RetrySenderAccountRestart {
+        /// Sender whose [SenderAccount] failed
+        sender_id: Address,
+        /// Number of this restart attempt, counting the first one as 1
+        attempt: u32,
+    },
 }
 
 /// Arguments received in startup while spawing [SenderAccount] actor
@@ -371,6 +384,21 @@ impl Actor for SenderAccountsManager {
 
                 state.sender_ids_v2 = target_senders;
             }
+            SenderAccountsManagerMessage::RetrySenderAccountRestart { sender_id, attempt } => {
+                if !state.sender_ids_v2.contains(&sender_id) {
+                    tracing::info!(%sender_id, "Sender was removed while its restart was pending, not restarting it");
+                } else if ActorRef::<SenderAccountMessage>::where_is(
+                    state.format_sender_account(&sender_id),
+                )
+                .is_some()
+                {
+                    tracing::info!(%sender_id, "SenderAccount is already running, skipping its pending restart");
+                } else {
+                    state
+                        .restart_sender_account(&myself, sender_id, attempt)
+                        .await;
+                }
+            }
         }
         Ok(())
     }
@@ -416,32 +444,7 @@ impl Actor for SenderAccountsManager {
                     }
                 };
 
-                let mut sender_allocation = select! {
-                    sender_allocation = state.get_pending_sender_allocation_id_v2() => match sender_allocation {
-                        Ok(sender_allocation) => sender_allocation,
-                        Err(error) => {
-                            tracing::error!(
-                                %sender_id,
-                                error = format!("{error:#}"),
-                                "Could not load pending allocations to restart SenderAccount, stopping the manager"
-                            );
-                            return Err(error
-                                .context(format!("failed to restart SenderAccount {sender_id}"))
-                                .into());
-                        }
-                    },
-                    _ = tokio::time::sleep(state.config.tap_sender_timeout) => {
-                        tracing::error!(version = "V2", "Timeout while getting pending sender allocation ids");
-                        return Ok(());
-                    }
-                };
-                let allocations = sender_allocation
-                    .remove(&sender_id)
-                    .unwrap_or(HashSet::new());
-
-                state
-                    .create_or_deny_sender(myself.get_cell(), sender_id, allocations)
-                    .await;
+                state.restart_sender_account(&myself, sender_id, 1).await;
             }
             _ => {}
         }
@@ -536,6 +539,44 @@ impl State {
         )
         .await?;
         Ok(())
+    }
+
+    /// Restarts a sender's failed [SenderAccount]. When the sender's pending allocations cannot be
+    /// loaded, it asks the manager to try again later instead of leaving the sender down.
+    async fn restart_sender_account(
+        &self,
+        myself: &ActorRef<SenderAccountsManagerMessage>,
+        sender_id: Address,
+        attempt: u32,
+    ) {
+        let lookup_timeout = self.config.tap_sender_timeout;
+        let error =
+            match tokio::time::timeout(lookup_timeout, self.get_pending_sender_allocation_id_v2())
+                .await
+            {
+                Ok(Ok(mut pending_allocations)) => {
+                    let allocations = pending_allocations.remove(&sender_id).unwrap_or_default();
+                    self.create_or_deny_sender(myself.get_cell(), sender_id, allocations)
+                        .await;
+                    return;
+                }
+                Ok(Err(error)) => error,
+                Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
+            };
+        let retry_in = sender_restart_retry_delay(attempt);
+        tracing::warn!(
+            %sender_id,
+            attempt,
+            ?retry_in,
+            error = format!("{error:#}"),
+            "Could not load pending allocations to restart SenderAccount, retrying later"
+        );
+        myself.send_after(retry_in, move || {
+            SenderAccountsManagerMessage::RetrySenderAccountRestart {
+                sender_id,
+                attempt: attempt.saturating_add(1),
+            }
+        });
     }
 
     /// Gathers the Horizon allocations with outstanding receipts or unfinalized RAVs, per sender,
@@ -776,6 +817,14 @@ impl State {
             retry_interval: RETRY_INTERVAL,
         })
     }
+}
+
+/// Wait before the next try after sender restart `attempt` failed: 1s, then doubling up to 60s.
+fn sender_restart_retry_delay(attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1);
+    SENDER_RESTART_FIRST_RETRY_DELAY
+        .saturating_mul(2u32.saturating_pow(doublings))
+        .min(SENDER_RESTART_MAX_RETRY_DELAY)
 }
 
 /// Runs `step` until it succeeds, up to `attempts` times, doubling the wait between tries.
@@ -1070,8 +1119,9 @@ mod tests {
     };
 
     use super::{
-        new_receipts_watcher, retry_with_backoff, NewReceiptNotification, SenderAccountsManager,
-        SenderAccountsManagerArgs, SenderAccountsManagerMessage, State,
+        new_receipts_watcher, retry_with_backoff, sender_restart_retry_delay,
+        NewReceiptNotification, SenderAccountsManager, SenderAccountsManagerArgs,
+        SenderAccountsManagerMessage, State,
     };
     use crate::{
         agent::{
@@ -1553,10 +1603,18 @@ mod tests {
             result.is_ok(),
             "A failed database lookup during a sender restart should not stop the manager"
         );
-        tokio::time::timeout(Duration::from_secs(5), received.recv())
+        let message = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
             .expect("The manager should schedule another restart attempt")
             .unwrap();
+        assert!(
+            matches!(
+                message,
+                SenderAccountsManagerMessage::RetrySenderAccountRestart { sender_id, attempt: 2 }
+                    if sender_id == SENDER.1
+            ),
+            "Unexpected message: {message:?}"
+        );
     }
 
     #[tokio::test]
@@ -1571,10 +1629,112 @@ mod tests {
         let result = report_failed_sender_account(manager, &mut state, &prefix).await;
 
         assert!(result.is_ok());
-        tokio::time::timeout(Duration::from_secs(5), received.recv())
+        let message = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
             .expect("The manager should schedule another restart attempt after a timeout")
             .unwrap();
+        assert!(
+            matches!(
+                message,
+                SenderAccountsManagerMessage::RetrySenderAccountRestart { sender_id, attempt: 2 }
+                    if sender_id == SENDER.1
+            ),
+            "Unexpected message: {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sender_restart_retry_restarts_the_sender_once_database_is_back() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.insert(SENDER.1);
+        let (manager, mut received) = spawn_manager_stand_in().await;
+        report_failed_sender_account(manager.clone(), &mut state, &prefix)
+            .await
+            .unwrap();
+        let retry = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("The manager should schedule another restart attempt")
+            .unwrap();
+
+        state.pgpool = test_db.pool.clone();
+        SenderAccountsManager
+            .handle(manager, retry, &mut state)
+            .await
+            .unwrap();
+
+        let sender_account =
+            ActorRef::<SenderAccountMessage>::where_is(format!("{prefix}:horizon:{}", SENDER.1));
+        assert!(
+            sender_account.is_some(),
+            "The retry should restart the sender's SenderAccount"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sender_restart_retry_skips_a_sender_that_was_removed() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+        let retry = SenderAccountsManagerMessage::RetrySenderAccountRestart {
+            sender_id: SENDER.1,
+            attempt: 2,
+        };
+
+        SenderAccountsManager
+            .handle(manager, retry, &mut state)
+            .await
+            .unwrap();
+
+        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            next_message.is_err(),
+            "A sender that is no longer in escrow should not be restarted"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sender_restart_retry_skips_a_sender_that_is_already_running() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.insert(SENDER.1);
+        let (manager, mut received) = spawn_manager_stand_in().await;
+        let (last_message_emitted, _) = mpsc::channel(1);
+        let _running_sender = MockSenderAccount::spawn(
+            Some(format!("{prefix}:horizon:{}", SENDER.1)),
+            MockSenderAccount {
+                last_message_emitted,
+            },
+            (),
+        )
+        .await
+        .unwrap();
+        let retry = SenderAccountsManagerMessage::RetrySenderAccountRestart {
+            sender_id: SENDER.1,
+            attempt: 2,
+        };
+
+        SenderAccountsManager
+            .handle(manager, retry, &mut state)
+            .await
+            .unwrap();
+
+        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            next_message.is_err(),
+            "A sender whose SenderAccount is running again should not be restarted twice"
+        );
+    }
+
+    #[test]
+    fn test_sender_restart_retry_delay_doubles_up_to_a_minute() {
+        let delays_in_secs: Vec<u64> = (1..=8)
+            .map(|attempt| sender_restart_retry_delay(attempt).as_secs())
+            .collect();
+
+        assert_eq!(delays_in_secs, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(
+            sender_restart_retry_delay(u32::MAX),
+            Duration::from_secs(60)
+        );
     }
 
     #[tokio::test(start_paused = true)]
