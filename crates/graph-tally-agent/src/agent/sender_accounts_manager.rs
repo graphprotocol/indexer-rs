@@ -1857,9 +1857,42 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_unknown_sender_is_not_retried() {
+    #[tokio::test]
+    async fn test_sender_that_cannot_be_denied_is_retried() {
         let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        // INDEXER has no aggregator endpoint, and without a database the manager cannot deny it.
+        let result = SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
+                &mut state,
+            )
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "A sender that cannot be denied should wait for a restart round, got {result:?}"
+        );
+        assert_eq!(state.senders_awaiting_restart, HashSet::from([INDEXER.1]));
+        let message = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("The manager should schedule a restart round")
+            .unwrap();
+        assert!(
+            matches!(
+                message,
+                SenderAccountsManagerMessage::RetrySenderAccountRestarts
+            ),
+            "Unexpected message: {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unknown_sender_is_not_retried() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (_, mut state) = create_state(test_db.pool.clone()).await;
         let (manager, mut received) = spawn_manager_stand_in().await;
 
         // INDEXER has no aggregator endpoint, so the manager denies it and leaves it alone.
@@ -1872,7 +1905,8 @@ mod tests {
             .await
             .unwrap();
 
-        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        // A restart round would be scheduled 1s out.
+        let next_message = tokio::time::timeout(Duration::from_secs(3), received.recv()).await;
         assert!(
             next_message.is_err(),
             "A sender without an aggregator endpoint should not be retried"
@@ -2107,27 +2141,6 @@ mod tests {
         assert!(
             result.is_err(),
             "Denying a sender should return an error when the database cannot be reached"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_new_sender_that_can_neither_start_nor_be_denied_fails_the_manager() {
-        let (_, mut state) = create_state(unreachable_pgpool()).await;
-        let (manager, _received) = spawn_manager_stand_in().await;
-
-        // INDEXER has no aggregator endpoint, so the manager cannot start it, and without a
-        // database it cannot deny it either.
-        let result = SenderAccountsManager
-            .handle(
-                manager,
-                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
-                &mut state,
-            )
-            .await;
-
-        assert!(
-            result.is_err(),
-            "The manager should fail rather than serve a sender it could neither start nor deny"
         );
     }
 }
