@@ -365,6 +365,7 @@ pub struct State {
 }
 
 /// Configuration derived from config.toml
+#[cfg_attr(any(test, feature = "test"), derive(Clone))]
 pub struct SenderAccountConfig {
     /// Buffer used for the receipts
     pub rav_request_buffer: Duration,
