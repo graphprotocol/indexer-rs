@@ -181,6 +181,17 @@ pub enum SenderAccountsManagerMessage {
     RetrySenderAccountRestarts,
 }
 
+/// How starting a sender's [SenderAccount] went
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SenderAccountStart {
+    /// The [SenderAccount] is running
+    Started,
+    /// The sender has no aggregator endpoint, so it stays denied until the configuration changes
+    UnknownSender,
+    /// The [SenderAccount] failed to start, so the sender stays denied until a retry starts it
+    Failed,
+}
+
 /// Arguments received in startup while spawing [SenderAccount] actor
 pub struct SenderAccountsManagerArgs {
     /// Config forwarded to [SenderAccount]
@@ -315,13 +326,22 @@ impl Actor for SenderAccountsManager {
         .await?;
 
         state.sender_ids_v2.extend(sender_allocation_v2.keys());
-        stream::iter(sender_allocation_v2)
+        let state_ref = &state;
+        let failed_senders: Vec<Address> = stream::iter(sender_allocation_v2)
             .map(|(sender_id, allocation_ids)| {
-                state.create_or_deny_sender(myself.get_cell(), sender_id, allocation_ids)
+                let supervisor = myself.get_cell();
+                async move {
+                    let start = state_ref
+                        .create_or_deny_sender(supervisor, sender_id, allocation_ids)
+                        .await;
+                    (start == SenderAccountStart::Failed).then_some(sender_id)
+                }
             })
             .buffer_unordered(10) // Limit concurrency to 10 senders at a time
-            .collect::<Vec<()>>()
+            .filter_map(std::future::ready)
+            .collect()
             .await;
+        state.schedule_restart_round(&myself, failed_senders);
 
         // Start the new_receipts_watcher task that will consume from the `pglistener`
         // after starting all senders
@@ -366,10 +386,14 @@ impl Actor for SenderAccountsManager {
         match msg {
             SenderAccountsManagerMessage::UpdateSenderAccountsV2(target_senders) => {
                 // Create new sender accounts
+                let mut failed_senders = Vec::new();
                 for sender in target_senders.difference(&state.sender_ids_v2) {
-                    state
+                    let start = state
                         .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new())
                         .await;
+                    if start == SenderAccountStart::Failed {
+                        failed_senders.push(*sender);
+                    }
                 }
 
                 // Remove sender accounts
@@ -382,6 +406,7 @@ impl Actor for SenderAccountsManager {
                 }
 
                 state.sender_ids_v2 = target_senders;
+                state.schedule_restart_round(&myself, failed_senders);
             }
             SenderAccountsManagerMessage::RetrySenderAccountRestarts => {
                 let senders: HashSet<Address> = std::mem::take(&mut state.senders_awaiting_restart)
@@ -461,19 +486,14 @@ impl State {
         sender_allocation_id
     }
 
-    /// Helper function to create a [SenderAccount]
-    ///
-    /// It takes the current [SenderAccountsManager] cell to use it
-    /// as supervisor, sender address and a list of initial allocations
-    ///
-    /// In case there's an error creating it, deny so it
-    /// can no longer send queries
+    /// Starts a sender's [SenderAccount] under the manager. When that fails, it denies the sender
+    /// so it can no longer send queries.
     async fn create_or_deny_sender(
         &self,
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
-    ) {
+    ) -> SenderAccountStart {
         tracing::info!(
             sender = %sender_id,
             initial_allocations = allocation_ids.len(),
@@ -488,22 +508,29 @@ impl State {
             );
         }
 
-        if let Err(e) = self
+        let known_sender = self.sender_aggregator_endpoints.contains_key(&sender_id);
+        let Err(e) = self
             .create_sender_account(supervisor, sender_id, allocation_ids)
             .await
-        {
+        else {
+            return SenderAccountStart::Started;
+        };
+        tracing::error!(
+            "There was an error while starting the sender {}, denying it. Error: {:?}",
+            sender_id,
+            e
+        );
+        if let Err(error) = SenderAccount::deny_sender(&self.pgpool, sender_id).await {
             tracing::error!(
-                "There was an error while starting the sender {}, denying it. Error: {:?}",
-                sender_id,
-                e
+                %sender_id,
+                error = format!("{error:#}"),
+                "Could not deny the sender"
             );
-            if let Err(error) = SenderAccount::deny_sender(&self.pgpool, sender_id).await {
-                tracing::error!(
-                    %sender_id,
-                    error = format!("{error:#}"),
-                    "Could not deny the sender"
-                );
-            }
+        }
+        if known_sender {
+            SenderAccountStart::Failed
+        } else {
+            SenderAccountStart::UnknownSender
         }
     }
 
@@ -589,28 +616,55 @@ impl State {
                 .await
             {
                 Ok(Ok(mut pending_allocations)) => {
-                    self.failed_restart_rounds = 0;
+                    let mut failed_senders = Vec::new();
                     for sender_id in senders {
                         let allocations =
                             pending_allocations.remove(&sender_id).unwrap_or_default();
-                        self.create_or_deny_sender(myself.get_cell(), sender_id, allocations)
+                        let start = self
+                            .create_or_deny_sender(myself.get_cell(), sender_id, allocations)
                             .await;
+                        if start == SenderAccountStart::Failed {
+                            failed_senders.push(sender_id);
+                        }
+                    }
+                    if failed_senders.is_empty() {
+                        self.failed_restart_rounds = 0;
+                    } else {
+                        self.schedule_restart_round(myself, failed_senders);
                     }
                     return;
                 }
                 Ok(Err(error)) => error,
                 Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
             };
-        self.failed_restart_rounds = self.failed_restart_rounds.saturating_add(1);
-        let retry_in = sender_restart_retry_delay(self.failed_restart_rounds);
         tracing::warn!(
             ?senders,
-            failed_rounds = self.failed_restart_rounds,
-            ?retry_in,
             error = format!("{error:#}"),
             "Could not load pending allocations to restart SenderAccounts, retrying later"
         );
+        self.schedule_restart_round(myself, senders);
+    }
+
+    /// Adds `senders` to the next restart round, and schedules that round unless 1 is already
+    /// waiting. Each round scheduled after a failed one waits twice as long, up to 60s.
+    fn schedule_restart_round(
+        &mut self,
+        myself: &ActorRef<SenderAccountsManagerMessage>,
+        senders: impl IntoIterator<Item = Address>,
+    ) {
+        let round_already_waiting = !self.senders_awaiting_restart.is_empty();
         self.senders_awaiting_restart.extend(senders);
+        if round_already_waiting || self.senders_awaiting_restart.is_empty() {
+            return;
+        }
+        self.failed_restart_rounds = self.failed_restart_rounds.saturating_add(1);
+        let retry_in = sender_restart_retry_delay(self.failed_restart_rounds);
+        tracing::warn!(
+            senders = ?self.senders_awaiting_restart,
+            failed_rounds = self.failed_restart_rounds,
+            ?retry_in,
+            "SenderAccounts will be started again later"
+        );
         myself.send_after(retry_in, || {
             SenderAccountsManagerMessage::RetrySenderAccountRestarts
         });
@@ -1816,6 +1870,66 @@ mod tests {
             ),
             "Unexpected message: {message:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unknown_sender_is_not_retried() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        // INDEXER has no aggregator endpoint, so the manager denies it and leaves it alone.
+        SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
+                &mut state,
+            )
+            .await
+            .unwrap();
+
+        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            next_message.is_err(),
+            "A sender without an aggregator endpoint should not be retried"
+        );
+        assert!(state.senders_awaiting_restart.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_restart_rounds_back_off_while_a_sender_fails_to_start() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (_, mut state) = create_state(test_db.pool.clone()).await;
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        state.sender_aggregator_endpoints.insert(
+            SENDER.1,
+            Url::parse(&format!("http://127.0.0.1:{closed_port}")).unwrap(),
+        );
+        state.sender_ids_v2.insert(SENDER.1);
+        state.senders_awaiting_restart.insert(SENDER.1);
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        // The SenderAccount cannot reach its aggregator, so each round fails to start it.
+        for expected_failed_rounds in 1..=2 {
+            SenderAccountsManager
+                .handle(
+                    manager.clone(),
+                    SenderAccountsManagerMessage::RetrySenderAccountRestarts,
+                    &mut state,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(state.failed_restart_rounds, expected_failed_rounds);
+            assert_eq!(state.senders_awaiting_restart, HashSet::from([SENDER.1]));
+            tokio::time::timeout(Duration::from_secs(10), received.recv())
+                .await
+                .expect("The manager should schedule the next restart round")
+                .unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]
