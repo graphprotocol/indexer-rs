@@ -1971,13 +1971,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_denying_a_sender_without_a_database_does_not_panic_the_manager() {
-        let (_, state) = create_state(unreachable_pgpool()).await;
-        let supervisor = DummyActor::spawn().await;
+    async fn test_new_sender_that_can_neither_start_nor_be_denied_fails_the_manager() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, _received) = spawn_manager_stand_in().await;
 
-        // INDEXER has no aggregator endpoint, so the manager cannot start it and denies it.
-        state
-            .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
+        // INDEXER has no aggregator endpoint, so the manager cannot start it, and without a
+        // database it cannot deny it either.
+        let result = SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
+                &mut state,
+            )
             .await;
+
+        assert!(
+            result.is_err(),
+            "The manager should fail rather than serve a sender it could neither start nor deny"
+        );
     }
 }
