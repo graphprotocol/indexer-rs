@@ -320,8 +320,10 @@ impl Actor for SenderAccountsManager {
                 state.create_or_deny_sender(myself.get_cell(), sender_id, allocation_ids)
             })
             .buffer_unordered(10) // Limit concurrency to 10 senders at a time
-            .collect::<Vec<()>>()
-            .await;
+            .collect::<Vec<anyhow::Result<()>>>()
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<Vec<()>>>()?;
 
         // Start the new_receipts_watcher task that will consume from the `pglistener`
         // after starting all senders
@@ -369,7 +371,7 @@ impl Actor for SenderAccountsManager {
                 for sender in target_senders.difference(&state.sender_ids_v2) {
                     state
                         .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new())
-                        .await;
+                        .await?;
                 }
 
                 // Remove sender accounts
@@ -391,7 +393,7 @@ impl Actor for SenderAccountsManager {
                 if senders.is_empty() {
                     state.failed_restart_rounds = 0;
                 } else {
-                    state.restart_sender_accounts(&myself, senders).await;
+                    state.restart_sender_accounts(&myself, senders).await?;
                 }
             }
         }
@@ -440,7 +442,7 @@ impl Actor for SenderAccountsManager {
                 };
 
                 if state.should_restart(&sender_id) {
-                    state.restart_sender_account(&myself, sender_id).await;
+                    state.restart_sender_account(&myself, sender_id).await?;
                 }
             }
             _ => {}
@@ -461,19 +463,14 @@ impl State {
         sender_allocation_id
     }
 
-    /// Helper function to create a [SenderAccount]
-    ///
-    /// It takes the current [SenderAccountsManager] cell to use it
-    /// as supervisor, sender address and a list of initial allocations
-    ///
-    /// In case there's an error creating it, deny so it
-    /// can no longer send queries
+    /// Starts a sender's [SenderAccount] under the manager. When that fails, it denies the sender
+    /// so it can no longer send queries, and returns an error if the denial fails too.
     async fn create_or_deny_sender(
         &self,
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
-    ) {
+    ) -> anyhow::Result<()> {
         tracing::info!(
             sender = %sender_id,
             initial_allocations = allocation_ids.len(),
@@ -497,14 +494,9 @@ impl State {
                 sender_id,
                 e
             );
-            if let Err(error) = SenderAccount::deny_sender(&self.pgpool, sender_id).await {
-                tracing::error!(
-                    %sender_id,
-                    error = format!("{error:#}"),
-                    "Could not deny the sender"
-                );
-            }
+            SenderAccount::deny_sender(&self.pgpool, sender_id).await?;
         }
+        Ok(())
     }
 
     /// Helper function to create a [SenderAccount]
@@ -566,14 +558,14 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         sender_id: Address,
-    ) {
+    ) -> anyhow::Result<()> {
         if !self.senders_awaiting_restart.is_empty() {
             tracing::info!(%sender_id, "SenderAccount will restart with the next restart round");
             self.senders_awaiting_restart.insert(sender_id);
-            return;
+            return Ok(());
         }
         self.restart_sender_accounts(myself, HashSet::from([sender_id]))
-            .await;
+            .await
     }
 
     /// Restarts the [SenderAccount]s of `senders` after 1 lookup of pending allocations. When the
@@ -582,7 +574,7 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         senders: HashSet<Address>,
-    ) {
+    ) -> anyhow::Result<()> {
         let lookup_timeout = self.config.tap_sender_timeout;
         let error =
             match tokio::time::timeout(lookup_timeout, self.get_pending_sender_allocation_id_v2())
@@ -594,9 +586,9 @@ impl State {
                         let allocations =
                             pending_allocations.remove(&sender_id).unwrap_or_default();
                         self.create_or_deny_sender(myself.get_cell(), sender_id, allocations)
-                            .await;
+                            .await?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(Err(error)) => error,
                 Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
@@ -614,6 +606,7 @@ impl State {
         myself.send_after(retry_in, || {
             SenderAccountsManagerMessage::RetrySenderAccountRestarts
         });
+        Ok(())
     }
 
     /// Gathers the Horizon allocations with outstanding receipts or unfinalized RAVs, per sender,
@@ -1314,7 +1307,8 @@ mod tests {
         let (_prefix, state) = create_state(pgpool.clone()).await;
         state
             .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
-            .await;
+            .await
+            .unwrap();
 
         let denied = sqlx::query(
             r#"
