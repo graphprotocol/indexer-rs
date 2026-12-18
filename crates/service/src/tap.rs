@@ -34,7 +34,7 @@
 //! 6. [`ReceiptMaxValueCheck`](checks::receipt_max_val_check::ReceiptMaxValueCheck) -
 //!    Caps maximum receipt value to prevent abuse
 //! 7. [`MinimumValue`](checks::value_check::MinimumValue) -
-//!    Ensures receipt meets minimum cost model requirements
+//!    Refuses a receipt worth nothing
 //! 8. [`ServiceProviderCheck`](checks::service_provider::ServiceProviderCheck) -
 //!    Verifies the service provider matches the indexer
 //! 9. [`PayerCheck`](checks::payer_check::PayerCheck) -
@@ -55,7 +55,10 @@ use indexer_allocation::Allocation;
 use indexer_monitor::EscrowAccounts;
 use receipt_store::{DatabaseReceipt, InnerContext};
 use sqlx::PgPool;
-use thegraph_core::alloy::{primitives::Address, sol_types::Eip712Domain};
+use thegraph_core::{
+    alloy::{primitives::Address, sol_types::Eip712Domain},
+    DeploymentId,
+};
 use tokio::sync::{
     mpsc::{self, Sender},
     watch::Receiver,
@@ -63,7 +66,7 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    constants::{TAP_RECEIPT_GRACE_PERIOD, TAP_RECEIPT_MAX_QUEUE_SIZE},
+    constants::TAP_RECEIPT_MAX_QUEUE_SIZE,
     tap::checks::{
         allocation_eligible::AllocationEligible, allocation_redeemed::AllocationRedeemedCheck,
         data_service_check::DataServiceCheck, deny_list_check::DenyListCheck,
@@ -77,11 +80,13 @@ mod checks;
 mod receipt_store;
 
 pub use ::indexer_receipt::TapReceipt;
-pub use checks::value_check::AgoraQuery;
 
 use self::checks::service_provider::ServiceProviderCheck;
 
 pub type CheckingReceipt = ReceiptWithState<Checking, TapReceipt>;
+
+/// The deployment a paid query was sent to, which the receipt checks compare against.
+pub struct QueriedDeployment(pub DeploymentId);
 
 /// Configuration for TAP receipt checks.
 pub struct TapChecksConfig {
@@ -130,7 +135,7 @@ impl IndexerTapContext {
             Arc::new(TimestampCheck::new(config.timestamp_error_tolerance)),
             Arc::new(DenyListCheck::new(config.pgpool.clone()).await),
             Arc::new(ReceiptMaxValueCheck::new(config.receipt_max_value)),
-            Arc::new(MinimumValue::new(config.pgpool, TAP_RECEIPT_GRACE_PERIOD).await),
+            Arc::new(MinimumValue),
             Arc::new(ServiceProviderCheck::new(config.service_provider)),
             Arc::new(PayerCheck::new()),
         ];

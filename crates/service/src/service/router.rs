@@ -39,6 +39,7 @@ use crate::{
         MISC_RATE_LIMIT_REPLENISH_INTERVAL, STATIC_SUBGRAPH_RATE_LIMIT_BURST_SIZE,
         STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL,
     },
+    database::cost_model::warn_about_unused_cost_models,
     metrics::{FAILED_RECEIPT, HANDLER_HISTOGRAM},
     middleware::{
         allocation_middleware, attestation_middleware,
@@ -113,8 +114,8 @@ impl ServiceRouter {
         } = self.service;
 
         // COST
-        let cost_schema =
-            routes::cost::build_schema(self.database.clone(), max_cost_model_batch_size).await;
+        tokio::spawn(warn_about_unused_cost_models(self.database.clone()));
+        let cost_schema = routes::cost::build_schema(max_cost_model_batch_size).await;
         let post_cost = post_service(GraphQL::new(cost_schema));
 
         // STATUS
