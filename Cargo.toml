@@ -42,7 +42,6 @@ build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
 clap = "4.4.3"
 educe = "0.8.0"
-env_logger = { version = "0.11.0", default-features = false }
 futures = "0.3"
 futures-util = { version = "0.3.28", default-features = false }
 graphql_client = { version = "0.14.0", features = ["reqwest-rustls"] }
@@ -50,10 +49,8 @@ graph-networks-registry = "0.6.1"
 graph_tally_aggregator = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
 graph_tally_core = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a", default-features = false }
 graph_tally_graph = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
-hex-literal = "0.4.1"
 insta = "1.42.2"
 ipnet = "2.11.0"
-itertools = "0.14.0"
 prometheus = "0.14.0"
 prost = "0.14.1"
 ractor = { version = "0.16.0", features = [
@@ -72,7 +69,6 @@ ruint = { version = "1.12.3", features = [
 serde = { version = "1.0.206", default-features = false }
 serde_json = "1.0.124"
 serde_yaml = "0.9.21"
-serial_test = "3.2.0"
 sha2 = "0.11"
 sqlx = { version = "0.8.2", features = [
     "bigdecimal",

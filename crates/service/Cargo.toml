@@ -67,7 +67,6 @@ ipnet.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-hex-literal.workspace = true
 insta.workspace = true
 rstest.workspace = true
 sqlx = { workspace = true, features = ["migrate"] }
