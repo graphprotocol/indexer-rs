@@ -130,10 +130,8 @@ impl Config {
     }
 
     /// Move a deprecated `[tap]` section, from the file or `*_TAP__*` environment variables, to
-    /// `[graph_tally]`.
-    ///
-    /// A serde alias is not enough: the defaults already fill `[graph_tally]`, so a user `[tap]`
-    /// would arrive as a second copy of the same field and fail to deserialize.
+    /// `[graph_tally]`. A serde alias is not enough: the defaults already fill `[graph_tally]`, so
+    /// a user `[tap]` would arrive as a second copy of the same field and fail to deserialize.
     fn migrate_tap_section(user_config: Figment) -> Result<Figment, String> {
         if !user_config.contains("tap") {
             return Ok(user_config);

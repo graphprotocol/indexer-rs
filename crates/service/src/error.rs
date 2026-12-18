@@ -15,18 +15,9 @@ use serde::Serialize;
 use thegraph_core::DeploymentId;
 use thiserror::Error;
 
-/// Implements `IntoResponse` for error types that implement `StatusCodeExt`.
-///
-/// This macro reduces boilerplate for service error types by providing a
-/// consistent error response pattern:
-/// 1. Logs the error at ERROR level with structured tracing
-/// 2. Extracts the status code via `StatusCodeExt`
-/// 3. Returns a JSON response with `{ "message": "<error>" }` format
-///
-/// # Example
-/// ```ignore
-/// impl_service_error_response!(MyError, "MyError");
-/// ```
+/// Implements `IntoResponse` for an error type that implements `StatusCodeExt`: it logs the error
+/// at ERROR level and returns the type's status code with the JSON body `{ "message": "<error>" }`.
+/// Use it as `impl_service_error_response!(MyError, "MyError");`.
 #[macro_export]
 macro_rules! impl_service_error_response {
     ($error_type:ty, $error_name:literal) => {
