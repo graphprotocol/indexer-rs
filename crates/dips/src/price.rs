@@ -75,11 +75,36 @@ impl PriceCalculator {
     pub fn entity_price(&self) -> U256 {
         self.tokens_per_entity_per_second
     }
+
+    /// The lowest base rate across the networks this indexer accepts, or 0 when it accepts none.
+    pub fn lowest_minimum_price(&self) -> U256 {
+        self.tokens_per_second
+            .iter()
+            .filter(|(network, _)| self.supported_networks.contains(*network))
+            .map(|(_, price)| *price)
+            .min()
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowest_minimum_price_skips_networks_not_accepted() {
+        let calculator = PriceCalculator::new(
+            HashSet::from(["mainnet".to_string(), "base".to_string()]),
+            BTreeMap::from([
+                ("mainnet".to_string(), U256::from(30)),
+                ("base".to_string(), U256::from(20)),
+                ("sepolia".to_string(), U256::from(1)),
+            ]),
+            U256::ZERO,
+        );
+
+        assert_eq!(calculator.lowest_minimum_price(), U256::from(20));
+    }
 
     #[test]
     fn test_get_minimum_price_existing_network() {

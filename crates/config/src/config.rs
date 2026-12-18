@@ -824,6 +824,11 @@ pub struct DipsConfig {
     /// of the proxy. Empty (the default): every connection counts as its own address.
     #[serde(deserialize_with = "deserialize_one_or_many")]
     pub trusted_proxies: Vec<String>,
+    /// Days of payment, at a proposal's offered rates, that a payer must hold in escrow for this
+    /// indexer under the RecurringCollector to propose without the agreement-manager role.
+    pub escrow_floor_days: u32,
+    /// Entity count those days are priced for, since a subgraph's real count is unknown.
+    pub escrow_floor_entities: u64,
 }
 
 impl Default for DipsConfig {
@@ -842,6 +847,8 @@ impl Default for DipsConfig {
             rpc_url: None,
             max_new_agreements_per_24h: None,
             trusted_proxies: Vec::new(),
+            escrow_floor_days: 30,
+            escrow_floor_entities: 10_000_000,
         }
     }
 }
@@ -852,6 +859,8 @@ pub struct DipsSettings<'a> {
     pub dips: &'a DipsConfig,
     pub recurring_collector: Address,
     pub indexing_payments: &'a SubgraphConfig,
+    /// Holds the escrow balances of payers that propose without the agreement-manager role.
+    pub network: &'a NetworkSubgraphConfig,
     /// [`DipsConfig::trusted_proxies`], read as address ranges.
     pub trusted_proxies: Vec<IpNet>,
 }
@@ -898,6 +907,7 @@ impl Config {
                         dips,
                         recurring_collector,
                         indexing_payments,
+                        network: &self.subgraphs.network,
                         trusted_proxies,
                     })
                 }

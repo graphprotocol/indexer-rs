@@ -53,6 +53,9 @@ pub trait RcaStore: Sync + Send + std::fmt::Debug {
     /// test store has no status, so it ignores the window and counts every entry.
     async fn count_since(&self, window: Duration) -> Result<u64, DipsError>;
 
+    /// Every live proposal (status `pending` or `accepted`), as its id and signed payload.
+    async fn live_payloads(&self) -> Result<Vec<(Uuid, Vec<u8>)>, DipsError>;
+
     /// Downcast to concrete type for testing.
     fn as_any(&self) -> &dyn Any;
 }
@@ -104,6 +107,17 @@ impl RcaStore for InMemoryRcaStore {
         Ok(self.data.read().await.len() as u64)
     }
 
+    async fn live_payloads(&self) -> Result<Vec<(Uuid, Vec<u8>)>, DipsError> {
+        Ok(self
+            .data
+            .read()
+            .await
+            .iter()
+            .filter(|(_, _, _, status)| status == STATUS_PENDING || status == STATUS_ACCEPTED)
+            .map(|(id, payload, _, _)| (*id, payload.clone()))
+            .collect())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -138,6 +152,12 @@ impl RcaStore for FailingRcaStore {
         )))
     }
 
+    async fn live_payloads(&self) -> Result<Vec<(Uuid, Vec<u8>)>, DipsError> {
+        Err(DipsError::UnknownError(anyhow::anyhow!(
+            "database connection failed (test store)"
+        )))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -167,6 +187,10 @@ impl RcaStore for LookupFailsStore {
 
     async fn count_since(&self, _window: Duration) -> Result<u64, DipsError> {
         Ok(0)
+    }
+
+    async fn live_payloads(&self) -> Result<Vec<(Uuid, Vec<u8>)>, DipsError> {
+        Ok(Vec::new())
     }
 
     fn as_any(&self) -> &dyn Any {
