@@ -1099,7 +1099,7 @@ mod tests {
     };
 
     use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
-    use ractor::{Actor, ActorProcessingErr, ActorRef, ActorStatus, SupervisionEvent};
+    use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef, ActorStatus, SupervisionEvent};
     use reqwest::Url;
     use ruint::aliases::U256;
     use sqlx::{
@@ -1568,25 +1568,31 @@ mod tests {
         (manager, received)
     }
 
-    /// Reports that the sender's SenderAccount failed, as ractor does to the manager.
-    async fn report_failed_sender_account(
-        manager: ActorRef<SenderAccountsManagerMessage>,
-        state: &mut State,
-        prefix: &str,
-    ) -> Result<(), ActorProcessingErr> {
+    /// A stopped actor named like the sender's SenderAccount, standing in for one that failed.
+    async fn failed_sender_account(prefix: &str, sender_id: Address) -> ActorCell {
         let (failed_sender, _) = Actor::spawn(
-            Some(format!("{prefix}:horizon:{}", SENDER.1)),
+            Some(format!("{prefix}:horizon:{sender_id}")),
             DummyActor,
             (),
         )
         .await
         .unwrap();
         failed_sender.stop_and_wait(None, None).await.unwrap();
+        failed_sender.get_cell()
+    }
 
+    /// Reports that the sender's SenderAccount failed, as ractor does to the manager.
+    async fn report_failed_sender_account(
+        manager: ActorRef<SenderAccountsManagerMessage>,
+        state: &mut State,
+        prefix: &str,
+        sender_id: Address,
+    ) -> Result<(), ActorProcessingErr> {
+        let failed_sender = failed_sender_account(prefix, sender_id).await;
         SenderAccountsManager
             .handle_supervisor_evt(
                 manager,
-                SupervisionEvent::ActorFailed(failed_sender.get_cell(), "sender failed".into()),
+                SupervisionEvent::ActorFailed(failed_sender, "sender failed".into()),
                 state,
             )
             .await
@@ -1595,9 +1601,10 @@ mod tests {
     #[tokio::test]
     async fn test_sender_restart_is_retried_when_database_is_unreachable() {
         let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.insert(SENDER.1);
         let (manager, mut received) = spawn_manager_stand_in().await;
 
-        let result = report_failed_sender_account(manager, &mut state, &prefix).await;
+        let result = report_failed_sender_account(manager, &mut state, &prefix, SENDER.1).await;
 
         assert!(
             result.is_ok(),
@@ -1624,9 +1631,10 @@ mod tests {
             tap_sender_timeout: Duration::from_millis(100),
             ..state.config.clone()
         }));
+        state.sender_ids_v2.insert(SENDER.1);
         let (manager, mut received) = spawn_manager_stand_in().await;
 
-        let result = report_failed_sender_account(manager, &mut state, &prefix).await;
+        let result = report_failed_sender_account(manager, &mut state, &prefix, SENDER.1).await;
 
         assert!(result.is_ok());
         let message = tokio::time::timeout(Duration::from_secs(5), received.recv())
@@ -1649,7 +1657,7 @@ mod tests {
         let (prefix, mut state) = create_state(unreachable_pgpool()).await;
         state.sender_ids_v2.insert(SENDER.1);
         let (manager, mut received) = spawn_manager_stand_in().await;
-        report_failed_sender_account(manager.clone(), &mut state, &prefix)
+        report_failed_sender_account(manager.clone(), &mut state, &prefix, SENDER.1)
             .await
             .unwrap();
         let retry = tokio::time::timeout(Duration::from_secs(5), received.recv())
@@ -1668,6 +1676,55 @@ mod tests {
         assert!(
             sender_account.is_some(),
             "The retry should restart the sender's SenderAccount"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sender_restart_skips_a_sender_that_was_removed() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        report_failed_sender_account(manager, &mut state, &prefix, SENDER.1)
+            .await
+            .unwrap();
+
+        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            next_message.is_err(),
+            "A sender that is no longer in escrow should not be restarted"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sender_restart_skips_a_sender_that_is_already_running() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.insert(SENDER.1);
+        let (manager, mut received) = spawn_manager_stand_in().await;
+        let failed_sender = failed_sender_account(&prefix, SENDER.1).await;
+        let (last_message_emitted, _) = mpsc::channel(1);
+        let _running_sender = MockSenderAccount::spawn(
+            Some(format!("{prefix}:horizon:{}", SENDER.1)),
+            MockSenderAccount {
+                last_message_emitted,
+            },
+            (),
+        )
+        .await
+        .unwrap();
+
+        SenderAccountsManager
+            .handle_supervisor_evt(
+                manager,
+                SupervisionEvent::ActorFailed(failed_sender, "sender failed".into()),
+                &mut state,
+            )
+            .await
+            .unwrap();
+
+        let next_message = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            next_message.is_err(),
+            "A sender whose SenderAccount is already running should not be started twice"
         );
     }
 
