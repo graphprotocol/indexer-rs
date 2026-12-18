@@ -361,7 +361,55 @@ pub struct State {
     indexer_allocations: Receiver<HashSet<AllocationId>>,
 
     /// Handle for the periodic reconciliation task
-    reconciliation_handle: Option<JoinHandle<()>>,
+    reconciliation_handle: Option<AbortOnDrop>,
+
+    /// The tasks that pass allocation and escrow updates to this [SenderAccount]
+    watcher_tasks: Vec<AbortOnDrop>,
+}
+
+/// The endpoint of a sender's aggregator, with a time limit on connecting and on each request.
+fn aggregator_endpoint(url: &Url, config: &SenderAccountConfig) -> anyhow::Result<Endpoint> {
+    Ok(Endpoint::new(url.to_string())
+        .context("Failed to create an endpoint for the sender aggregator")?
+        .connect_timeout(config.rav_request_timeout)
+        .timeout(config.rav_request_timeout))
+}
+
+/// Connects to a sender's aggregator, giving up after the RAV request timeout. The limit covers
+/// the TLS handshake, which the endpoint's connect timeout does not.
+async fn connect_aggregator(
+    url: &Url,
+    config: &SenderAccountConfig,
+) -> anyhow::Result<GraphTallyAggregatorClient<Channel>> {
+    let endpoint = aggregator_endpoint(url, config)?;
+    let connection = tokio::time::timeout(
+        config.rav_request_timeout,
+        GraphTallyAggregatorClient::connect(endpoint.clone()),
+    )
+    .await;
+    match connection {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out after {:?}",
+            config.rav_request_timeout
+        )),
+    }
+    .with_context(|| {
+        format!(
+            "Failed to connect to the GraphTallyAggregator endpoint '{}'",
+            endpoint.uri()
+        )
+    })
+}
+
+/// Stops a spawned task when dropped, so the tasks a [SenderAccount] starts end with it, including
+/// when it fails to start.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Configuration derived from config.toml
@@ -758,28 +806,29 @@ impl Actor for SenderAccount {
 
         // Pass-through normalized allocation IDs for this sender type
         let myself_clone = myself.clone();
-        watch_pipe(indexer_allocations, move |allocation_ids| {
-            let count = allocation_ids.len();
-            tracing::info!(
-                sender = %sender_id,
-                count,
-                "indexer_allocations update: received normalized allocations"
-            );
-            let myself = myself_clone.clone();
-            let allocation_ids = allocation_ids.clone();
-            async move {
-                myself
-                    .cast(SenderAccountMessage::UpdateAllocationIds(allocation_ids))
-                    .unwrap_or_else(|e| {
-                        tracing::error!(error=?e, "Error while updating allocation_ids");
-                    });
-            }
-        });
+        let allocations_task =
+            AbortOnDrop(watch_pipe(indexer_allocations, move |allocation_ids| {
+                let count = allocation_ids.len();
+                tracing::info!(
+                    sender = %sender_id,
+                    count,
+                    "indexer_allocations update: received normalized allocations"
+                );
+                let myself = myself_clone.clone();
+                let allocation_ids = allocation_ids.clone();
+                async move {
+                    myself
+                        .cast(SenderAccountMessage::UpdateAllocationIds(allocation_ids))
+                        .unwrap_or_else(|e| {
+                            tracing::error!(error=?e, "Error while updating allocation_ids");
+                        });
+                }
+            }));
 
         let myself_clone = myself.clone();
         let pgpool_clone = pgpool.clone();
         let accounts_clone = escrow_accounts.clone();
-        watch_pipe(accounts_clone, move |escrow_account| {
+        let escrow_task = AbortOnDrop(watch_pipe(accounts_clone, move |escrow_account| {
             // Get balance or default value for sender
             // this balance already takes into account thawing
             let balance = escrow_account
@@ -793,7 +842,7 @@ impl Actor for SenderAccount {
                 sender_id,
                 balance,
             )
-        });
+        }));
 
         let denied: bool = sqlx::query_scalar(
             r#"
@@ -825,18 +874,7 @@ impl Actor for SenderAccount {
             .with_label_values(&[&sender_id.to_string()])
             .set(config.trigger_value as f64);
 
-        let endpoint = Endpoint::new(sender_aggregator_endpoint.to_string())
-            .context("Failed to create an endpoint for the sender aggregator")?
-            .timeout(config.rav_request_timeout);
-
-        let aggregator = GraphTallyAggregatorClient::connect(endpoint.clone())
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to connect to the GraphTallyAggregator endpoint '{}'",
-                    endpoint.uri()
-                )
-            })?;
+        let aggregator = connect_aggregator(&sender_aggregator_endpoint, config).await?;
         // wiremock_grpc used for tests doesn't support Zstd compression
         #[cfg(not(test))]
         let aggregator = aggregator.send_compressed(tonic::codec::CompressionEncoding::Zstd);
@@ -844,7 +882,7 @@ impl Actor for SenderAccount {
         let reconciliation_interval = config.allocation_reconciliation_interval;
         let myself_reconcile = myself.clone();
         let sender_for_log = sender_id;
-        let reconciliation_handle = tokio::spawn(async move {
+        let reconciliation_handle = AbortOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(reconciliation_interval);
             // Skip the first tick (which fires immediately)
             interval.tick().await;
@@ -863,7 +901,7 @@ impl Actor for SenderAccount {
                     break;
                 }
             }
-        });
+        }));
 
         let state = State {
             prefix,
@@ -888,6 +926,7 @@ impl Actor for SenderAccount {
             config,
             indexer_allocations: indexer_allocations_for_state,
             reconciliation_handle: Some(reconciliation_handle),
+            watcher_tasks: vec![allocations_task, escrow_task],
         };
 
         stream::iter(allocation_ids)
@@ -1421,10 +1460,9 @@ impl Actor for SenderAccount {
         _myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        // Abort the reconciliation task on stop
-        if let Some(handle) = state.reconciliation_handle.take() {
-            handle.abort();
-        }
+        // Abort the reconciliation and watcher tasks on stop
+        drop(state.reconciliation_handle.take());
+        state.watcher_tasks.clear();
 
         let sender_label = state.sender.to_string();
 
@@ -1672,9 +1710,9 @@ pub mod tests {
     };
 
     use super::{
-        update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
-        ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER,
-        RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
+        aggregator_endpoint, connect_aggregator, update_balance_and_last_ravs, RavInformation,
+        SenderAccountMessage, ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES,
+        MAX_FEE_PER_SENDER, RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
         UNAGGREGATED_FEES_BY_VERSION,
     };
     use crate::{
@@ -3335,6 +3373,7 @@ pub mod tests {
             config,
             indexer_allocations: watch::channel(HashSet::new()).1,
             reconciliation_handle: None,
+            watcher_tasks: Vec::new(),
         }
     }
 
@@ -3349,6 +3388,54 @@ pub mod tests {
         assert!(
             state.denied,
             "A sender should stay denied when the denylist cannot be updated"
+        );
+    }
+    #[tokio::test]
+    async fn test_aggregator_connection_gives_up_on_a_host_that_never_answers() {
+        // The kernel drops connection attempts to a listener whose accept queue is full, as a
+        // firewall that drops packets would.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _queued = std::net::TcpStream::connect(address).unwrap();
+        let url = reqwest::Url::parse(&format!("http://{address}")).unwrap();
+        let config = Box::leak(Box::new(super::SenderAccountConfig {
+            rav_request_timeout: Duration::from_secs(1),
+            ..get_sender_account_config().clone()
+        }));
+        let endpoint = aggregator_endpoint(&url, config).unwrap();
+
+        let connection = tokio::time::timeout(Duration::from_secs(10), endpoint.connect()).await;
+
+        assert!(
+            matches!(connection, Ok(Err(_))),
+            "Connecting to the aggregator should give up with an error, got {connection:?}"
+        );
+    }
+    #[tokio::test]
+    async fn test_aggregator_connection_gives_up_on_a_tls_handshake_that_never_finishes() {
+        // The agent installs ring as its TLS provider at startup. Installing it fails only when
+        // another test installed a provider first.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The kernel completes TCP connections to this listener, but nothing ever answers, as with
+        // an aggregator whose process hangs.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = reqwest::Url::parse(&format!("https://{address}")).unwrap();
+        let config = Box::leak(Box::new(super::SenderAccountConfig {
+            rav_request_timeout: Duration::from_secs(1),
+            ..get_sender_account_config().clone()
+        }));
+
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), connect_aggregator(&url, config)).await;
+
+        assert!(
+            matches!(connection, Ok(Err(_))),
+            "Connecting to the aggregator should give up with an error, got {:?}",
+            connection.map(|result| result.map(|_| ()))
         );
     }
 }
