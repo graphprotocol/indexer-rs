@@ -497,7 +497,13 @@ impl State {
                 sender_id,
                 e
             );
-            SenderAccount::deny_sender(&self.pgpool, sender_id).await;
+            if let Err(error) = SenderAccount::deny_sender(&self.pgpool, sender_id).await {
+                tracing::error!(
+                    %sender_id,
+                    error = format!("{error:#}"),
+                    "Could not deny the sender"
+                );
+            }
         }
     }
 
@@ -1122,7 +1128,7 @@ mod tests {
     };
     use crate::{
         agent::{
-            sender_account::{SenderAccountConfig, SenderAccountMessage},
+            sender_account::{SenderAccount, SenderAccountConfig, SenderAccountMessage},
             sender_accounts_manager::handle_notification,
         },
         test::{
@@ -1967,6 +1973,16 @@ mod tests {
             "The receipts watcher should not panic when it cannot subscribe to notifications"
         );
     }
+    #[tokio::test]
+    async fn test_deny_sender_returns_error_when_database_is_unreachable() {
+        let result = SenderAccount::deny_sender(&unreachable_pgpool(), SENDER.1).await;
+
+        assert!(
+            result.is_err(),
+            "Denying a sender should return an error when the database cannot be reached"
+        );
+    }
+
     #[tokio::test]
     async fn test_denying_a_sender_without_a_database_does_not_panic_the_manager() {
         let (_, state) = create_state(unreachable_pgpool()).await;

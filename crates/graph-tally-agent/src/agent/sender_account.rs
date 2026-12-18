@@ -625,7 +625,7 @@ impl State {
     }
 
     /// Will update [`State::denied`], as well as the denylist table in the database.
-    async fn add_to_denylist(&mut self) {
+    async fn add_to_denylist(&mut self) -> anyhow::Result<()> {
         tracing::warn!(
             trusted_sender = %self.trusted_sender,
             fee_tracker = self.sender_fee_tracker.get_total_fee(),
@@ -634,11 +634,12 @@ impl State {
             sender_balance = self.sender_balance.to_u128(),
             "Denying sender."
         );
-        SenderAccount::deny_sender(&self.pgpool, self.sender).await;
+        SenderAccount::deny_sender(&self.pgpool, self.sender).await?;
         self.denied = true;
         SENDER_DENIED
             .with_label_values(&[&self.sender.to_string()])
             .set(1);
+        Ok(())
     }
 
     /// Will update [`State::denied`], as well as the denylist table in the database.
@@ -1034,7 +1035,7 @@ impl Actor for SenderAccount {
 
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
             }
             SenderAccountMessage::UpdateInvalidReceiptFees(allocation_id, unaggregated_fees) => {
@@ -1049,7 +1050,7 @@ impl Actor for SenderAccount {
                 // invalid receipts can't go down
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
             }
             SenderAccountMessage::UpdateReceiptFees(allocation_id, receipt_fees) => {
@@ -1112,7 +1113,7 @@ impl Actor for SenderAccount {
                                 fee ***MONEY***.
                                 "
                             );
-                            SenderAccount::deny_sender(&state.pgpool, state.sender).await;
+                            SenderAccount::deny_sender(&state.pgpool, state.sender).await?;
                         }
 
                         // add new value
@@ -1151,7 +1152,7 @@ impl Actor for SenderAccount {
 
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
 
                 let has_available_slots_for_requests = state.adaptive_limiter.has_limit();
@@ -1355,7 +1356,7 @@ impl Actor for SenderAccount {
                 // now that balance and rav tracker is updated, check
                 match (state.denied, state.deny_condition_reached()) {
                     (true, false) => state.remove_from_denylist().await,
-                    (false, true) => state.add_to_denylist().await,
+                    (false, true) => state.add_to_denylist().await?,
                     (_, _) => {}
                 }
             }
@@ -1572,11 +1573,11 @@ impl Actor for SenderAccount {
 
 impl SenderAccount {
     /// Deny sender by giving `sender` [Address]
-    pub async fn deny_sender(pool: &PgPool, sender: Address) {
-        Self::deny_v2_sender(pool, sender).await;
+    pub async fn deny_sender(pool: &PgPool, sender: Address) -> anyhow::Result<()> {
+        Self::deny_v2_sender(pool, sender).await
     }
 
-    async fn deny_v2_sender(pool: &PgPool, sender: Address) {
+    async fn deny_v2_sender(pool: &PgPool, sender: Address) -> anyhow::Result<()> {
         sqlx::query(
             r#"
                 INSERT INTO tap_horizon_denylist (sender_address)
@@ -1586,7 +1587,8 @@ impl SenderAccount {
         .bind(sender.encode_hex())
         .execute(pool)
         .await
-        .expect("Should not fail to insert into horizon denylist");
+        .with_context(|| format!("failed to add sender {sender} to the horizon denylist"))?;
+        Ok(())
     }
 }
 
