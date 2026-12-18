@@ -1690,6 +1690,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_failed_sender_restarts_share_one_retry() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.extend([SENDER.1, SENDER_2.1]);
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        report_failed_sender_account(manager.clone(), &mut state, &prefix, SENDER.1)
+            .await
+            .unwrap();
+        report_failed_sender_account(manager, &mut state, &prefix, SENDER_2.1)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(120), received.recv())
+            .await
+            .expect("The manager should schedule a retry")
+            .unwrap();
+        let second_retry = tokio::time::timeout(Duration::from_secs(120), received.recv()).await;
+        assert!(
+            second_retry.is_err(),
+            "Both failed senders should wait for the same retry"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_sender_restart_skips_a_sender_that_was_removed() {
         let (prefix, mut state) = create_state(unreachable_pgpool()).await;
         let (manager, mut received) = spawn_manager_stand_in().await;
