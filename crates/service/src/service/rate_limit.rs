@@ -27,8 +27,8 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 
 type Limiter<Key> = RateLimiter<Key, DefaultKeyedStateStore<Key>, DefaultClock, NoOpMiddleware>;
 
-/// Builds the response to a request that a per-IP limit refused.
-pub(crate) type Refusal = fn(GovernorError) -> Response<Body>;
+/// Builds the response, with body type `B`, to a request that a per-IP limit refused.
+pub(crate) type Refusal<B> = fn(GovernorError) -> Response<B>;
 
 /// Allows 1 request per `replenish` per IP, after a burst of `burst`. Must be called inside a
 /// Tokio runtime, which runs the cleanup until the last copy of the layer is dropped.
@@ -37,62 +37,52 @@ pub(crate) fn per_ip_rate_limit<K>(
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-) -> GovernorLayer<K, NoOpMiddleware>
+) -> GovernorLayer<K, NoOpMiddleware, Body>
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
-    pruned_every(name, replenish, burst, key_extractor, None, PRUNE_INTERVAL).0
+    pruned_every(name, replenish, burst, key_extractor, PRUNE_INTERVAL).0
 }
 
 /// Like [`per_ip_rate_limit`], but answers a refused request with `refusal` instead of the
 /// default plain HTTP 429.
-pub(crate) fn per_ip_rate_limit_refusing_with<K>(
+pub(crate) fn per_ip_rate_limit_refusing_with<K, B>(
     name: &'static str,
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-    refusal: Refusal,
-) -> GovernorLayer<K, NoOpMiddleware>
+    refusal: Refusal<B>,
+) -> GovernorLayer<K, NoOpMiddleware, B>
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
+    B: 'static,
 {
-    pruned_every(
-        name,
-        replenish,
-        burst,
-        key_extractor,
-        Some(refusal),
-        PRUNE_INTERVAL,
-    )
-    .0
+    let (layer, _cleanup) = pruned_every(name, replenish, burst, key_extractor, PRUNE_INTERVAL);
+    layer.error_handler(refusal)
 }
 
-fn pruned_every<K>(
+fn pruned_every<K, B>(
     name: &'static str,
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-    refusal: Option<Refusal>,
     every: Duration,
-) -> (GovernorLayer<K, NoOpMiddleware>, JoinHandle<()>)
+) -> (GovernorLayer<K, NoOpMiddleware, B>, JoinHandle<()>)
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
     let mut builder = GovernorConfigBuilder::default().key_extractor(key_extractor);
     builder.period(replenish).burst_size(burst);
-    if let Some(refusal) = refusal {
-        builder.error_handler(refusal);
-    }
     let config = Arc::new(
         builder
             .finish()
             .expect("per-IP rate limit needs a non-zero replenish period and burst"),
     );
     let cleanup = spawn_cleanup(Arc::downgrade(config.limiter()), every, name);
-    (GovernorLayer { config }, cleanup)
+    (GovernorLayer::new(config), cleanup)
 }
 
 /// Holds only a weak handle, so the task ends once every copy of the layer is gone.
@@ -133,25 +123,126 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::{
+        convert::Infallible,
+        net::{IpAddr, SocketAddr},
+    };
 
-    use tower_governor::key_extractor::PeerIpKeyExtractor;
+    use axum::{
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use tower::{Layer, Service, ServiceBuilder, ServiceExt};
+    use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
     use super::*;
+
+    /// A request from `ip`, as the HTTP server hands it on: with the connection's address.
+    fn request_from(ip: [u8; 4]) -> Request<Body> {
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 4711))));
+        req
+    }
+
+    /// A caller over the limit on an HTTP route must get a plain 429 that says how long to wait.
+    #[tokio::test]
+    async fn test_per_ip_rate_limit_refuses_a_caller_over_its_burst_with_a_429() {
+        // Arrange: a burst of 3, then 1 request an hour, keyed as the HTTP routes key callers.
+        let mut service = ServiceBuilder::new()
+            .layer(per_ip_rate_limit(
+                "test",
+                Duration::from_secs(3600),
+                3,
+                SmartIpKeyExtractor,
+            ))
+            .service_fn(|_: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            });
+        for _ in 0..3 {
+            let response = service
+                .ready()
+                .await
+                .unwrap()
+                .call(request_from([203, 0, 113, 7]));
+            assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        }
+
+        // Act
+        let refused = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request_from([203, 0, 113, 7]))
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait = refused.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(refused.headers()["x-ratelimit-after"], wait.as_str());
+        let seconds: u64 = wait.parse().unwrap();
+        assert!((3500..=3600).contains(&seconds), "retry-after: {wait}");
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, format!("Too Many Requests! Wait for {wait}s"));
+    }
+
+    /// Each caller has its own limit on an HTTP route, so 1 busy caller does not get others refused.
+    #[tokio::test]
+    async fn test_per_ip_rate_limit_counts_each_caller_on_its_own() {
+        // Arrange: the first caller uses up its burst of 3.
+        let mut service = ServiceBuilder::new()
+            .layer(per_ip_rate_limit(
+                "test",
+                Duration::from_secs(3600),
+                3,
+                SmartIpKeyExtractor,
+            ))
+            .service_fn(|_: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            });
+        let mut first = Vec::new();
+        for _ in 0..4 {
+            let response = service
+                .ready()
+                .await
+                .unwrap()
+                .call(request_from([203, 0, 113, 7]));
+            first.push(response.await.unwrap().status());
+        }
+        assert_eq!(first.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+
+        // Act
+        let other = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request_from([203, 0, 113, 8]))
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(other.status(), StatusCode::OK);
+    }
 
     /// An IP that stops sending must not keep a record in the limiter until the service restarts.
     #[tokio::test]
     async fn test_per_ip_rate_limit_forgets_idle_ips() {
         // Arrange
-        let (layer, _cleanup) = pruned_every(
+        let (layer, _cleanup) = pruned_every::<_, Body>(
             "test",
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
-            None,
             Duration::from_millis(50),
         );
-        let limiter = layer.config.limiter();
+        // The layer does not show its limiter, but each service it builds holds it.
+        let limiter = layer.layer(()).limiter;
         for last in 1..=3u8 {
             assert!(limiter.check_key(&IpAddr::from([10, 0, 0, last])).is_ok());
         }
@@ -177,12 +268,11 @@ mod tests {
     #[tokio::test]
     async fn test_per_ip_rate_limit_cleanup_ends_with_the_layer() {
         // Arrange
-        let (layer, cleanup) = pruned_every(
+        let (layer, cleanup) = pruned_every::<_, Body>(
             "test",
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
-            None,
             Duration::from_millis(50),
         );
 

@@ -530,9 +530,6 @@ async fn start_dips_server(
         .timeout(DIPS_REQUEST_TIMEOUT)
         // The overall limit is checked in the handler, once a proposal is known to be trusted.
         .layer(per_ip_layer)
-        // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
-        // tonic's body, so convert it before the per-IP limit layer. tonic serves any http_body.
-        .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
     tonic::transport::Server::builder()
@@ -544,7 +541,7 @@ async fn start_dips_server(
 
 fn dips_per_ip_layer(
     trusted_proxies: Arc<[IpNet]>,
-) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware> {
+) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware, tonic::body::Body> {
     rate_limit::per_ip_rate_limit_refusing_with(
         "dips",
         Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
@@ -621,6 +618,7 @@ mod tests {
         SubmitAgreementProposalResponse,
     };
     use tonic::{transport::Channel, Code};
+    use tower::Layer;
 
     use super::*;
 
@@ -763,11 +761,11 @@ mod tests {
     /// Without a cleanup, every IP the DIPs limiter sees would stay in memory until restart.
     #[tokio::test]
     async fn test_dips_per_ip_limiter_has_a_cleanup() {
-        // Arrange & Act
-        let layer = dips_per_ip_layer(Arc::from(Vec::new()));
+        // Arrange & Act: the layer does not show its limiter, but each service it builds holds it.
+        let limiter = dips_per_ip_layer(Arc::from(Vec::new())).layer(()).limiter;
 
         // Assert: the cleanup task holds the only weak handle to the limiter.
-        assert_eq!(Arc::weak_count(layer.config.limiter()), 1);
+        assert_eq!(Arc::weak_count(&limiter), 1);
     }
 
     /// A port already in use must fail DIPs startup, rather than leave DIPs advertised with
