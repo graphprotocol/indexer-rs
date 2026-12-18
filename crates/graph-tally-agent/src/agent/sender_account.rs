@@ -643,7 +643,7 @@ impl State {
     }
 
     /// Will update [`State::denied`], as well as the denylist table in the database.
-    async fn remove_from_denylist(&mut self) {
+    async fn remove_from_denylist(&mut self) -> anyhow::Result<()> {
         tracing::info!(
             fee_tracker = self.sender_fee_tracker.get_total_fee(),
             rav_tracker = self.rav_tracker.get_total_fee(),
@@ -660,12 +660,18 @@ impl State {
         .bind(self.sender.encode_hex())
         .execute(&self.pgpool)
         .await
-        .expect("Should not fail to delete from horizon denylist");
+        .with_context(|| {
+            format!(
+                "failed to remove sender {} from the horizon denylist",
+                self.sender
+            )
+        })?;
         self.denied = false;
 
         SENDER_DENIED
             .with_label_values(&[&self.sender.to_string()])
             .set(0);
+        Ok(())
     }
 
     /// Receives a list of possible closed allocations and verify
@@ -1115,7 +1121,7 @@ impl Actor for SenderAccount {
                     // This happens when a successful RAV request clears unaggregated fees,
                     // reducing total_potential_fees below the balance threshold.
                     // Action: Remove from denylist and stop retrying.
-                    (true, false) => state.remove_from_denylist().await,
+                    (true, false) => state.remove_from_denylist().await?,
 
                     // Case: Sender still denied AND deny condition still met
                     // This happens when RAV requests fail or don't sufficiently reduce fees.
@@ -1243,7 +1249,7 @@ impl Actor for SenderAccount {
                 }
                 // now that balance and rav tracker is updated, check
                 match (state.denied, state.deny_condition_reached()) {
-                    (true, false) => state.remove_from_denylist().await,
+                    (true, false) => state.remove_from_denylist().await?,
                     (false, true) => state.add_to_denylist().await?,
                     (_, _) => {}
                 }
@@ -3336,8 +3342,9 @@ pub mod tests {
         let mut state = state_without_database().await;
         state.denied = true;
 
-        state.remove_from_denylist().await;
+        let result = state.remove_from_denylist().await;
 
+        assert!(result.is_err());
         assert!(
             state.denied,
             "A sender should stay denied when the denylist cannot be updated"
