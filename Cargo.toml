@@ -53,7 +53,7 @@ graph_tally_graph = { git = "https://github.com/graphprotocol/graph-tally", rev 
 hex-literal = "0.4.1"
 insta = "1.42.2"
 ipnet = "2.11.0"
-itertools = "0.14.0"
+itertools = "0.16.0"
 prometheus = "0.14.0"
 prost = "0.14.1"
 ractor = { version = "0.15.7", features = [

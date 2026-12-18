@@ -60,7 +60,7 @@ bip39.workspace = true
 tower = { version = "0.5.1", features = ["timeout", "util"] }
 pin-project = "1.1.7"
 tonic.workspace = true
-itertools = "0.14.0"
+itertools = "0.16.0"
 graph-networks-registry.workspace = true
 ipnet.workspace = true
 
