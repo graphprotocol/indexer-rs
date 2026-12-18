@@ -133,11 +133,112 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::{
+        convert::Infallible,
+        net::{IpAddr, SocketAddr},
+    };
 
-    use tower_governor::key_extractor::PeerIpKeyExtractor;
+    use axum::{
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use tower::{Service, ServiceBuilder, ServiceExt};
+    use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
     use super::*;
+
+    /// A request from `ip`, as the HTTP server hands it on: with the connection's address.
+    fn request_from(ip: [u8; 4]) -> Request<Body> {
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 4711))));
+        req
+    }
+
+    /// A caller over the limit on an HTTP route must get a plain 429 that says how long to wait.
+    #[tokio::test]
+    async fn test_per_ip_rate_limit_refuses_a_caller_over_its_burst_with_a_429() {
+        // Arrange: a burst of 3, then 1 request an hour, keyed as the HTTP routes key callers.
+        let mut service = ServiceBuilder::new()
+            .layer(per_ip_rate_limit(
+                "test",
+                Duration::from_secs(3600),
+                3,
+                SmartIpKeyExtractor,
+            ))
+            .service_fn(|_: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            });
+        for _ in 0..3 {
+            let response = service
+                .ready()
+                .await
+                .unwrap()
+                .call(request_from([203, 0, 113, 7]));
+            assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        }
+
+        // Act
+        let refused = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request_from([203, 0, 113, 7]))
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait = refused.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(refused.headers()["x-ratelimit-after"], wait.as_str());
+        let seconds: u64 = wait.parse().unwrap();
+        assert!((3500..=3600).contains(&seconds), "retry-after: {wait}");
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, format!("Too Many Requests! Wait for {wait}s"));
+    }
+
+    /// Each caller has its own limit on an HTTP route, so 1 busy caller does not get others refused.
+    #[tokio::test]
+    async fn test_per_ip_rate_limit_counts_each_caller_on_its_own() {
+        // Arrange: the first caller uses up its burst of 3.
+        let mut service = ServiceBuilder::new()
+            .layer(per_ip_rate_limit(
+                "test",
+                Duration::from_secs(3600),
+                3,
+                SmartIpKeyExtractor,
+            ))
+            .service_fn(|_: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            });
+        let mut first = Vec::new();
+        for _ in 0..4 {
+            let response = service
+                .ready()
+                .await
+                .unwrap()
+                .call(request_from([203, 0, 113, 7]));
+            first.push(response.await.unwrap().status());
+        }
+        assert_eq!(first.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+
+        // Act
+        let other = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request_from([203, 0, 113, 8]))
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(other.status(), StatusCode::OK);
+    }
 
     /// An IP that stops sending must not keep a record in the limiter until the service restarts.
     #[tokio::test]
