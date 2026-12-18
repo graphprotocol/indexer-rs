@@ -4,13 +4,14 @@
 use sqlx::PgPool;
 
 /// Warns about cost models left in the database. They no longer set a price, so an indexer that
-/// relied on one learns that the service now accepts any fee.
+/// relied on one learns to set `service.min_query_fee` instead.
 pub async fn warn_about_unused_cost_models(pool: PgPool) {
     match count_cost_models(&pool).await {
         Ok(0) => {}
         Ok(count) => tracing::warn!(
             count,
-            "Cost models in the database no longer set a price, so the service accepts any fee"
+            "Cost models in the database no longer set a price. Set service.min_query_fee in the \
+            config instead"
         ),
         Err(error) => tracing::warn!(%error, "Could not count cost models in the database"),
     }

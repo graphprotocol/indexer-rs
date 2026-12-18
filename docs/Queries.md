@@ -207,7 +207,7 @@ curl -X POST \
 
 ## Cost server - read-only graphql query
 
-The service sets no query price, so every request gets an empty list.
+Every deployment gets the same model: the minimum query fee from `service.min_query_fee`, in GRT. With no minimum set, the list is empty.
 
 ```bash
 curl -X GET \
@@ -219,7 +219,13 @@ curl -X GET \
 ```json
 {
   "data": {
-    "costModels": []
+    "costModels": [
+      {
+        "deployment": "Qmb5Ysp5oCUXhLA8NmxmYKDAX2nCMnh7Vvb5uffb9n5vss",
+        "model": "default => 0.000738877674367743;",
+        "variables": null
+      }
+    ]
   }
 }
 ```

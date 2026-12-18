@@ -48,6 +48,7 @@ use crate::{
         sender_middleware, signer_middleware, AllocationState, AttestationState,
         PrometheusMetricsMiddlewareLayer, SenderState, TapContextState,
     },
+    min_query_fee::MinQueryFee,
     routes::{
         self, dips_info, health, healthz, request_handler, static_subgraph_request_handler,
         DipsInfoState, HealthzState,
@@ -110,13 +111,9 @@ impl ServiceRouter {
             max_cost_model_batch_size,
             max_request_body_size,
             max_status_request_body_size,
+            min_query_fee,
             ..
         } = self.service;
-
-        // COST
-        tokio::spawn(warn_about_unused_cost_models(self.database.clone()));
-        let cost_schema = routes::cost::build_schema(max_cost_model_batch_size).await;
-        let post_cost = post_service(GraphQL::new(cost_schema));
 
         // STATUS
         let post_status = post(routes::status);
@@ -148,6 +145,15 @@ impl ServiceRouter {
             }
             (None, None) => panic!("No dispute allocations or network subgraph was provided"),
         };
+
+        // COST
+        // Started once the watchers above are ready, which can take minutes, so that the time
+        // gateways get to see a new minimum is not spent before the service can answer them.
+        let min_query_fee = MinQueryFee::start(min_query_fee.as_ref(), max_receipt_value_grt.wei());
+        tokio::spawn(warn_about_unused_cost_models(self.database.clone()));
+        let cost_schema =
+            routes::cost::build_schema(min_query_fee.clone(), max_cost_model_batch_size).await;
+        let post_cost = post_service(GraphQL::new(cost_schema));
 
         // Maintain an up-to-date set of attestation signers, one for each
         // allocation. Multiple mnemonics are tried to support allocations
@@ -229,6 +235,7 @@ impl ServiceRouter {
                     receipt_max_value,
                     allowed_data_services,
                     service_provider: self.indexer.indexer_address,
+                    min_query_fee,
                 })
                 .await;
 

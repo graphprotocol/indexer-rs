@@ -360,6 +360,9 @@ impl Config {
         if self.service.max_status_request_body_size == 0 {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
         }
+        if let Some(min_query_fee) = &self.service.min_query_fee {
+            min_query_fee.validate()?;
+        }
         if self.service.max_status_request_body_size > self.service.max_request_body_size {
             tracing::warn!(
                 "`service.max_status_request_body_size` ({}) is larger than \
@@ -699,9 +702,8 @@ pub struct ServiceConfig {
     pub url_prefix: String,
     pub tap: ServiceTapConfig,
     pub free_query_auth_token: Option<String>,
-    /// Maximum number of deployments allowed in a single costModels batch query.
-    /// Prevents DoS attacks via unbounded input.
-    /// Default: 200
+    /// Maximum number of deployments allowed in a single costModels batch query. Gateways ask
+    /// about every deployment an indexer serves at once. Default: 10,000
     #[serde(default = "default_max_cost_model_batch_size")]
     pub max_cost_model_batch_size: usize,
     /// Maximum request body size in bytes for every HTTP endpoint.
@@ -714,10 +716,77 @@ pub struct ServiceConfig {
     /// Default: 32KB (32_768 bytes)
     #[serde(default = "default_max_status_request_body_size")]
     pub max_status_request_body_size: usize,
+    /// The lowest fee to accept for a paid query. Unset accepts any fee.
+    pub min_query_fee: Option<MinQueryFeeConfig>,
+}
+
+/// The lowest fee to accept for a paid query, set in US dollars and turned into GRT at a fixed
+/// price of GRT.
+#[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct MinQueryFeeConfig {
+    /// US dollars per query.
+    #[serde(deserialize_with = "deserialize_decimal")]
+    pub usd: BigDecimal,
+    /// The price of 1 GRT in US dollars.
+    #[serde(deserialize_with = "deserialize_decimal")]
+    pub fixed_grt_price_usd: BigDecimal,
+}
+
+/// A decimal written as text or as a number. A number is read through its shortest decimal
+/// form, so `0.00001` stays 0.00001 rather than the binary value a float holds.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DecimalInput {
+    Text(String),
+    Integer(i64),
+    Float(f64),
+}
+
+impl DecimalInput {
+    fn parse<E: serde::de::Error>(self) -> Result<BigDecimal, E> {
+        let text = match self {
+            DecimalInput::Text(text) => text,
+            DecimalInput::Integer(integer) => integer.to_string(),
+            DecimalInput::Float(float) => float.to_string(),
+        };
+        text.trim()
+            .parse()
+            .map_err(|error| E::custom(format!("{text:?} is not a decimal number: {error}")))
+    }
+}
+
+fn deserialize_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BigDecimal, D::Error> {
+    DecimalInput::deserialize(deserializer)?.parse()
+}
+
+impl MinQueryFeeConfig {
+    fn validate(&self) -> Result<(), String> {
+        // Turning a number written with a huge exponent into GRT wei would take minutes.
+        let written_plainly = |value: &BigDecimal| value.as_bigint_and_exponent().1.abs() <= 40;
+        if !written_plainly(&self.usd) || !written_plainly(&self.fixed_grt_price_usd) {
+            return Err(
+                "service.min_query_fee values may have at most 40 decimal places".to_string(),
+            );
+        }
+        if self.usd <= BigDecimal::from(0) {
+            return Err(
+                "service.min_query_fee.usd must be greater than 0. Leave the section out to \
+                accept any fee"
+                    .to_string(),
+            );
+        }
+        if self.fixed_grt_price_usd <= BigDecimal::from(0) {
+            return Err(
+                "service.min_query_fee.fixed_grt_price_usd must be greater than 0".to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 fn default_max_cost_model_batch_size() -> usize {
-    200
+    10_000
 }
 
 /// Default max request body size: 2MB
@@ -1376,6 +1445,74 @@ mod tests {
         ));
     }
 
+    /// Environment variables and unquoted TOML give numbers, which must keep the value as written.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_min_query_fee_written_as_a_number_keeps_its_value() {
+        env::set_var("INDEXER_SERVICE_SERVICE__MIN_QUERY_FEE__USD", "0.00001");
+        env::set_var(
+            "INDEXER_SERVICE_SERVICE__MIN_QUERY_FEE__FIXED_GRT_PRICE_USD",
+            "2",
+        );
+        let config = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+
+        let min_query_fee = config.service.min_query_fee.unwrap();
+        assert_eq!(
+            min_query_fee.usd,
+            "0.00001".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(
+            min_query_fee.fixed_grt_price_usd,
+            bigdecimal::BigDecimal::from(2)
+        );
+
+        let unquoted: crate::MinQueryFeeConfig =
+            toml::from_str("usd = 0.0135\nfixed_grt_price_usd = \"0.5\"").unwrap();
+        assert_eq!(
+            unquoted.usd,
+            "0.0135".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(unquoted.fixed_grt_price_usd, "0.5".parse().unwrap());
+    }
+
+    /// Gateways ask /cost about every deployment an indexer serves in 1 request, so the default
+    /// limit must cover the largest indexers.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_default_cost_model_batch_size_covers_large_indexers() {
+        let config = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        )
+        .unwrap();
+        assert!(config.service.max_cost_model_batch_size >= 10_000);
+    }
+
+    fn min_query_fee_problem(usd: &str, fixed_grt_price_usd: &str) -> Option<String> {
+        let config = crate::MinQueryFeeConfig {
+            usd: usd.parse().unwrap(),
+            fixed_grt_price_usd: fixed_grt_price_usd.parse().unwrap(),
+        };
+        config.validate().err()
+    }
+
+    #[test]
+    fn test_min_query_fee_refuses_a_value_that_sets_no_sensible_price() {
+        assert_eq!(min_query_fee_problem("0.00001", "0.01"), None);
+
+        let problems = [
+            min_query_fee_problem("0", "0.01"),
+            min_query_fee_problem("0.00001", "0"),
+            min_query_fee_problem("0.00001", "-0.01"),
+            min_query_fee_problem("1e-1000000000", "0.01"),
+        ];
+        for problem in problems {
+            assert!(problem.is_some_and(|problem| problem.contains("service.min_query_fee")));
+        }
+    }
+
     #[test]
     fn test_maximal_config() {
         // Generate full config by deserializing the minimal config and let the code fill in the defaults.
@@ -1398,6 +1535,10 @@ mod tests {
             query_auth_token: None,
             deployment_id: None,
             syncing_interval_secs: std::time::Duration::from_secs(60),
+        });
+        max_config.service.min_query_fee = Some(crate::MinQueryFeeConfig {
+            usd: "0.00001".parse().unwrap(),
+            fixed_grt_price_usd: "0.0135".parse().unwrap(),
         });
 
         let max_config_file: Config = toml::from_str(
