@@ -1790,6 +1790,34 @@ mod tests {
         assert!(second_retry.is_err(), "Only 1 retry should be scheduled");
     }
 
+    #[tokio::test]
+    async fn test_sender_that_fails_to_start_is_retried() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        // The new SenderAccount cannot read the denylist without a database, so it fails to start.
+        SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([SENDER.1])),
+                &mut state,
+            )
+            .await
+            .unwrap();
+
+        let message = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("The manager should retry a sender whose SenderAccount failed to start")
+            .unwrap();
+        assert!(
+            matches!(
+                message,
+                SenderAccountsManagerMessage::RetrySenderAccountRestarts
+            ),
+            "Unexpected message: {message:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_sender_restart_skips_a_sender_that_was_removed() {
         let (prefix, mut state) = create_state(unreachable_pgpool()).await;
