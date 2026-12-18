@@ -375,20 +375,31 @@ fn aggregator_endpoint(url: &Url, config: &SenderAccountConfig) -> anyhow::Resul
         .timeout(config.rav_request_timeout))
 }
 
-/// Connects to a sender's aggregator.
+/// Connects to a sender's aggregator, giving up after the RAV request timeout. The limit covers
+/// the TLS handshake, which the endpoint's connect timeout does not.
 async fn connect_aggregator(
     url: &Url,
     config: &SenderAccountConfig,
 ) -> anyhow::Result<GraphTallyAggregatorClient<Channel>> {
     let endpoint = aggregator_endpoint(url, config)?;
-    GraphTallyAggregatorClient::connect(endpoint.clone())
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to connect to the GraphTallyAggregator endpoint '{}'",
-                endpoint.uri()
-            )
-        })
+    let connection = tokio::time::timeout(
+        config.rav_request_timeout,
+        GraphTallyAggregatorClient::connect(endpoint.clone()),
+    )
+    .await;
+    match connection {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out after {:?}",
+            config.rav_request_timeout
+        )),
+    }
+    .with_context(|| {
+        format!(
+            "Failed to connect to the GraphTallyAggregator endpoint '{}'",
+            endpoint.uri()
+        )
+    })
 }
 
 /// Stops a spawned task when dropped, so the tasks a [SenderAccount] starts end with it, including
