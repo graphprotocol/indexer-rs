@@ -35,7 +35,8 @@
 //! # Timeout, Retry, and Size Limits
 //!
 //! IPFS fetches get 2 attempts of 15 seconds each with a 2-second pause
-//! between them; a fetch that succeeds at all almost always does so well
+//! between them, except a file over the size cap, which fails at once;
+//! a fetch that succeeds at all almost always does so well
 //! inside 15 seconds. Both attempts and the pause fit inside
 //! `IPFS_PHASE_BUDGET`: 40 seconds for the manifest and its linked files
 //! together, so validation answers inside the 60-second gRPC stream
@@ -225,13 +226,10 @@ impl IpfsClient {
     }
 }
 
-/// IPFS content never changes, so a file over the size cap or a manifest that does not
-/// parse fails the same way on every attempt.
+/// IPFS content never changes, so a file over the size cap is over it on every attempt.
+/// A parse failure is still retried: a stream cut short can end without an error.
 fn cannot_change(error: &DipsError) -> bool {
-    matches!(
-        error,
-        DipsError::ManifestTooLarge { .. } | DipsError::InvalidSubgraphManifest(_)
-    )
+    matches!(error, DipsError::ManifestTooLarge { .. })
 }
 
 impl IpfsClient {
