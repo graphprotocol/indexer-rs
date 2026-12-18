@@ -81,6 +81,8 @@ pub struct GraphNodeState {
     pub graph_node_client: reqwest::Client,
     pub graph_node_status_url: Url,
     pub graph_node_query_base_url: Url,
+    /// Largest graph-node reply, in bytes, that a route reads before refusing it.
+    pub max_response_body_size: usize,
 }
 
 /// Run the subgraph indexer service

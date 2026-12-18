@@ -9,6 +9,7 @@ use axum::{
 use reqwest::header::CONTENT_TYPE;
 use thegraph_core::DeploymentId;
 
+use super::reply::{read_reply_text, ReplyError};
 use crate::{error::SubgraphServiceError, middleware::AttestationInput, service::GraphNodeState};
 
 const GRAPH_ATTESTABLE: &str = "graph-attestable";
@@ -19,7 +20,7 @@ const GRAPH_INDEXED: &str = "graph-indexed";
 /// the body wrapped by the attestation middleware; `static_subgraph_request_handler` keeps it.
 pub async fn request_handler(
     Path(deployment): Path<DeploymentId>,
-    State((state, max_response_body_size)): State<(GraphNodeState, usize)>,
+    State(state): State<GraphNodeState>,
     req: String,
 ) -> Result<impl IntoResponse, SubgraphServiceError> {
     tracing::trace!(deployment = %deployment, "Handling request for deployment");
@@ -44,7 +45,12 @@ pub async fn request_handler(
         .is_some_and(|value| value.to_str().map(|value| value == "true").unwrap_or(false));
 
     let graph_indexed = response.headers().get(GRAPH_INDEXED).cloned();
-    let body = read_reply(response, max_response_body_size).await?;
+    let body = read_reply_text(response, state.max_response_body_size)
+        .await
+        .map_err(|error| match error {
+            ReplyError::TooLarge(limit) => SubgraphServiceError::ResponseTooLarge(limit),
+            ReplyError::Read(error) => SubgraphServiceError::QueryForwardingError(error),
+        })?;
     let attestation_input = if attestable {
         AttestationInput::Attestable { req }
     } else {
@@ -59,30 +65,6 @@ pub async fn request_handler(
     }
 
     Ok(response)
-}
-
-async fn read_reply(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> Result<String, SubgraphServiceError> {
-    let expected_length = response.content_length().unwrap_or(0);
-    if expected_length > limit as u64 {
-        return Err(SubgraphServiceError::ResponseTooLarge(limit));
-    }
-    let mut body = Vec::with_capacity(expected_length as usize);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(SubgraphServiceError::QueryForwardingError)?
-    {
-        if body.len() + chunk.len() > limit {
-            return Err(SubgraphServiceError::ResponseTooLarge(limit));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    // Invalid UTF-8 is replaced rather than refused, as reqwest's `text()` did before.
-    Ok(String::from_utf8(body)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -111,10 +93,11 @@ mod tests {
             graph_node_client: reqwest::Client::new(),
             graph_node_status_url: graph_node_url.join("/status").unwrap(),
             graph_node_query_base_url: graph_node_url,
+            max_response_body_size,
         };
         Router::new()
             .route("/subgraphs/id/{id}", post(request_handler))
-            .with_state((state, max_response_body_size))
+            .with_state(state)
     }
 
     async fn graph_node_replying(reply: &str) -> MockServer {
