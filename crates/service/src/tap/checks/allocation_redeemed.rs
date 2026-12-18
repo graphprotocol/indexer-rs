@@ -255,7 +255,7 @@ impl Drop for AllocationRedeemedCheck {
 #[cfg(test)]
 mod tests {
     use graph_tally_core::receipt::{checks::Check, Context};
-    use sqlx::PgPool;
+    use sqlx::{AssertSqlSafe, PgPool};
     use test_assets::{
         create_signed_receipt_v2, COLLECTION_ID_0, INDEXER_ADDRESS, TAP_SENDER, VERIFIER_ADDRESS,
     };
@@ -290,9 +290,9 @@ mod tests {
     // The statement shape indexer-agent runs when a redemption lands or reorgs out.
     async fn agent_sets_redeemed_at(pgpool: &PgPool, redeemed: bool) {
         let set = if redeemed { "NOW()" } else { "NULL" };
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "UPDATE tap_horizon_ravs SET redeemed_at = {set} WHERE payer = $1 AND collection_id = $2"
-        ))
+        )))
         .bind(TAP_SENDER.1.encode_hex())
         .bind(COLLECTION_ID_0.encode_hex())
         .execute(pgpool)
