@@ -9,6 +9,11 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // reqwest 0.13 adds aws-lc-rs to rustls beside ring, so rustls can no longer pick a provider
+    // by itself. Install aws-lc-rs, reqwest's own default, before any TLS client starts.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no TLS crypto provider is installed before main starts");
     init_tracing();
 
     #[cfg(all(feature = "profiling", not(test)))]

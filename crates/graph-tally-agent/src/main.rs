@@ -11,6 +11,12 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 async fn main() -> anyhow::Result<()> {
     use anyhow::Context;
 
+    // reqwest 0.13 adds aws-lc-rs to rustls beside ring, so rustls can no longer pick a provider
+    // by itself. Install aws-lc-rs, reqwest's own default, before any TLS client starts.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no TLS crypto provider is installed before main starts");
+
     // Before anything logs, including the warnings emitted while parsing the configuration.
     init_tracing();
 
