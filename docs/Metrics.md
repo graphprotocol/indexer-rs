@@ -37,7 +37,9 @@
 
 | Metric Name                                 | Description                                                                                 | Labels          |
 |---------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
-| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT served to gateways.                                                | -               |
+| `indexer_min_query_fee_grt`                 | Minimum query fee in GRT served to gateways, 0 until a price is read.                       | -               |
+| `indexer_grt_price_usd`                     | Price of 1 GRT in US dollars that sets the minimum, 0 until one is read.                    | -               |
+| `indexer_grt_price_read_failures_total`     | Failed reads of the price of GRT by this replica. Replicas sharing a database share their reads, so a replica accepts any fee before it has a price and once no replica has read one for 2 minutes. | -               |
 
 ### DIPs
 

@@ -361,7 +361,7 @@ impl Config {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
         }
         if let Some(min_query_fee) = &self.service.min_query_fee {
-            min_query_fee.validate()?;
+            min_query_fee.validate(self.blockchain.chain_id)?;
         }
         if self.service.max_status_request_body_size > self.service.max_request_body_size {
             tracing::warn!(
@@ -720,17 +720,19 @@ pub struct ServiceConfig {
     pub min_query_fee: Option<MinQueryFeeConfig>,
 }
 
-/// The lowest fee to accept for a paid query, set in US dollars and turned into GRT at a fixed
-/// price of GRT.
+/// The lowest fee to accept for a paid query, set in US dollars and turned into GRT with the
+/// price of GRT. Exactly 1 of `rpc_url` and `fixed_grt_price_usd` sets that price.
 #[derive(Debug, Deserialize, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct MinQueryFeeConfig {
     /// US dollars per query.
     #[serde(deserialize_with = "deserialize_decimal")]
     pub usd: BigDecimal,
-    /// The price of 1 GRT in US dollars.
-    #[serde(deserialize_with = "deserialize_decimal")]
-    pub fixed_grt_price_usd: BigDecimal,
+    /// An Arbitrum One RPC, to read Chainlink's GRT/USD price feed through.
+    pub rpc_url: Option<Url>,
+    /// A fixed price of 1 GRT in US dollars, for a network without that price feed.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    pub fixed_grt_price_usd: Option<BigDecimal>,
 }
 
 /// A decimal written as text or as a number. A number is read through its shortest decimal
@@ -760,11 +762,24 @@ fn deserialize_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Big
     DecimalInput::deserialize(deserializer)?.parse()
 }
 
+fn deserialize_optional_decimal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BigDecimal>, D::Error> {
+    Option::<DecimalInput>::deserialize(deserializer)?
+        .map(DecimalInput::parse)
+        .transpose()
+}
+
 impl MinQueryFeeConfig {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, chain_id: TheGraphChainId) -> Result<(), String> {
         // Turning a number written with a huge exponent into GRT wei would take minutes.
         let written_plainly = |value: &BigDecimal| value.as_bigint_and_exponent().1.abs() <= 40;
-        if !written_plainly(&self.usd) || !written_plainly(&self.fixed_grt_price_usd) {
+        if !written_plainly(&self.usd)
+            || !self
+                .fixed_grt_price_usd
+                .as_ref()
+                .is_none_or(written_plainly)
+        {
             return Err(
                 "service.min_query_fee values may have at most 40 decimal places".to_string(),
             );
@@ -776,12 +791,31 @@ impl MinQueryFeeConfig {
                     .to_string(),
             );
         }
-        if self.fixed_grt_price_usd <= BigDecimal::from(0) {
-            return Err(
-                "service.min_query_fee.fixed_grt_price_usd must be greater than 0".to_string(),
-            );
+        match (&self.rpc_url, &self.fixed_grt_price_usd) {
+            // The local test chain is let through for development setups.
+            (Some(_), None)
+                if !matches!(chain_id, TheGraphChainId::Arbitrum | TheGraphChainId::Test) =>
+            {
+                Err(
+                    "service.min_query_fee.rpc_url reads a price feed that exists only on \
+                    Arbitrum One. Set service.min_query_fee.fixed_grt_price_usd on other networks"
+                        .to_string(),
+                )
+            }
+            (Some(_), None) => Ok(()),
+            (None, Some(price)) if *price <= BigDecimal::from(0) => {
+                Err("service.min_query_fee.fixed_grt_price_usd must be greater than 0".to_string())
+            }
+            (None, Some(_)) => Ok(()),
+            (Some(_), Some(_)) => Err("Set only 1 of service.min_query_fee.rpc_url and \
+                service.min_query_fee.fixed_grt_price_usd"
+                .to_string()),
+            (None, None) => Err(
+                "service.min_query_fee needs rpc_url, an Arbitrum One RPC, or \
+                fixed_grt_price_usd"
+                    .to_string(),
+            ),
         }
-        Ok(())
     }
 }
 
@@ -1466,7 +1500,7 @@ mod tests {
         );
         assert_eq!(
             min_query_fee.fixed_grt_price_usd,
-            bigdecimal::BigDecimal::from(2)
+            Some(bigdecimal::BigDecimal::from(2))
         );
 
         let unquoted: crate::MinQueryFeeConfig =
@@ -1475,7 +1509,7 @@ mod tests {
             unquoted.usd,
             "0.0135".parse::<bigdecimal::BigDecimal>().unwrap()
         );
-        assert_eq!(unquoted.fixed_grt_price_usd, "0.5".parse().unwrap());
+        assert_eq!(unquoted.fixed_grt_price_usd, Some("0.5".parse().unwrap()));
     }
 
     /// Gateways ask /cost about every deployment an indexer serves in 1 request, so the default
@@ -1490,23 +1524,50 @@ mod tests {
         assert!(config.service.max_cost_model_batch_size >= 10_000);
     }
 
-    fn min_query_fee_problem(usd: &str, fixed_grt_price_usd: &str) -> Option<String> {
+    fn min_query_fee_problem(
+        chain_id: crate::TheGraphChainId,
+        usd: &str,
+        rpc_url: Option<&str>,
+        fixed_grt_price_usd: Option<&str>,
+    ) -> Option<String> {
         let config = crate::MinQueryFeeConfig {
             usd: usd.parse().unwrap(),
-            fixed_grt_price_usd: fixed_grt_price_usd.parse().unwrap(),
+            rpc_url: rpc_url.map(|url| url.parse().unwrap()),
+            fixed_grt_price_usd: fixed_grt_price_usd.map(|price| price.parse().unwrap()),
         };
-        config.validate().err()
+        config.validate(chain_id).err()
     }
 
     #[test]
-    fn test_min_query_fee_refuses_a_value_that_sets_no_sensible_price() {
-        assert_eq!(min_query_fee_problem("0.00001", "0.01"), None);
+    fn test_min_query_fee_needs_exactly_1_source_for_the_price_of_grt() {
+        let rpc = Some("https://arb1.arbitrum.io/rpc");
+        let arbitrum = || crate::TheGraphChainId::Arbitrum;
+        assert_eq!(
+            min_query_fee_problem(arbitrum(), "0.00001", rpc, None),
+            None
+        );
+        assert_eq!(
+            min_query_fee_problem(
+                crate::TheGraphChainId::ArbitrumSepolia,
+                "0.00001",
+                None,
+                Some("0.01")
+            ),
+            None
+        );
 
         let problems = [
-            min_query_fee_problem("0", "0.01"),
-            min_query_fee_problem("0.00001", "0"),
-            min_query_fee_problem("0.00001", "-0.01"),
-            min_query_fee_problem("1e-1000000000", "0.01"),
+            min_query_fee_problem(
+                crate::TheGraphChainId::ArbitrumSepolia,
+                "0.00001",
+                rpc,
+                None,
+            ),
+            min_query_fee_problem(arbitrum(), "0.00001", rpc, Some("0.01")),
+            min_query_fee_problem(arbitrum(), "0.00001", None, None),
+            min_query_fee_problem(arbitrum(), "0", rpc, None),
+            min_query_fee_problem(arbitrum(), "0.00001", None, Some("0")),
+            min_query_fee_problem(arbitrum(), "1e-1000000000", rpc, None),
         ];
         for problem in problems {
             assert!(problem.is_some_and(|problem| problem.contains("service.min_query_fee")));
@@ -1538,7 +1599,8 @@ mod tests {
         });
         max_config.service.min_query_fee = Some(crate::MinQueryFeeConfig {
             usd: "0.00001".parse().unwrap(),
-            fixed_grt_price_usd: "0.0135".parse().unwrap(),
+            rpc_url: Some("https://arb1.arbitrum.io/rpc".parse().unwrap()),
+            fixed_grt_price_usd: None,
         });
 
         let max_config_file: Config = toml::from_str(

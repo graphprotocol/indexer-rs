@@ -72,7 +72,10 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_any_fee_but_zero_without_a_minimum() {
-        let check = MinimumValue::new(MinQueryFee::start(None, u128::MAX));
+        let unused_database = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let check = MinimumValue::new(MinQueryFee::start(None, u128::MAX, unused_database));
         let ctx = Context::new();
         assert!(check.check(&ctx, &receipt(1).await).await.is_ok());
         assert!(check.check(&ctx, &receipt(0).await).await.is_err());
