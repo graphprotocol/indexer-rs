@@ -70,6 +70,7 @@
 
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use server::DipsServerContext;
 use thegraph_core::alloy::{
     core::primitives::Address,
@@ -198,6 +199,8 @@ pub enum DipsError {
     InvalidSubgraphManifest(String),
     #[error("subgraph manifest for {file} exceeds the {limit_bytes} byte cap")]
     ManifestTooLarge { file: String, limit_bytes: usize },
+    #[error("subgraph manifest {deployment_id} links more than {limit} files")]
+    TooManyLinkedFiles { deployment_id: String, limit: usize },
     #[error("network {0} is not supported")]
     UnsupportedNetwork(String),
     #[error(
@@ -546,17 +549,22 @@ pub async fn validate_and_create_rca(
     // creates an agreement the indexer can never serve. Checked last so cheaper
     // rejections come first; in parallel, within what remains of the IPFS budget.
     let linked_files = manifest.linked_files();
+    if linked_files.len() > ipfs::MAX_LINKED_FILES {
+        return Err(DipsError::TooManyLinkedFiles {
+            deployment_id,
+            limit: ipfs::MAX_LINKED_FILES,
+        });
+    }
     if !linked_files.is_empty() {
         let remaining = ipfs::IPFS_PHASE_BUDGET
             .saturating_sub(ipfs_phase_start.elapsed())
             .max(ipfs::IPFS_FILE_PHASE_FLOOR);
         tokio::time::timeout(
             remaining,
-            futures::future::try_join_all(
-                linked_files
-                    .iter()
-                    .map(|file| ipfs_fetcher.verify_file(file)),
-            ),
+            futures::stream::iter(linked_files.iter().map(Ok))
+                .try_for_each_concurrent(ipfs::IPFS_VERIFY_CONCURRENCY, |file| {
+                    ipfs_fetcher.verify_file(file)
+                }),
         )
         .await
         .map_err(|_| {
@@ -1500,7 +1508,11 @@ pub(crate) mod test {
             super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
 
         // Assert: rejected before any linked file is fetched.
-        assert!(result.is_err(), "Expected rejection, got: {:?}", result);
+        assert!(
+            matches!(result, Err(DipsError::TooManyLinkedFiles { limit, .. }) if limit == 1_000),
+            "Expected TooManyLinkedFiles, got: {:?}",
+            result
+        );
         assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 0);
     }
 
@@ -1529,6 +1541,31 @@ pub(crate) mod test {
         assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 20);
         let peak = fetcher.peak_in_flight.load(Ordering::SeqCst);
         assert!(peak <= 8, "{peak} linked files were verified at once");
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_create_rca_accepts_exactly_the_linked_file_limit() {
+        // Arrange
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        let fetcher = Arc::new(CountingIpfsFetcher {
+            links: 1_000,
+            ..Default::default()
+        });
+        let ctx = context_with_fetcher(fetcher.clone());
+
+        // Act
+        let result =
+            super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
+
+        // Assert
+        assert!(result.is_ok(), "Expected acceptance, got: {:?}", result);
+        assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 1_000);
     }
 
     #[tokio::test]
