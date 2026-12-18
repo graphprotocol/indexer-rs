@@ -89,7 +89,7 @@ stdext = "0.3.3"
 tempfile = "3.8.0"
 test-log = { version = "0.2.12", default-features = false }
 testcontainers-modules = { version = "0.12.1", features = ["postgres"] }
-test-with = "0.14.6"
+test-with = "0.17.0"
 thegraph-core = { version = "0.15.2", features = [
     "attestation",
     "alloy-eip712",
