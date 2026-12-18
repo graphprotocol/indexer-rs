@@ -64,8 +64,6 @@ pub struct ServiceRouter {
 
     // graphnode client
     http_client: reqwest::Client,
-    // release info
-    release: Option<IndexerServiceRelease>,
 
     // configuration
     graph_node: GraphNodeConfig,
@@ -330,10 +328,10 @@ impl ServiceRouter {
                  _span: &tracing::Span| {},
             );
 
-        let version = match self.release {
-            Some(release) => Router::new().route(DEFAULT_ROUTE_PATH, get(Json(release))),
-            None => Router::new(),
-        };
+        let version = Router::new().route(
+            DEFAULT_ROUTE_PATH,
+            get(Json(IndexerServiceRelease::current())),
+        );
 
         // The /info endpoint shows only the first operator mnemonic's public key, the "primary"
         // identity, when several are configured for allocations made with different keys. All
