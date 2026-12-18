@@ -1446,6 +1446,7 @@ pub(crate) mod test {
         verifications: AtomicUsize,
         in_flight: AtomicUsize,
         peak_in_flight: AtomicUsize,
+        extra_delay: Duration,
     }
 
     #[async_trait::async_trait]
@@ -1463,7 +1464,7 @@ pub(crate) mod test {
             self.verifications.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10) + self.extra_delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1541,6 +1542,40 @@ pub(crate) mod test {
         assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 20);
         let peak = fetcher.peak_in_flight.load(Ordering::SeqCst);
         assert!(peak <= 8, "{peak} linked files were verified at once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_validate_and_create_rca_slow_linked_files_report_how_far_they_got() {
+        // Arrange: 1,000 files at 1 second each cannot all be verified 8 at a time
+        // within the 40 second budget.
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        let fetcher = Arc::new(CountingIpfsFetcher {
+            links: 1_000,
+            extra_delay: Duration::from_secs(1),
+            ..Default::default()
+        });
+        let ctx = context_with_fetcher(fetcher.clone());
+
+        // Act
+        let result =
+            super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
+
+        // Assert: the reason says how many files were verified before time ran out.
+        let finished =
+            fetcher.verifications.load(Ordering::SeqCst) - fetcher.in_flight.load(Ordering::SeqCst);
+        match result {
+            Err(DipsError::SubgraphManifestUnavailable(detail)) => assert!(
+                detail.contains(&format!("verified {finished} of 1000 linked files")),
+                "{detail}"
+            ),
+            other => panic!("Expected a timeout, got: {other:?}"),
+        }
     }
 
     #[tokio::test]
