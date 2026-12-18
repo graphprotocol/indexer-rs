@@ -931,6 +931,33 @@ mod tests {
         assert_eq!(result, "0.123456789012345678");
     }
 
+    /// The HTTP client must speak TLS to an https:// URL, such as a network subgraph behind a
+    /// gateway. Without a TLS backend, reqwest refuses every https:// URL before connecting.
+    #[tokio::test]
+    async fn test_http_client_starts_tls_for_https_urls() {
+        // Arrange: a local server that keeps the first byte the client sends, then hangs up.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_byte = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncReadExt::read_u8(&mut socket).await.unwrap()
+        });
+        let client = create_http_client(Duration::from_secs(5), true).unwrap();
+
+        // Act
+        let result = client.get(format!("https://{addr}/")).send().await;
+
+        // Assert: the request fails, as the server hangs up, but only once a TLS handshake has
+        // begun. Every TLS handshake opens with a record of type 0x16.
+        let error = format!("{:?}", result.expect_err("the server hangs up"));
+        assert!(!error.contains("scheme is not http"), "no TLS: {error}");
+        let first_byte = tokio::time::timeout(Duration::from_secs(5), first_byte)
+            .await
+            .expect("the client never connected")
+            .unwrap();
+        assert_eq!(first_byte, 0x16, "not a TLS handshake");
+    }
+
     #[test]
     fn test_format_grt_large_value_with_decimals() {
         // Arrange - 12345.6789 GRT
