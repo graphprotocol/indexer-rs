@@ -355,12 +355,13 @@ impl ServiceRouter {
             graph_node_client: self.http_client.clone(),
             graph_node_status_url: self.graph_node.status_url.clone(),
             graph_node_query_base_url: self.graph_node.query_url,
+            max_response_body_size,
         };
 
         // data layer
         let data_routes = Router::new()
             .route("/subgraphs/id/{id}", post_request_handler)
-            .with_state((graphnode_state.clone(), max_response_body_size));
+            .with_state(graphnode_state.clone());
 
         // If url_prefix == "/", use merge; otherwise, it's safe to nest
         let subgraphs_route = if url_prefix == "/" {

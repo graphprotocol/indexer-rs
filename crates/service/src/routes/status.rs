@@ -255,6 +255,13 @@ mod tests {
     use crate::service::GraphNodeState;
 
     async fn setup_test_router(mock_server: &MockServer) -> Router {
+        setup_test_router_with_reply_limit(mock_server, 1024 * 1024).await
+    }
+
+    async fn setup_test_router_with_reply_limit(
+        mock_server: &MockServer,
+        max_response_body_size: usize,
+    ) -> Router {
         let graph_node_status_url: Url = mock_server
             .uri()
             .parse::<Url>()
@@ -266,6 +273,7 @@ mod tests {
             graph_node_client: reqwest::Client::new(),
             graph_node_status_url,
             graph_node_query_base_url: mock_server.uri().parse().unwrap(),
+            max_response_body_size,
         };
 
         Router::new().route("/status", post(status).with_state((state, 32 * 1024)))
