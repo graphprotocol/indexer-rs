@@ -589,7 +589,11 @@ pub async fn validate_and_create_rca(
 #[cfg(test)]
 pub(crate) mod test {
     use std::collections::{BTreeMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
 
     use crate::{
         derive_agreement_id,
@@ -1424,6 +1428,107 @@ pub(crate) mod test {
 
         // Assert
         assert!(result.is_ok(), "Expected acceptance, got: {:?}", result);
+    }
+
+    /// IPFS fetcher whose manifest links `links` distinct files, and which counts the
+    /// verifications it runs, in total and at the same time.
+    #[derive(Debug, Default)]
+    struct CountingIpfsFetcher {
+        links: usize,
+        verifications: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl IpfsFetcher for CountingIpfsFetcher {
+        async fn fetch(&self, file: &str) -> Result<GraphManifest, DipsError> {
+            MockIpfsFetcher {
+                linked_files: (0..self.links).map(|i| format!("QmLinked{i}")).collect(),
+                ..Default::default()
+            }
+            .fetch(file)
+            .await
+        }
+
+        async fn verify_file(&self, _file: &str) -> Result<(), DipsError> {
+            self.verifications.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn context_with_fetcher(ipfs_fetcher: Arc<dyn IpfsFetcher>) -> Arc<DipsServerContext> {
+        Arc::new(DipsServerContext {
+            rca_store: Arc::new(InMemoryRcaStore::default()),
+            ipfs_fetcher,
+            price_calculator: Arc::new(PriceCalculator::new(
+                HashSet::from(["mainnet".to_string()]),
+                BTreeMap::from([("mainnet".to_string(), U256::from(100))]),
+                U256::from(50),
+            )),
+            registry: Arc::new(crate::registry::test_registry()),
+            additional_networks: Arc::new(BTreeMap::new()),
+            rca_domain: test_rca_domain(),
+            trusted_signers: trusted_signers_for_test(),
+            max_new_agreements_per_24h: None,
+            proposal_limiter: ProposalLimiter::unlimited(),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_create_rca_too_many_linked_files_rejected() {
+        // Arrange: a manifest linking 1 file more than the indexer accepts.
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        let fetcher = Arc::new(CountingIpfsFetcher {
+            links: 1_001,
+            ..Default::default()
+        });
+        let ctx = context_with_fetcher(fetcher.clone());
+
+        // Act
+        let result =
+            super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
+
+        // Assert: rejected before any linked file is fetched.
+        assert!(result.is_err(), "Expected rejection, got: {:?}", result);
+        assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_validate_and_create_rca_verifies_linked_files_a_few_at_a_time() {
+        // Arrange
+        let service_provider = Address::repeat_byte(0x11);
+        let rca = create_test_rca(
+            Address::repeat_byte(0x42),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        let fetcher = Arc::new(CountingIpfsFetcher {
+            links: 20,
+            ..Default::default()
+        });
+        let ctx = context_with_fetcher(fetcher.clone());
+
+        // Act
+        let result =
+            super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
+
+        // Assert: every file is verified, but never more than 8 at once.
+        assert!(result.is_ok(), "Expected acceptance, got: {:?}", result);
+        assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 20);
+        let peak = fetcher.peak_in_flight.load(Ordering::SeqCst);
+        assert!(peak <= 8, "{peak} linked files were verified at once");
     }
 
     #[tokio::test]
