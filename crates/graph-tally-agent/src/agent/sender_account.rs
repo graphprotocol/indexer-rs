@@ -1633,7 +1633,7 @@ pub mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use indexer_monitor::EscrowAccounts;
+    use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
     use ractor::{call, Actor, ActorRef, ActorStatus};
     use rand;
     use serde_json::json;
@@ -1655,9 +1655,10 @@ pub mod tests {
     };
 
     use super::{
-        RavInformation, SenderAccountMessage, ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE,
-        INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER, RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED,
-        SENDER_FEE_TRACKER, TAP_V2, UNAGGREGATED_FEES_BY_VERSION,
+        update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
+        ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER,
+        RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
+        UNAGGREGATED_FEES_BY_VERSION,
     };
     use crate::{
         agent::{
@@ -1667,9 +1668,11 @@ pub mod tests {
         },
         assert_not_triggered, assert_triggered,
         test::{
-            actors::{create_mock_sender_allocation, MockSenderAllocation},
-            create_rav_v2, create_sender_account, store_rav_v2_with_options, ESCROW_VALUE,
-            TRIGGER_VALUE,
+            actors::{
+                create_mock_sender_account, create_mock_sender_allocation, MockSenderAllocation,
+            },
+            create_rav_v2, create_sender_account, get_sender_account_config,
+            store_rav_v2_with_options, DUMMY_URL, ESCROW_VALUE, TRIGGER_VALUE,
         },
     };
 
@@ -3250,6 +3253,42 @@ pub mod tests {
                 .get(),
             0.0,
             "RAV_REQUEST_TRIGGER_VALUE should be 0 after cleanup"
+        );
+    }
+    #[tokio::test]
+    async fn test_balance_update_skips_the_update_when_database_is_unreachable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let pgpool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+            .unwrap();
+        let network_subgraph = Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(DUMMY_URL).unwrap(),
+            )
+            .await,
+        ));
+        let (mut messages, sender_account) = create_mock_sender_account().await;
+
+        update_balance_and_last_ravs(
+            sender_account,
+            pgpool,
+            get_sender_account_config(),
+            network_subgraph,
+            SENDER.1,
+            U256::from(ESCROW_VALUE),
+        )
+        .await;
+
+        assert!(
+            messages.try_recv().is_err(),
+            "A failed RAV lookup should skip the balance update"
         );
     }
 }
