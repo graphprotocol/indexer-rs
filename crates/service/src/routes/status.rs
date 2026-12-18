@@ -14,7 +14,7 @@ use axum::{
     response::IntoResponse,
 };
 use graphql::graphql_parser::query as q;
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 
 use super::reply::read_reply_text;
 use crate::{
@@ -214,8 +214,8 @@ pub async fn status(
         )));
     }
 
-    // Validate the response is valid JSON before forwarding
-    serde_json::from_str::<serde_json::Value>(&response_body).map_err(|e| {
+    // Validate the response is valid JSON before forwarding, without building a copy of it
+    serde_json::from_str::<IgnoredAny>(&response_body).map_err(|e| {
         SubgraphServiceError::StatusQueryError(anyhow::anyhow!(
             "Graph node returned invalid JSON response: {}",
             e
@@ -793,6 +793,41 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         // Should return BAD_GATEWAY since graph-node returned invalid JSON
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert!(json["message"].as_str().unwrap().contains("invalid"));
+    }
+
+    #[tokio::test]
+    async fn test_truncated_json_response_from_graph_node_returns_bad_gateway() {
+        let mock_server = MockServer::start().await;
+
+        // Graph-node returns 200 with JSON that stops partway through
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"data": {"indexingStatuses": [{"subgraph": "Qm123"}"#),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let app = setup_test_router(&mock_server).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph}}"}).to_string(),
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
