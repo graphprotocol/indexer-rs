@@ -1570,9 +1570,9 @@ mod tests {
             .unwrap()
     }
 
-    /// A pool whose only connection completes the Postgres handshake and is then closed by the
-    /// server, so the connection opens fine but its first query fails.
-    fn pgpool_that_hangs_up_after_connecting() -> PgPool {
+    /// A pool whose only connection completes the Postgres handshake, then answers every query
+    /// with an error while staying open, as a database that refuses LISTEN would.
+    fn pgpool_that_refuses_queries() -> PgPool {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1581,10 +1581,27 @@ mod tests {
             socket.read_exact(&mut length).unwrap();
             let mut startup_message = vec![0; u32::from_be_bytes(length) as usize - 4];
             socket.read_exact(&mut startup_message).unwrap();
-            // AuthenticationOk, then ReadyForQuery. The socket closes when it goes out of scope.
+            // AuthenticationOk, then ReadyForQuery.
             socket
                 .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
                 .unwrap();
+
+            let error_fields = b"SERROR\0VERROR\0C42501\0Mpermission denied\0\0";
+            let mut error_then_ready = vec![b'E'];
+            error_then_ready.extend_from_slice(&(error_fields.len() as u32 + 4).to_be_bytes());
+            error_then_ready.extend_from_slice(error_fields);
+            error_then_ready.extend_from_slice(b"Z\0\0\0\x05I");
+            let mut header = [0; 5];
+            while socket.read_exact(&mut header).is_ok() {
+                let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+                let mut body = vec![0; length - 4];
+                if socket.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if header[0] == b'Q' && socket.write_all(&error_then_ready).is_err() {
+                    break;
+                }
+            }
         });
         PgPoolOptions::new()
             .max_connections(1)
@@ -2008,18 +2025,20 @@ mod tests {
     }
     #[tokio::test]
     async fn test_receipts_watcher_stops_the_manager_when_listen_fails() {
-        let pgpool = pgpool_that_hangs_up_after_connecting();
+        let pgpool = pgpool_that_refuses_queries();
         let pglistener = PgListener::connect_with(&pgpool).await.unwrap();
         let manager = DummyActor::spawn().await;
 
-        let watcher_result = tokio::spawn(
+        let watcher = tokio::spawn(
             new_receipts_watcher()
                 .actor_cell(manager.get_cell())
                 .pglistener(pglistener)
                 .escrow_accounts_rx(watch::channel(EscrowAccounts::default()).1)
                 .call(),
-        )
-        .await;
+        );
+        let watcher_result = tokio::time::timeout(Duration::from_secs(10), watcher)
+            .await
+            .expect("The receipts watcher should stop when it cannot subscribe to notifications");
 
         assert_eq!(
             manager.get_status(),
