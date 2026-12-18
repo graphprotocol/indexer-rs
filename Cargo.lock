@@ -4845,6 +4845,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "subtle",
  "test-assets",
  "test-log",
  "thegraph-core",

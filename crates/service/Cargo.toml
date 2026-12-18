@@ -25,6 +25,7 @@ tracing.workspace = true
 thiserror.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
+subtle.workspace = true
 axum.workspace = true
 bigdecimal.workspace = true
 sqlx.workspace = true
