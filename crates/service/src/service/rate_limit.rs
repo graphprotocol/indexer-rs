@@ -27,8 +27,8 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 
 type Limiter<Key> = RateLimiter<Key, DefaultKeyedStateStore<Key>, DefaultClock, NoOpMiddleware>;
 
-/// Builds the response to a request that a per-IP limit refused.
-pub(crate) type Refusal = fn(GovernorError) -> Response<Body>;
+/// Builds the response, with body type `B`, to a request that a per-IP limit refused.
+pub(crate) type Refusal<B> = fn(GovernorError) -> Response<B>;
 
 /// Allows 1 request per `replenish` per IP, after a burst of `burst`. Must be called inside a
 /// Tokio runtime, which runs the cleanup until the last copy of the layer is dropped.
@@ -37,62 +37,52 @@ pub(crate) fn per_ip_rate_limit<K>(
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-) -> GovernorLayer<K, NoOpMiddleware>
+) -> GovernorLayer<K, NoOpMiddleware, Body>
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
-    pruned_every(name, replenish, burst, key_extractor, None, PRUNE_INTERVAL).0
+    pruned_every(name, replenish, burst, key_extractor, PRUNE_INTERVAL).0
 }
 
 /// Like [`per_ip_rate_limit`], but answers a refused request with `refusal` instead of the
 /// default plain HTTP 429.
-pub(crate) fn per_ip_rate_limit_refusing_with<K>(
+pub(crate) fn per_ip_rate_limit_refusing_with<K, B>(
     name: &'static str,
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-    refusal: Refusal,
-) -> GovernorLayer<K, NoOpMiddleware>
+    refusal: Refusal<B>,
+) -> GovernorLayer<K, NoOpMiddleware, B>
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
+    B: 'static,
 {
-    pruned_every(
-        name,
-        replenish,
-        burst,
-        key_extractor,
-        Some(refusal),
-        PRUNE_INTERVAL,
-    )
-    .0
+    let (layer, _cleanup) = pruned_every(name, replenish, burst, key_extractor, PRUNE_INTERVAL);
+    layer.error_handler(refusal)
 }
 
-fn pruned_every<K>(
+fn pruned_every<K, B>(
     name: &'static str,
     replenish: Duration,
     burst: u32,
     key_extractor: K,
-    refusal: Option<Refusal>,
     every: Duration,
-) -> (GovernorLayer<K, NoOpMiddleware>, JoinHandle<()>)
+) -> (GovernorLayer<K, NoOpMiddleware, B>, JoinHandle<()>)
 where
     K: KeyExtractor,
     K::Key: Send + Sync + 'static,
 {
     let mut builder = GovernorConfigBuilder::default().key_extractor(key_extractor);
     builder.period(replenish).burst_size(burst);
-    if let Some(refusal) = refusal {
-        builder.error_handler(refusal);
-    }
     let config = Arc::new(
         builder
             .finish()
             .expect("per-IP rate limit needs a non-zero replenish period and burst"),
     );
     let cleanup = spawn_cleanup(Arc::downgrade(config.limiter()), every, name);
-    (GovernorLayer { config }, cleanup)
+    (GovernorLayer::new(config), cleanup)
 }
 
 /// Holds only a weak handle, so the task ends once every copy of the layer is gone.
@@ -142,7 +132,7 @@ mod tests {
         extract::ConnectInfo,
         http::{Request, StatusCode},
     };
-    use tower::{Service, ServiceBuilder, ServiceExt};
+    use tower::{Layer, Service, ServiceBuilder, ServiceExt};
     use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
     use super::*;
@@ -244,15 +234,15 @@ mod tests {
     #[tokio::test]
     async fn test_per_ip_rate_limit_forgets_idle_ips() {
         // Arrange
-        let (layer, _cleanup) = pruned_every(
+        let (layer, _cleanup) = pruned_every::<_, Body>(
             "test",
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
-            None,
             Duration::from_millis(50),
         );
-        let limiter = layer.config.limiter();
+        // The layer does not show its limiter, but each service it builds holds it.
+        let limiter = layer.layer(()).limiter;
         for last in 1..=3u8 {
             assert!(limiter.check_key(&IpAddr::from([10, 0, 0, last])).is_ok());
         }
@@ -278,12 +268,11 @@ mod tests {
     #[tokio::test]
     async fn test_per_ip_rate_limit_cleanup_ends_with_the_layer() {
         // Arrange
-        let (layer, cleanup) = pruned_every(
+        let (layer, cleanup) = pruned_every::<_, Body>(
             "test",
             Duration::from_millis(100),
             10,
             PeerIpKeyExtractor,
-            None,
             Duration::from_millis(50),
         );
 
