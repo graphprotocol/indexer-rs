@@ -1967,4 +1967,14 @@ mod tests {
             "The receipts watcher should not panic when it cannot subscribe to notifications"
         );
     }
+    #[tokio::test]
+    async fn test_denying_a_sender_without_a_database_does_not_panic_the_manager() {
+        let (_, state) = create_state(unreachable_pgpool()).await;
+        let supervisor = DummyActor::spawn().await;
+
+        // INDEXER has no aggregator endpoint, so the manager cannot start it and denies it.
+        state
+            .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
+            .await;
+    }
 }
