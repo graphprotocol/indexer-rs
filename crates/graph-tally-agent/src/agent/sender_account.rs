@@ -774,131 +774,19 @@ impl Actor for SenderAccount {
         let pgpool_clone = pgpool.clone();
         let accounts_clone = escrow_accounts.clone();
         watch_pipe(accounts_clone, move |escrow_account| {
-            let myself = myself_clone.clone();
-            let pgpool = pgpool_clone.clone();
             // Get balance or default value for sender
             // this balance already takes into account thawing
             let balance = escrow_account
                 .get_balance_for_sender(&sender_id)
                 .unwrap_or_default();
-            async move {
-                let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = sqlx::query(
-                    r#"
-                    SELECT collection_id, value_aggregate
-                    FROM tap_horizon_ravs
-                    WHERE payer = $1
-                    AND service_provider = $2
-                    AND data_service = $3
-                    AND last AND NOT final;
-                "#,
-                )
-                .bind(sender_id.encode_hex())
-                .bind(config.indexer_address.encode_hex())
-                .bind(config.subgraph_service_address.encode_hex())
-                .fetch_all(&pgpool)
-                .await
-                .expect("Should not fail to fetch from tap_horizon_ravs")
-                .into_iter()
-                .filter_map(|record| {
-                    let collection_id: String = record.try_get("collection_id").ok()?;
-                    let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
-                    let collection_id = CollectionId::from_str(&collection_id).ok()?;
-                    Some((AllocationId(collection_id), value_aggregate))
-                })
-                .collect();
-
-                // Get a list from the subgraph of which allocations were already redeemed but not marked as final.
-                // Use paymentsEscrowTransactions from the network subgraph to determine if the RAVs were redeemed.
-                use indexer_query::payments_escrow_transactions_redeem::{
-                    self, PaymentsEscrowTransactionsRedeemQuery,
-                };
-
-                let collection_ids: Vec<String> = last_non_final_ravs
-                    .iter()
-                    .map(|(allocation_id, _)| {
-                        // Network subgraph stores allocationId as 20-byte address.
-                        allocation_id.0.as_address().encode_hex()
-                    })
-                    .collect();
-
-                let redeemed_ravs_allocation_ids = if !collection_ids.is_empty() {
-                    const ALLOCATION_ID_BATCH_SIZE: usize = 200;
-                    let sample_ids = collection_ids.iter().take(3).cloned().collect::<Vec<_>>();
-                    tracing::trace!(
-                        sender = %sender_id,
-                        receiver = %config.indexer_address,
-                        allocation_ids_count = collection_ids.len(),
-                        allocation_ids_sample = ?sample_ids,
-                        "Querying paymentsEscrowTransactions for redeemed allocations"
-                    );
-                    let mut redeemed_ids: Vec<String> = Vec::new();
-                    for batch in collection_ids.chunks(ALLOCATION_ID_BATCH_SIZE) {
-                        match network_subgraph
-                            .query::<PaymentsEscrowTransactionsRedeemQuery, _>(
-                                payments_escrow_transactions_redeem::Variables {
-                                    payer: sender_id.encode_hex(),
-                                    receiver: config.indexer_address.encode_hex(),
-                                    allocation_ids: Some(batch.to_vec()),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(response) => redeemed_ids.extend(
-                                response
-                                    .payments_escrow_transactions
-                                    .into_iter()
-                                    .filter_map(|tx| tx.allocation_id)
-                                    .filter_map(|allocation_id| {
-                                        AllocationIdCore::from_str(&allocation_id)
-                                            .map(|id| id.as_ref().encode_hex())
-                                            .ok()
-                                    }),
-                            ),
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    sender = %sender_id,
-                                    "Failed to query paymentsEscrowTransactions, assuming none are finalized"
-                                );
-                            }
-                        }
-                    }
-                    redeemed_ids
-                } else {
-                    vec![]
-                };
-
-                // filter the ravs marked as last that were not redeemed yet
-                let non_redeemed_ravs = last_non_final_ravs
-                    .into_iter()
-                    .filter_map(|(allocation_id, value)| {
-                        let address = allocation_id.address(); // Use existing .address() method
-                        let value = value.to_bigint()?.to_u128()?;
-                        Some((address, value))
-                    })
-                    .filter(|(allocation, _value)| {
-                        let allocation_hex = allocation.encode_hex();
-                        // Subgraph IDs can be mixed case depending on hex formatting.
-                        !redeemed_ravs_allocation_ids
-                            .iter()
-                            .any(|id| id.eq_ignore_ascii_case(&allocation_hex))
-                    })
-                    .collect::<HashMap<_, _>>();
-
-                // Update the allocation_ids
-                myself
-                    .cast(SenderAccountMessage::UpdateBalanceAndLastRavs(
-                        balance,
-                        non_redeemed_ravs,
-                    ))
-                    .unwrap_or_else(|e| {
-                        tracing::error!(
-                            "Error while updating balance for sender {}: {:?}",
-                            sender_id,
-                            e
-                        );
-                    });
-            }
+            update_balance_and_last_ravs(
+                myself_clone.clone(),
+                pgpool_clone.clone(),
+                config,
+                network_subgraph,
+                sender_id,
+                balance,
+            )
         });
 
         let denied: bool = sqlx::query_scalar(
@@ -1590,6 +1478,134 @@ impl SenderAccount {
         .with_context(|| format!("failed to add sender {sender} to the horizon denylist"))?;
         Ok(())
     }
+}
+
+/// Sends the sender's escrow balance, and its last RAVs that are not redeemed yet, to its
+/// [SenderAccount].
+async fn update_balance_and_last_ravs(
+    myself: ActorRef<SenderAccountMessage>,
+    pgpool: PgPool,
+    config: &'static SenderAccountConfig,
+    network_subgraph: &'static SubgraphClient,
+    sender_id: Address,
+    balance: U256,
+) {
+    let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = sqlx::query(
+        r#"
+        SELECT collection_id, value_aggregate
+        FROM tap_horizon_ravs
+        WHERE payer = $1
+        AND service_provider = $2
+        AND data_service = $3
+        AND last AND NOT final;
+    "#,
+    )
+    .bind(sender_id.encode_hex())
+    .bind(config.indexer_address.encode_hex())
+    .bind(config.subgraph_service_address.encode_hex())
+    .fetch_all(&pgpool)
+    .await
+    .expect("Should not fail to fetch from tap_horizon_ravs")
+    .into_iter()
+    .filter_map(|record| {
+        let collection_id: String = record.try_get("collection_id").ok()?;
+        let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
+        let collection_id = CollectionId::from_str(&collection_id).ok()?;
+        Some((AllocationId(collection_id), value_aggregate))
+    })
+    .collect();
+
+    // Get a list from the subgraph of which allocations were already redeemed but not marked as final.
+    // Use paymentsEscrowTransactions from the network subgraph to determine if the RAVs were redeemed.
+    use indexer_query::payments_escrow_transactions_redeem::{
+        self, PaymentsEscrowTransactionsRedeemQuery,
+    };
+
+    let collection_ids: Vec<String> = last_non_final_ravs
+        .iter()
+        .map(|(allocation_id, _)| {
+            // Network subgraph stores allocationId as 20-byte address.
+            allocation_id.0.as_address().encode_hex()
+        })
+        .collect();
+
+    let redeemed_ravs_allocation_ids = if !collection_ids.is_empty() {
+        const ALLOCATION_ID_BATCH_SIZE: usize = 200;
+        let sample_ids = collection_ids.iter().take(3).cloned().collect::<Vec<_>>();
+        tracing::trace!(
+            sender = %sender_id,
+            receiver = %config.indexer_address,
+            allocation_ids_count = collection_ids.len(),
+            allocation_ids_sample = ?sample_ids,
+            "Querying paymentsEscrowTransactions for redeemed allocations"
+        );
+        let mut redeemed_ids: Vec<String> = Vec::new();
+        for batch in collection_ids.chunks(ALLOCATION_ID_BATCH_SIZE) {
+            match network_subgraph
+                .query::<PaymentsEscrowTransactionsRedeemQuery, _>(
+                    payments_escrow_transactions_redeem::Variables {
+                        payer: sender_id.encode_hex(),
+                        receiver: config.indexer_address.encode_hex(),
+                        allocation_ids: Some(batch.to_vec()),
+                    },
+                )
+                .await
+            {
+                Ok(response) => redeemed_ids.extend(
+                    response
+                        .payments_escrow_transactions
+                        .into_iter()
+                        .filter_map(|tx| tx.allocation_id)
+                        .filter_map(|allocation_id| {
+                            AllocationIdCore::from_str(&allocation_id)
+                                .map(|id| id.as_ref().encode_hex())
+                                .ok()
+                        }),
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        sender = %sender_id,
+                        "Failed to query paymentsEscrowTransactions, assuming none are finalized"
+                    );
+                }
+            }
+        }
+        redeemed_ids
+    } else {
+        vec![]
+    };
+
+    // filter the ravs marked as last that were not redeemed yet
+    let non_redeemed_ravs = last_non_final_ravs
+        .into_iter()
+        .filter_map(|(allocation_id, value)| {
+            let address = allocation_id.address(); // Use existing .address() method
+            let value = value.to_bigint()?.to_u128()?;
+            Some((address, value))
+        })
+        .filter(|(allocation, _value)| {
+            let allocation_hex = allocation.encode_hex();
+            // Subgraph IDs can be mixed case depending on hex formatting.
+            !redeemed_ravs_allocation_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&allocation_hex))
+        })
+        .collect::<HashMap<_, _>>();
+
+    // Update the allocation_ids
+    myself
+        .cast(SenderAccountMessage::UpdateBalanceAndLastRavs(
+            balance,
+            non_redeemed_ravs,
+        ))
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                "Error while updating balance for sender {}: {:?}",
+                sender_id,
+                e
+            );
+        });
 }
 
 /// Force initialization of all LazyLock metrics in this module.
