@@ -36,7 +36,7 @@ axum = { version = "0.8.6", default-features = false, features = [
 ] }
 base64 = "0.22.1"
 bigdecimal = "0.4.3"
-bip39 = "2.0.0"
+bip39 = "3.0.0"
 bon = "3.3"
 build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
