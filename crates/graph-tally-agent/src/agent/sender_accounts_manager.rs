@@ -2182,4 +2182,47 @@ mod tests {
             runtime.metrics().num_alive_tasks() - tasks_before
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_sender_restarts_at_once_while_only_failed_starts_wait() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.extend([SENDER.1, SENDER_2.1]);
+        // SENDER_2's SenderAccount failed to start, so it waits for a restart round.
+        state.senders_awaiting_restart.insert(SENDER_2.1);
+        let (manager, _received) = spawn_manager_stand_in().await;
+        let start = tokio::time::Instant::now();
+
+        report_failed_sender_account(manager, &mut state, &prefix, SENDER.1)
+            .await
+            .unwrap();
+
+        // Each lookup on this pool waits out its 500ms acquire timeout.
+        assert!(
+            start.elapsed() >= Duration::from_millis(500),
+            "A failed sender should restart at once when the round waits only for failed starts"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_sender_waits_for_the_round_after_a_failed_lookup() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.sender_ids_v2.extend([SENDER.1, SENDER_2.1]);
+        let (manager, _received) = spawn_manager_stand_in().await;
+        report_failed_sender_account(manager.clone(), &mut state, &prefix, SENDER_2.1)
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+
+        report_failed_sender_account(manager, &mut state, &prefix, SENDER.1)
+            .await
+            .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "A failed sender should wait for the round instead of loading pending allocations again"
+        );
+        assert_eq!(
+            state.senders_awaiting_restart,
+            HashSet::from([SENDER.1, SENDER_2.1])
+        );
+    }
 }
