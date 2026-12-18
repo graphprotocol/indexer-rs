@@ -1490,7 +1490,7 @@ async fn update_balance_and_last_ravs(
     sender_id: Address,
     balance: U256,
 ) {
-    let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = sqlx::query(
+    let rav_rows = match sqlx::query(
         r#"
         SELECT collection_id, value_aggregate
         FROM tap_horizon_ravs
@@ -1505,15 +1505,26 @@ async fn update_balance_and_last_ravs(
     .bind(config.subgraph_service_address.encode_hex())
     .fetch_all(&pgpool)
     .await
-    .expect("Should not fail to fetch from tap_horizon_ravs")
-    .into_iter()
-    .filter_map(|record| {
-        let collection_id: String = record.try_get("collection_id").ok()?;
-        let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
-        let collection_id = CollectionId::from_str(&collection_id).ok()?;
-        Some((AllocationId(collection_id), value_aggregate))
-    })
-    .collect();
+    {
+        Ok(rav_rows) => rav_rows,
+        Err(error) => {
+            tracing::error!(
+                sender = %sender_id,
+                %error,
+                "Could not load the sender's last RAVs, skipping this balance update"
+            );
+            return;
+        }
+    };
+    let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = rav_rows
+        .into_iter()
+        .filter_map(|record| {
+            let collection_id: String = record.try_get("collection_id").ok()?;
+            let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
+            let collection_id = CollectionId::from_str(&collection_id).ok()?;
+            Some((AllocationId(collection_id), value_aggregate))
+        })
+        .collect();
 
     // Get a list from the subgraph of which allocations were already redeemed but not marked as final.
     // Use paymentsEscrowTransactions from the network subgraph to determine if the RAVs were redeemed.
