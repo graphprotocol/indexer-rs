@@ -361,7 +361,20 @@ pub struct State {
     indexer_allocations: Receiver<HashSet<AllocationId>>,
 
     /// Handle for the periodic reconciliation task
-    reconciliation_handle: Option<JoinHandle<()>>,
+    reconciliation_handle: Option<AbortOnDrop>,
+
+    /// The tasks that pass allocation and escrow updates to this [SenderAccount]
+    watcher_tasks: Vec<AbortOnDrop>,
+}
+
+/// Stops a spawned task when dropped, so the tasks a [SenderAccount] starts end with it, including
+/// when it fails to start.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Configuration derived from config.toml
@@ -758,28 +771,29 @@ impl Actor for SenderAccount {
 
         // Pass-through normalized allocation IDs for this sender type
         let myself_clone = myself.clone();
-        watch_pipe(indexer_allocations, move |allocation_ids| {
-            let count = allocation_ids.len();
-            tracing::info!(
-                sender = %sender_id,
-                count,
-                "indexer_allocations update: received normalized allocations"
-            );
-            let myself = myself_clone.clone();
-            let allocation_ids = allocation_ids.clone();
-            async move {
-                myself
-                    .cast(SenderAccountMessage::UpdateAllocationIds(allocation_ids))
-                    .unwrap_or_else(|e| {
-                        tracing::error!(error=?e, "Error while updating allocation_ids");
-                    });
-            }
-        });
+        let allocations_task =
+            AbortOnDrop(watch_pipe(indexer_allocations, move |allocation_ids| {
+                let count = allocation_ids.len();
+                tracing::info!(
+                    sender = %sender_id,
+                    count,
+                    "indexer_allocations update: received normalized allocations"
+                );
+                let myself = myself_clone.clone();
+                let allocation_ids = allocation_ids.clone();
+                async move {
+                    myself
+                        .cast(SenderAccountMessage::UpdateAllocationIds(allocation_ids))
+                        .unwrap_or_else(|e| {
+                            tracing::error!(error=?e, "Error while updating allocation_ids");
+                        });
+                }
+            }));
 
         let myself_clone = myself.clone();
         let pgpool_clone = pgpool.clone();
         let accounts_clone = escrow_accounts.clone();
-        watch_pipe(accounts_clone, move |escrow_account| {
+        let escrow_task = AbortOnDrop(watch_pipe(accounts_clone, move |escrow_account| {
             // Get balance or default value for sender
             // this balance already takes into account thawing
             let balance = escrow_account
@@ -793,7 +807,7 @@ impl Actor for SenderAccount {
                 sender_id,
                 balance,
             )
-        });
+        }));
 
         let denied: bool = sqlx::query_scalar(
             r#"
@@ -844,7 +858,7 @@ impl Actor for SenderAccount {
         let reconciliation_interval = config.allocation_reconciliation_interval;
         let myself_reconcile = myself.clone();
         let sender_for_log = sender_id;
-        let reconciliation_handle = tokio::spawn(async move {
+        let reconciliation_handle = AbortOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(reconciliation_interval);
             // Skip the first tick (which fires immediately)
             interval.tick().await;
@@ -863,7 +877,7 @@ impl Actor for SenderAccount {
                     break;
                 }
             }
-        });
+        }));
 
         let state = State {
             prefix,
@@ -888,6 +902,7 @@ impl Actor for SenderAccount {
             config,
             indexer_allocations: indexer_allocations_for_state,
             reconciliation_handle: Some(reconciliation_handle),
+            watcher_tasks: vec![allocations_task, escrow_task],
         };
 
         stream::iter(allocation_ids)
@@ -1421,10 +1436,9 @@ impl Actor for SenderAccount {
         _myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        // Abort the reconciliation task on stop
-        if let Some(handle) = state.reconciliation_handle.take() {
-            handle.abort();
-        }
+        // Abort the reconciliation and watcher tasks on stop
+        drop(state.reconciliation_handle.take());
+        state.watcher_tasks.clear();
 
         let sender_label = state.sender.to_string();
 
@@ -3335,6 +3349,7 @@ pub mod tests {
             config,
             indexer_allocations: watch::channel(HashSet::new()).1,
             reconciliation_handle: None,
+            watcher_tasks: Vec::new(),
         }
     }
 
