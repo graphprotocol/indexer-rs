@@ -197,7 +197,7 @@ impl ServiceRouter {
                     post(static_subgraph_request_handler)
                         .route_layer(auth_layer)
                         .route_layer(static_subgraph_rate_limiter)
-                        .with_state(network_subgraph),
+                        .with_state((*network_subgraph, max_response_body_size)),
                 )
             }
             (_, true, _) => {
@@ -374,6 +374,7 @@ impl ServiceRouter {
             db: self.database.clone(),
             http_client: self.http_client.clone(),
             graph_node_status_url: self.graph_node.status_url.clone(),
+            max_response_body_size,
         };
 
         let mut misc_routes = Router::new()

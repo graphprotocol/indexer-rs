@@ -16,6 +16,7 @@ use axum::{
 use graphql::graphql_parser::query as q;
 use serde::Deserialize;
 
+use super::reply::read_reply_text;
 use crate::{
     constants::STATUS_QUERY_MAX_SELECTION_DEPTH, error::SubgraphServiceError,
     service::GraphNodeState,
@@ -197,18 +198,16 @@ pub async fn status(
     // Check for HTTP errors
     let status = response.status();
     if !status.is_success() {
-        let text = response
-            .text()
+        let text = read_reply_text(response, state.max_response_body_size)
             .await
-            .unwrap_or_else(|_| "Failed to read error response".to_string());
+            .unwrap_or_else(|error| format!("Failed to read error response: {error}"));
         return Err(SubgraphServiceError::StatusQueryError(anyhow::anyhow!(
             "Graph node returned {status}: {text}"
         )));
     }
 
     // Return the response body after validating it's valid JSON
-    let response_body = response
-        .text()
+    let response_body = read_reply_text(response, state.max_response_body_size)
         .await
         .map_err(|e| SubgraphServiceError::StatusQueryError(e.into()))?;
 

@@ -5,21 +5,23 @@ use axum::{body::Bytes, extract::State, response::IntoResponse};
 use indexer_monitor::{SubgraphClient, SubgraphQueryError};
 use reqwest::StatusCode;
 
+use super::reply::{read_reply_text, ReplyError};
 use crate::error::StatusCodeExt;
 
 pub async fn static_subgraph_request_handler(
-    State(subgraph_client): State<&'static SubgraphClient>,
+    State((subgraph_client, max_response_body_size)): State<(&'static SubgraphClient, usize)>,
     body: Bytes,
 ) -> Result<impl IntoResponse, StaticSubgraphError> {
     let response = subgraph_client.query_raw(body).await?;
-
-    Ok((
-        response.status(),
-        response.headers().to_owned(),
-        response.text().await.inspect_err(|e| {
+    let status = response.status();
+    let headers = response.headers().to_owned();
+    let body = read_reply_text(response, max_response_body_size)
+        .await
+        .inspect_err(|e| {
             tracing::warn!(error = %e, "Failed to read response body");
-        })?,
-    ))
+        })?;
+
+    Ok((status, headers, body))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -28,7 +30,7 @@ pub enum StaticSubgraphError {
     SubgraphQuery(#[from] SubgraphQueryError),
 
     #[error("Failed to parse subgraph response")]
-    ResponseParse(#[from] reqwest::Error),
+    ResponseParse(#[from] ReplyError),
 }
 
 impl StatusCodeExt for StaticSubgraphError {
@@ -65,7 +67,7 @@ mod tests {
         subgraph
     }
 
-    async fn network_route(subgraph: &MockServer, _max_response_body_size: usize) -> Router {
+    async fn network_route(subgraph: &MockServer, max_response_body_size: usize) -> Router {
         let client: &'static SubgraphClient = Box::leak(Box::new(
             SubgraphClient::new(
                 reqwest::Client::new(),
@@ -76,7 +78,7 @@ mod tests {
         ));
         Router::new().route(
             "/network",
-            post(static_subgraph_request_handler).with_state(client),
+            post(static_subgraph_request_handler).with_state((client, max_response_body_size)),
         )
     }
 

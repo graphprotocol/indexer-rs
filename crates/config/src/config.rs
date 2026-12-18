@@ -715,8 +715,8 @@ pub struct ServiceConfig {
     /// Default: 32KB (32_768 bytes)
     #[serde(default = "default_max_status_request_body_size")]
     pub max_status_request_body_size: usize,
-    /// Largest graph-node reply to a paid query, in bytes; a larger reply is refused.
-    /// Default: 50MB (52_428_800 bytes), the size above which the gateway discards a reply.
+    /// Largest reply from graph-node or the network subgraph that the service reads, in bytes; a
+    /// larger reply is refused. Default: 50MB (52_428_800 bytes), the gateway's limit on a reply.
     #[serde(default = "default_max_response_body_size")]
     pub max_response_body_size: usize,
 }

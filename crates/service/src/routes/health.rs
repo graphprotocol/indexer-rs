@@ -12,6 +12,7 @@ use reqwest::StatusCode;
 use serde_json::json;
 use thiserror::Error;
 
+use super::reply::read_reply;
 use crate::service::GraphNodeState;
 
 #[derive(Debug, Error)]
@@ -58,10 +59,14 @@ pub async fn health(
         .await
         .map_err(|_| CheckHealthError::RequestFailed)?;
 
-    let graphql_response: graphql_client::Response<health_query::ResponseData> = response
-        .json()
+    let body = read_reply(response, graph_node.max_response_body_size)
         .await
-        .map_err(|_| CheckHealthError::BadResponse)?;
+        .map_err(|error| {
+            tracing::warn!(%error, "Failed to read graph-node's reply to a health query");
+            CheckHealthError::BadResponse
+        })?;
+    let graphql_response: graphql_client::Response<health_query::ResponseData> =
+        serde_json::from_slice(&body).map_err(|_| CheckHealthError::BadResponse)?;
 
     let data = match (graphql_response.data, graphql_response.errors) {
         (Some(data), None) => data,

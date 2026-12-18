@@ -7,11 +7,14 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use reqwest::Url;
 use serde_json::json;
 
+use super::reply::read_reply;
+
 #[derive(Clone)]
 pub struct HealthzState {
     pub db: sqlx::PgPool,
     pub http_client: reqwest::Client,
     pub graph_node_status_url: Url,
+    pub max_response_body_size: usize,
 }
 
 pub async fn healthz(State(state): State<HealthzState>) -> impl IntoResponse {
@@ -67,7 +70,14 @@ pub async fn healthz(State(state): State<HealthzState>) -> impl IntoResponse {
                     }),
                 );
             } else {
-                match response.json::<serde_json::Value>().await {
+                let body = read_reply(response, state.max_response_body_size)
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|body| {
+                        serde_json::from_slice::<serde_json::Value>(&body)
+                            .map_err(|err| err.to_string())
+                    });
+                match body {
                     Ok(body) => {
                         if body.get("errors").is_some() {
                             ok = false;
@@ -83,7 +93,7 @@ pub async fn healthz(State(state): State<HealthzState>) -> impl IntoResponse {
                         ok = false;
                         checks.insert(
                             "graph_node".into(),
-                            json!({ "status": "unhealthy", "error": err.to_string() }),
+                            json!({ "status": "unhealthy", "error": err }),
                         );
                     }
                 }
@@ -132,7 +142,7 @@ mod tests {
     use super::{healthz, HealthzState};
 
     /// The database check fails fast against a port nothing listens on; only graph-node's is read.
-    async fn graph_node_check(_max_response_body_size: usize) -> Value {
+    async fn graph_node_check(max_response_body_size: usize) -> Value {
         let graph_node = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/status"))
@@ -148,6 +158,7 @@ mod tests {
                 .unwrap(),
             http_client: reqwest::Client::new(),
             graph_node_status_url: format!("{}/status", graph_node.uri()).parse().unwrap(),
+            max_response_body_size,
         };
         let app = Router::new().route("/healthz", get(healthz).with_state(state));
 
