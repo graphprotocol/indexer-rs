@@ -7,6 +7,13 @@ edition = "2021"
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 tracing.workspace = true
 anyhow.workspace = true
+sqlx.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "test-util",
+    "net",
+    "io-util",
+] }

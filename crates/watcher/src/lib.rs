@@ -6,6 +6,8 @@
 //! usually carry like initializing things without initializing
 //! its values
 
+pub mod notifications;
+
 use std::{future::Future, time::Duration};
 
 use tokio::{

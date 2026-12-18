@@ -8,6 +8,7 @@ use std::{
 };
 
 use graph_tally_core::receipt::checks::{Check, CheckError, CheckResult};
+use indexer_watcher::notifications::{recv_notification, RECONNECT_DELAY};
 use sqlx::{postgres::PgListener, PgPool, Row};
 use thegraph_core::alloy::primitives::Address;
 
@@ -108,7 +109,7 @@ impl DenyListCheck {
                     break;
                 }
 
-                pg_notification = pglistener.recv() => {
+                pg_notification = recv_notification(&mut pglistener, RECONNECT_DELAY) => {
                     let pg_notification = pg_notification.expect(
                     "should be able to receive Postgres Notify events on the channel \
                     'tap_horizon_deny_notification'",
