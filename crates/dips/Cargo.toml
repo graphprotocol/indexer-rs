@@ -47,7 +47,8 @@ prometheus = { workspace = true, optional = true }
 # IPFS client dependencies
 derivative = "2.2.0"
 futures.workspace = true
-ipfs-api-backend-hyper = { version = "0.6.0", features = ["with-send-sync", "with-hyper-tls"] }
+reqwest = { workspace = true, features = ["query", "rustls"] }
+webpki-root-certs.workspace = true
 
 bytes = { version = "1.10.0", optional = true }
 prost = { workspace = true, optional = true }
