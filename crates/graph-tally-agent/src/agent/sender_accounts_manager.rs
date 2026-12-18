@@ -1189,7 +1189,7 @@ mod tests {
             actors::{DummyActor, MockSenderAccount, MockSenderAllocation, TestableActor},
             create_rav_v2, create_received_receipt_v2, create_sender_accounts_manager,
             generate_random_prefix, get_grpc_url, get_sender_account_config, store_rav_v2,
-            store_receipt, ALLOCATION_ID_0, ALLOCATION_ID_1, INDEXER, SENDER_2,
+            store_receipt, unreachable_pgpool, ALLOCATION_ID_0, ALLOCATION_ID_1, INDEXER, SENDER_2,
             TAP_EIP712_DOMAIN_SEPARATOR_V2,
         },
     };
@@ -1574,19 +1574,6 @@ mod tests {
             "Expected empty result when signer is not in escrow accounts"
         );
     }
-    /// A pool pointed at a local port with no database behind it, so every query fails.
-    fn unreachable_pgpool() -> PgPool {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(500))
-            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
-            .unwrap()
-    }
-
     /// A pool whose only connection completes the Postgres handshake, then answers every query
     /// with an error while staying open, as a database that refuses LISTEN would.
     fn pgpool_that_refuses_queries() -> PgPool {
