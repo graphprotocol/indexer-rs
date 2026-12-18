@@ -4,7 +4,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
-    future::Future,
     str::FromStr,
     sync::LazyLock,
     time::Duration,
@@ -33,7 +32,10 @@ use tokio::sync::watch::Receiver;
 use super::sender_account::{
     SenderAccount, SenderAccountArgs, SenderAccountConfig, SenderAccountMessage,
 };
-use crate::agent::sender_allocation::SenderAllocationMessage;
+use crate::{
+    agent::sender_allocation::SenderAllocationMessage,
+    backoff::{retry_with_backoff, STARTUP_ATTEMPTS, STARTUP_FIRST_RETRY_DELAY},
+};
 
 pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
     register_counter_vec!(
@@ -45,10 +47,6 @@ pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Startup tries each database step this many times before it gives up, waiting 1s, 2s, 4s and 8s.
-const STARTUP_ATTEMPTS: u32 = 5;
-const STARTUP_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// A failed sender restart is tried again after 1s, with the wait doubling up to 60s.
 const SENDER_RESTART_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -860,46 +858,6 @@ fn sender_restart_retry_delay(failed_rounds: u32) -> Duration {
         .min(SENDER_RESTART_MAX_RETRY_DELAY)
 }
 
-/// Runs `step` until it succeeds, up to `attempts` times, doubling the wait between tries.
-async fn retry_with_backoff<T, F, Fut>(
-    step_name: &str,
-    attempts: u32,
-    first_delay: Duration,
-    mut step: F,
-) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = anyhow::Result<T>>,
-{
-    let mut attempt = 1;
-    let mut delay = first_delay;
-    loop {
-        let error = match step().await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        if attempt >= attempts {
-            tracing::error!(
-                step = step_name,
-                attempt,
-                error = format!("{error:#}"),
-                "Startup step failed, giving up"
-            );
-            return Err(error.context(format!("failed to {step_name} after {attempt} attempts")));
-        }
-        tracing::warn!(
-            step = step_name,
-            attempt,
-            retry_in = ?delay,
-            error = format!("{error:#}"),
-            "Startup step failed, retrying"
-        );
-        tokio::time::sleep(delay).await;
-        delay *= 2;
-        attempt += 1;
-    }
-}
-
 /// Continuously listens for new receipt notifications from Postgres and forwards them to the
 /// corresponding SenderAccount.
 #[bon::builder]
@@ -1159,9 +1117,8 @@ mod tests {
     };
 
     use super::{
-        new_receipts_watcher, retry_with_backoff, sender_restart_retry_delay,
-        NewReceiptNotification, SenderAccountsManager, SenderAccountsManagerArgs,
-        SenderAccountsManagerMessage, State,
+        new_receipts_watcher, sender_restart_retry_delay, NewReceiptNotification,
+        SenderAccountsManager, SenderAccountsManagerArgs, SenderAccountsManagerMessage, State,
     };
     use crate::{
         agent::{
@@ -1983,46 +1940,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_retry_with_backoff_doubles_the_wait_then_gives_up() {
-        let start = tokio::time::Instant::now();
-        let mut attempt_times = Vec::new();
-
-        let result: anyhow::Result<()> =
-            retry_with_backoff("run a failing step", 5, Duration::from_secs(1), || {
-                attempt_times.push(start.elapsed());
-                async { Err(anyhow::anyhow!("step failed")) }
-            })
-            .await;
-
-        let error = format!("{:#}", result.unwrap_err());
-        assert_eq!(
-            error,
-            "failed to run a failing step after 5 attempts: step failed"
-        );
-        let waits_in_secs: Vec<u64> = attempt_times.iter().map(|time| time.as_secs()).collect();
-        assert_eq!(waits_in_secs, vec![0, 1, 3, 7, 15]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_retry_with_backoff_returns_the_first_success() {
-        let mut attempts = 0;
-
-        let result = retry_with_backoff("run a flaky step", 5, Duration::from_secs(1), || {
-            attempts += 1;
-            let attempt = attempts;
-            async move {
-                if attempt < 3 {
-                    Err(anyhow::anyhow!("step failed"))
-                } else {
-                    Ok(attempt)
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(result.unwrap(), 3);
-    }
     #[tokio::test]
     async fn test_receipts_watcher_stops_the_manager_when_listen_fails() {
         let pgpool = pgpool_that_refuses_queries();
