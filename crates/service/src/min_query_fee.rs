@@ -395,7 +395,7 @@ async fn keep_up_to_date(
             Offer::Used => share(&database, &Message::Price(price)).await,
             Offer::Older => tracing::debug!(
                 round = price.round,
-                "Kept the price of GRT from a later round another replica read"
+                "Kept the price of GRT from a later round than this read"
             ),
             Offer::TooLarge => {
                 tracing::error!(
@@ -487,9 +487,10 @@ async fn share(database: &PgPool, message: &Message) {
 }
 
 /// What became of a price of GRT offered to a replica.
+#[derive(Debug, PartialEq)]
 enum Offer {
     Used,
-    /// The replica uses a price from a later round, or the read is too old to use.
+    /// The replica keeps a price from a later round, or the read is too old to use.
     Older,
     /// The price makes the minimum too large to hold in GRT wei.
     TooLarge,
@@ -506,11 +507,15 @@ fn offer(sender: &watch::Sender<Minimum>, usd: &BigDecimal, price: Price, read_b
     };
     let usd_per_grt = price.usd_per_grt.clone();
     let mut changed = false;
-    let used = sender.send_if_modified(|current| {
+    let mut used = false;
+    sender.send_if_modified(|current| {
         if !current.takes(&price, now) {
+            // A good read of an earlier round still shows the price can be read.
+            *current = std::mem::take(current).read_at(now, until);
             return false;
         }
         changed = current.current != Some(minimum);
+        used = true;
         *current = std::mem::take(current).priced_at(price, minimum, now, until);
         true
     });
@@ -1000,6 +1005,32 @@ mod tests {
             minimum.lowest_accepted(past_own_reads),
             1_000_000_000 - 1_000
         );
+    }
+
+    #[test]
+    fn a_good_read_of_an_earlier_round_keeps_the_minimum_applying() {
+        let now = Instant::now();
+        let wall_now = SystemTime::now();
+        let in_use = Minimum::default().priced_at(
+            price(2, "0.01", wall_now - Duration::from_secs(100)),
+            1_000_000_000,
+            now,
+            now + Duration::from_secs(30),
+        );
+        let (sender, _receiver) = watch::channel(in_use);
+
+        // An RPC backend that lags behind serves the round before.
+        let offered = offer(
+            &sender,
+            &usd("0.00001"),
+            price(1, "0.02", wall_now),
+            "this replica",
+        );
+
+        assert_eq!(offered, Offer::Older);
+        let minimum = sender.borrow();
+        assert_eq!(minimum.price.as_ref().unwrap().round, 2);
+        assert!(minimum.applies_until.unwrap() > now + Duration::from_secs(120));
     }
 
     #[test]
