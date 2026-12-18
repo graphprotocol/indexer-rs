@@ -35,7 +35,8 @@
 //! # Timeout, Retry, and Size Limits
 //!
 //! IPFS fetches get 2 attempts of 15 seconds each with a 2-second pause
-//! between them; a fetch that succeeds at all almost always does so well
+//! between them, except a file over the size cap, which fails at once;
+//! a fetch that succeeds at all almost always does so well
 //! inside 15 seconds. Both attempts and the pause fit inside
 //! `IPFS_PHASE_BUDGET`: 40 seconds for the manifest and its linked files
 //! together, so validation answers inside the 60-second gRPC stream
@@ -201,6 +202,10 @@ impl IpfsClient {
 
             match op().await {
                 Ok(value) => return Ok(value),
+                Err(e) if cannot_change(&e) => {
+                    tracing::warn!(file = %file, error = %e, "IPFS fetch failed for good, not retrying");
+                    return Err(e);
+                }
                 Err(e) => {
                     tracing::warn!(
                         file = %file,
@@ -219,6 +224,12 @@ impl IpfsClient {
             DipsError::SubgraphManifestUnavailable(format!("{file}: all attempts failed"))
         }))
     }
+}
+
+/// IPFS content never changes, so a file over the size cap is over it on every attempt.
+/// A parse failure is still retried: a stream cut short can end without an error.
+fn cannot_change(error: &DipsError) -> bool {
+    matches!(error, DipsError::ManifestTooLarge { .. })
 }
 
 impl IpfsClient {
@@ -806,5 +817,60 @@ templates:
         // And recovers when the counter falls back.
         inflight.store(0, Ordering::Relaxed);
         assert_eq!(client.max_attempts(), IPFS_MAX_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_retries_does_not_retry_a_file_over_the_size_cap() {
+        // Arrange: IPFS content never changes, so a file over the cap is over it every time.
+        let client =
+            IpfsClient::new("http://localhost:5001", Arc::new(AtomicUsize::new(0))).unwrap();
+        let attempts = &AtomicUsize::new(0);
+
+        // Act
+        let result: Result<(), _> = client
+            .with_retries("QmBig", || async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(crate::DipsError::ManifestTooLarge {
+                    file: "QmBig".to_string(),
+                    limit_bytes: crate::ipfs::IPFS_MAX_MANIFEST_BYTES,
+                })
+            })
+            .await;
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_retries_retries_a_failure_that_may_pass_later() {
+        // Arrange: a stream cut short can end without an error, so the manifest that
+        // failed to parse may parse in full on the next attempt.
+        let client =
+            IpfsClient::new("http://localhost:5001", Arc::new(AtomicUsize::new(0))).unwrap();
+        let may_pass: [fn() -> crate::DipsError; 2] = [
+            || crate::DipsError::SubgraphManifestUnavailable("QmFile: timeout".to_string()),
+            || crate::DipsError::InvalidSubgraphManifest("QmFile: cut short".to_string()),
+        ];
+
+        for make_error in may_pass {
+            let attempts = &AtomicUsize::new(0);
+
+            // Act
+            let result: Result<(), _> = client
+                .with_retries("QmFile", || async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(make_error())
+                })
+                .await;
+
+            // Assert
+            assert!(result.is_err());
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                IPFS_MAX_ATTEMPTS as usize,
+                "{result:?}"
+            );
+        }
     }
 }
