@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    future::Future,
     str::FromStr,
     sync::LazyLock,
     time::Duration,
@@ -44,6 +45,10 @@ pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Startup tries each database step this many times before it gives up, waiting 1s, 2s, 4s and 8s.
+const STARTUP_ATTEMPTS: u32 = 5;
+const STARTUP_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Notification received by pgnotify for V2 (Horizon) receipts
 ///
@@ -244,7 +249,14 @@ impl Actor for SenderAccountsManager {
         // normalize per SenderAccount.
         tracing::info!("Using raw indexer_allocations watcher; normalization happens per sender");
         // We only listen to Horizon notifications.
-        let pglistener_v2 = PgListener::connect_with(&pgpool.clone()).await.unwrap();
+        let pool = &pgpool;
+        let pglistener_v2 = retry_with_backoff(
+            "connect the Postgres receipt listener",
+            STARTUP_ATTEMPTS,
+            STARTUP_FIRST_RETRY_DELAY,
+            || async move { Ok(PgListener::connect_with(pool).await?) },
+        )
+        .await?;
 
         let myself_clone = myself.clone();
         let _escrow_accounts_v2 = escrow_accounts_v2.clone();
@@ -273,12 +285,22 @@ impl Actor for SenderAccountsManager {
             sender_aggregator_endpoints,
             prefix: prefix.clone(),
         };
-        let sender_allocation_v2 = select! {
-            sender_allocation = state.get_pending_sender_allocation_id_v2() => sender_allocation,
-            _ = tokio::time::sleep(state.config.tap_sender_timeout) => {
-                panic!("Timeout while getting pending sender allocation ids");
-            }
-        };
+        let lookup_timeout = state.config.tap_sender_timeout;
+        let state_ref = &state;
+        let sender_allocation_v2 = retry_with_backoff(
+            "load pending sender allocations",
+            STARTUP_ATTEMPTS,
+            STARTUP_FIRST_RETRY_DELAY,
+            || async move {
+                tokio::time::timeout(
+                    lookup_timeout,
+                    state_ref.get_pending_sender_allocation_id_v2(),
+                )
+                .await
+                .with_context(|| format!("timed out after {lookup_timeout:?}"))?
+            },
+        )
+        .await?;
 
         state.sender_ids_v2.extend(sender_allocation_v2.keys());
         stream::iter(sender_allocation_v2)
@@ -395,7 +417,19 @@ impl Actor for SenderAccountsManager {
                 };
 
                 let mut sender_allocation = select! {
-                    sender_allocation = state.get_pending_sender_allocation_id_v2() => sender_allocation,
+                    sender_allocation = state.get_pending_sender_allocation_id_v2() => match sender_allocation {
+                        Ok(sender_allocation) => sender_allocation,
+                        Err(error) => {
+                            tracing::error!(
+                                %sender_id,
+                                error = format!("{error:#}"),
+                                "Could not load pending allocations to restart SenderAccount, stopping the manager"
+                            );
+                            return Err(error
+                                .context(format!("failed to restart SenderAccount {sender_id}"))
+                                .into());
+                        }
+                    },
                     _ = tokio::time::sleep(state.config.tap_sender_timeout) => {
                         tracing::error!(version = "V2", "Timeout while getting pending sender allocation ids");
                         return Ok(());
@@ -504,12 +538,11 @@ impl State {
         Ok(())
     }
 
-    /// Gather all outstanding receipts and unfinalized RAVs from the database.
-    /// Used to create [SenderAccount] instances for all senders that have unfinalized allocations
-    /// and try to finalize them if they have become ineligible.
-    ///
-    /// This loads horizon allocations
-    async fn get_pending_sender_allocation_id_v2(&self) -> HashMap<Address, HashSet<AllocationId>> {
+    /// Gathers the Horizon allocations with outstanding receipts or unfinalized RAVs, per sender,
+    /// so a [SenderAccount] can be started for each sender to finalize them.
+    async fn get_pending_sender_allocation_id_v2(
+        &self,
+    ) -> anyhow::Result<HashMap<Address, HashSet<AllocationId>>> {
         // First we accumulate all allocations for each sender. This is because we may have more
         // than one signer per sender in DB.
         let mut unfinalized_sender_allocations_map: HashMap<Address, HashSet<AllocationId>> =
@@ -534,7 +567,7 @@ impl State {
         .bind(self.config.indexer_address.encode_hex())
         .fetch_all(&self.pgpool)
         .await
-        .expect("should be able to fetch pending V2 receipts from the database");
+        .context("failed to fetch pending V2 receipts from the database")?;
 
         for row in receipts_signer_collections_in_db {
             let collection_ids: Option<Vec<String>> = row
@@ -601,7 +634,7 @@ impl State {
         .bind(self.config.indexer_address.encode_hex())
         .fetch_all(&self.pgpool)
         .await
-        .expect("should be able to fetch unfinalized V2 RAVs from the database");
+        .context("failed to fetch unfinalized V2 RAVs from the database")?;
 
         for row in nonfinal_ravs_sender_allocations_in_db {
             // Check if allocation_ids is Some before processing,
@@ -645,7 +678,7 @@ impl State {
                 );
             }
         }
-        unfinalized_sender_allocations_map
+        Ok(unfinalized_sender_allocations_map)
     }
 
     /// Parse collection_id strings that may be 20-byte (legacy migration) or 32-byte (Horizon V2).
@@ -742,6 +775,46 @@ impl State {
             prefix: self.prefix.clone(),
             retry_interval: RETRY_INTERVAL,
         })
+    }
+}
+
+/// Runs `step` until it succeeds, up to `attempts` times, doubling the wait between tries.
+async fn retry_with_backoff<T, F, Fut>(
+    step_name: &str,
+    attempts: u32,
+    first_delay: Duration,
+    mut step: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut attempt = 1;
+    let mut delay = first_delay;
+    loop {
+        let error = match step().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if attempt >= attempts {
+            tracing::error!(
+                step = step_name,
+                attempt,
+                error = format!("{error:#}"),
+                "Startup step failed, giving up"
+            );
+            return Err(error.context(format!("failed to {step_name} after {attempt} attempts")));
+        }
+        tracing::warn!(
+            step = step_name,
+            attempt,
+            retry_in = ?delay,
+            error = format!("{error:#}"),
+            "Startup step failed, retrying"
+        );
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+        attempt += 1;
     }
 }
 
@@ -971,13 +1044,19 @@ pub fn init_metrics() {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::{
+        collections::{HashMap, HashSet},
+        time::Duration,
+    };
 
     use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
-    use ractor::{Actor, ActorRef, ActorStatus};
+    use ractor::{Actor, ActorProcessingErr, ActorRef, ActorStatus, SupervisionEvent};
     use reqwest::Url;
     use ruint::aliases::U256;
-    use sqlx::{postgres::PgListener, PgPool, Row};
+    use sqlx::{
+        postgres::{PgListener, PgPoolOptions},
+        PgPool, Row,
+    };
     use test_assets::{
         assert_while_retry, flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER,
     };
@@ -991,7 +1070,8 @@ mod tests {
     };
 
     use super::{
-        new_receipts_watcher, NewReceiptNotification, SenderAccountsManagerMessage, State,
+        new_receipts_watcher, retry_with_backoff, NewReceiptNotification, SenderAccountsManager,
+        SenderAccountsManagerArgs, SenderAccountsManagerMessage, State,
     };
     use crate::{
         agent::{
@@ -1094,7 +1174,7 @@ mod tests {
         );
         store_rav_v2(&pgpool, signed_rav, SENDER.1).await.unwrap();
 
-        let pending_allocation_id = state.get_pending_sender_allocation_id_v2().await;
+        let pending_allocation_id = state.get_pending_sender_allocation_id_v2().await.unwrap();
 
         // check if pending allocations are correct
         assert_eq!(pending_allocation_id.len(), 1);
@@ -1376,10 +1456,145 @@ mod tests {
             .unwrap();
 
         // Should NOT panic -- signer can't be resolved, so result should be empty
-        let result = state.get_pending_sender_allocation_id_v2().await;
+        let result = state.get_pending_sender_allocation_id_v2().await.unwrap();
         assert!(
             result.is_empty(),
             "Expected empty result when signer is not in escrow accounts"
         );
+    }
+    /// A pool pointed at a local port with no database behind it, so every query fails.
+    fn unreachable_pgpool() -> PgPool {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+            .unwrap()
+    }
+
+    /// Stands in for the manager's own actor when a test calls its handlers directly.
+    struct ManagerStandIn;
+
+    #[async_trait::async_trait]
+    impl Actor for ManagerStandIn {
+        type Msg = SenderAccountsManagerMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sender_restart_returns_error_when_database_is_unreachable() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, _) = Actor::spawn(None, ManagerStandIn, ()).await.unwrap();
+        let (failed_sender, _) = Actor::spawn(
+            Some(format!("{prefix}:horizon:{}", SENDER.1)),
+            DummyActor,
+            (),
+        )
+        .await
+        .unwrap();
+
+        let result = SenderAccountsManager
+            .handle_supervisor_evt(
+                manager,
+                SupervisionEvent::ActorFailed(failed_sender.get_cell(), "sender failed".into()),
+                &mut state,
+            )
+            .await;
+
+        assert!(
+            result.is_err(),
+            "A failed database lookup during a sender restart should stop the manager with an error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_manager_startup_gives_up_with_error_when_database_is_unreachable() {
+        let senders_to_signers = vec![(SENDER.1, vec![SIGNER.1])].into_iter().collect();
+        let escrow_accounts = EscrowAccounts::new(HashMap::new(), senders_to_signers);
+        let args = SenderAccountsManagerArgs {
+            config: get_sender_account_config(),
+            domain_separator_v2: TAP_EIP712_DOMAIN_SEPARATOR_V2.clone(),
+            pgpool: unreachable_pgpool(),
+            indexer_allocations: watch::channel(HashMap::new()).1,
+            escrow_accounts_v2: watch::channel(escrow_accounts.clone()).1,
+            escrow_accounts_v2_strict: watch::channel(escrow_accounts).1,
+            network_subgraph: get_subgraph_client().await,
+            sender_aggregator_endpoints: HashMap::new(),
+            prefix: Some(generate_random_prefix()),
+        };
+
+        let Err(error) = Actor::spawn(None, SenderAccountsManager, args).await else {
+            panic!("The manager should not start without a database");
+        };
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("after 5 attempts"),
+            "Startup should retry and then fail with an error, got: {message}"
+        );
+    }
+    #[tokio::test]
+    async fn test_pending_sender_allocations_returns_error_when_database_is_unreachable() {
+        let (_, state) = create_state(unreachable_pgpool()).await;
+
+        let result = state.get_pending_sender_allocation_id_v2().await;
+
+        assert!(
+            result.is_err(),
+            "The lookup should return an error when the database cannot be reached"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_with_backoff_doubles_the_wait_then_gives_up() {
+        let start = tokio::time::Instant::now();
+        let mut attempt_times = Vec::new();
+
+        let result: anyhow::Result<()> =
+            retry_with_backoff("run a failing step", 5, Duration::from_secs(1), || {
+                attempt_times.push(start.elapsed());
+                async { Err(anyhow::anyhow!("step failed")) }
+            })
+            .await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert_eq!(
+            error,
+            "failed to run a failing step after 5 attempts: step failed"
+        );
+        let waits_in_secs: Vec<u64> = attempt_times.iter().map(|time| time.as_secs()).collect();
+        assert_eq!(waits_in_secs, vec![0, 1, 3, 7, 15]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_with_backoff_returns_the_first_success() {
+        let mut attempts = 0;
+
+        let result = retry_with_backoff("run a flaky step", 5, Duration::from_secs(1), || {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt < 3 {
+                    Err(anyhow::anyhow!("step failed"))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), 3);
     }
 }
