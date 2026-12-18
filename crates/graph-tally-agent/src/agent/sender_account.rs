@@ -1659,7 +1659,7 @@ pub mod tests {
         },
         CollectionId,
     };
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, watch};
     use wiremock::{
         matchers::{body_string_contains, method},
         Mock, MockServer, ResponseTemplate,
@@ -1683,7 +1683,8 @@ pub mod tests {
                 create_mock_sender_account, create_mock_sender_allocation, MockSenderAllocation,
             },
             create_rav_v2, create_sender_account, get_sender_account_config,
-            store_rav_v2_with_options, DUMMY_URL, ESCROW_VALUE, TRIGGER_VALUE,
+            store_rav_v2_with_options, unreachable_pgpool, DUMMY_URL, ESCROW_VALUE,
+            TAP_EIP712_DOMAIN_SEPARATOR_V2, TRIGGER_VALUE,
         },
     };
 
@@ -3268,28 +3269,12 @@ pub mod tests {
     }
     #[tokio::test]
     async fn test_balance_update_skips_the_update_when_database_is_unreachable() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let pgpool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(500))
-            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
-            .unwrap();
-        let network_subgraph = Box::leak(Box::new(
-            SubgraphClient::new(
-                reqwest::Client::new(),
-                None,
-                DeploymentDetails::for_query_url(DUMMY_URL).unwrap(),
-            )
-            .await,
-        ));
+        let network_subgraph = network_subgraph_without_server().await;
         let (mut messages, sender_account) = create_mock_sender_account().await;
 
         update_balance_and_last_ravs(
             sender_account,
-            pgpool,
+            unreachable_pgpool(),
             get_sender_account_config(),
             network_subgraph,
             SENDER.1,
@@ -3300,6 +3285,62 @@ pub mod tests {
         assert!(
             messages.try_recv().is_err(),
             "A failed RAV lookup should skip the balance update"
+        );
+    }
+
+    async fn network_subgraph_without_server() -> &'static SubgraphClient {
+        Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(DUMMY_URL).unwrap(),
+            )
+            .await,
+        ))
+    }
+
+    /// A SenderAccount state whose database cannot be reached, so every query on it fails.
+    async fn state_without_database() -> super::State {
+        let config = get_sender_account_config();
+        let escrow_accounts = watch::channel(EscrowAccounts::default()).1;
+        super::State {
+            prefix: None,
+            sender_fee_tracker: super::SenderFeeTracker::new(config.rav_request_buffer),
+            rav_tracker: super::SimpleFeeTracker::default(),
+            invalid_receipts_tracker: super::SimpleFeeTracker::default(),
+            allocation_ids: HashSet::new(),
+            scheduled_rav_request: None,
+            sender: SENDER.1,
+            denied: false,
+            sender_balance: U256::from(ESCROW_VALUE),
+            retry_interval: RETRY_DURATION,
+            adaptive_limiter: super::AdaptiveLimiter::new(1, 1..50),
+            escrow_accounts: escrow_accounts.clone(),
+            escrow_accounts_strict: escrow_accounts,
+            network_subgraph: network_subgraph_without_server().await,
+            domain_separator_v2: TAP_EIP712_DOMAIN_SEPARATOR_V2.clone(),
+            pgpool: unreachable_pgpool(),
+            aggregator: super::GraphTallyAggregatorClient::new(
+                super::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            ),
+            backoff_info: super::BackoffInfo::default(),
+            trusted_sender: false,
+            config,
+            indexer_allocations: watch::channel(HashSet::new()).1,
+            reconciliation_handle: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_allowing_a_sender_without_a_database_keeps_it_denied() {
+        let mut state = state_without_database().await;
+        state.denied = true;
+
+        state.remove_from_denylist().await;
+
+        assert!(
+            state.denied,
+            "A sender should stay denied when the denylist cannot be updated"
         );
     }
 }
