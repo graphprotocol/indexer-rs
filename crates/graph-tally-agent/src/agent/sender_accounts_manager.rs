@@ -241,6 +241,8 @@ pub struct State {
     senders_awaiting_restart: HashSet<Address>,
     /// Restart rounds that failed in a row, which sets the wait before the next round
     failed_restart_rounds: u32,
+    /// Whether the last lookup of pending allocations for a restart failed
+    restart_lookup_failed: bool,
 }
 
 #[async_trait::async_trait]
@@ -308,6 +310,7 @@ impl Actor for SenderAccountsManager {
             prefix: prefix.clone(),
             senders_awaiting_restart: HashSet::new(),
             failed_restart_rounds: 0,
+            restart_lookup_failed: false,
         };
         let lookup_timeout = state.config.tap_sender_timeout;
         let state_ref = &state;
@@ -589,14 +592,14 @@ impl State {
         true
     }
 
-    /// Restarts a sender's failed [SenderAccount] now, or with the next restart round when one is
-    /// already waiting, so the senders waiting together cost 1 database lookup per round.
+    /// Restarts a sender's failed [SenderAccount] now, or with the next restart round when the
+    /// last lookup failed, so the senders waiting together cost 1 database lookup per round.
     async fn restart_sender_account(
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         sender_id: Address,
     ) {
-        if !self.senders_awaiting_restart.is_empty() {
+        if self.restart_lookup_failed && !self.senders_awaiting_restart.is_empty() {
             tracing::info!(%sender_id, "SenderAccount will restart with the next restart round");
             self.senders_awaiting_restart.insert(sender_id);
             return;
@@ -618,6 +621,7 @@ impl State {
                 .await
             {
                 Ok(Ok(mut pending_allocations)) => {
+                    self.restart_lookup_failed = false;
                     let mut failed_senders = Vec::new();
                     for sender_id in senders {
                         let allocations =
@@ -639,6 +643,7 @@ impl State {
                 Ok(Err(error)) => error,
                 Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
             };
+        self.restart_lookup_failed = true;
         tracing::warn!(
             ?senders,
             error = format!("{error:#}"),
@@ -1263,6 +1268,7 @@ mod tests {
                 prefix: Some(prefix),
                 senders_awaiting_restart: HashSet::new(),
                 failed_restart_rounds: 0,
+                restart_lookup_failed: false,
             },
         )
     }
@@ -1562,6 +1568,7 @@ mod tests {
             prefix: Some(prefix),
             senders_awaiting_restart: HashSet::new(),
             failed_restart_rounds: 0,
+            restart_lookup_failed: false,
         };
 
         // Store a receipt signed by SIGNER.1 (which is NOT in escrow accounts)
