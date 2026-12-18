@@ -971,13 +971,19 @@ pub fn init_metrics() {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::{
+        collections::{HashMap, HashSet},
+        time::Duration,
+    };
 
     use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
-    use ractor::{Actor, ActorRef, ActorStatus};
+    use ractor::{Actor, ActorProcessingErr, ActorRef, ActorStatus, SupervisionEvent};
     use reqwest::Url;
     use ruint::aliases::U256;
-    use sqlx::{postgres::PgListener, PgPool, Row};
+    use sqlx::{
+        postgres::{PgListener, PgPoolOptions},
+        PgPool, Row,
+    };
     use test_assets::{
         assert_while_retry, flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER,
     };
@@ -991,7 +997,8 @@ mod tests {
     };
 
     use super::{
-        new_receipts_watcher, NewReceiptNotification, SenderAccountsManagerMessage, State,
+        new_receipts_watcher, NewReceiptNotification, SenderAccountsManager,
+        SenderAccountsManagerArgs, SenderAccountsManagerMessage, State,
     };
     use crate::{
         agent::{
@@ -1380,6 +1387,89 @@ mod tests {
         assert!(
             result.is_empty(),
             "Expected empty result when signer is not in escrow accounts"
+        );
+    }
+    /// A pool pointed at a local port with no database behind it, so every query fails.
+    fn unreachable_pgpool() -> PgPool {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+            .unwrap()
+    }
+
+    /// Stands in for the manager's own actor when a test calls its handlers directly.
+    struct ManagerStandIn;
+
+    #[async_trait::async_trait]
+    impl Actor for ManagerStandIn {
+        type Msg = SenderAccountsManagerMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sender_restart_returns_error_when_database_is_unreachable() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, _) = Actor::spawn(None, ManagerStandIn, ()).await.unwrap();
+        let (failed_sender, _) = Actor::spawn(
+            Some(format!("{prefix}:horizon:{}", SENDER.1)),
+            DummyActor,
+            (),
+        )
+        .await
+        .unwrap();
+
+        let result = SenderAccountsManager
+            .handle_supervisor_evt(
+                manager,
+                SupervisionEvent::ActorFailed(failed_sender.get_cell(), "sender failed".into()),
+                &mut state,
+            )
+            .await;
+
+        assert!(
+            result.is_err(),
+            "A failed database lookup during a sender restart should stop the manager with an error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_manager_startup_gives_up_with_error_when_database_is_unreachable() {
+        let senders_to_signers = vec![(SENDER.1, vec![SIGNER.1])].into_iter().collect();
+        let escrow_accounts = EscrowAccounts::new(HashMap::new(), senders_to_signers);
+        let args = SenderAccountsManagerArgs {
+            config: get_sender_account_config(),
+            domain_separator_v2: TAP_EIP712_DOMAIN_SEPARATOR_V2.clone(),
+            pgpool: unreachable_pgpool(),
+            indexer_allocations: watch::channel(HashMap::new()).1,
+            escrow_accounts_v2: watch::channel(escrow_accounts.clone()).1,
+            escrow_accounts_v2_strict: watch::channel(escrow_accounts).1,
+            network_subgraph: get_subgraph_client().await,
+            sender_aggregator_endpoints: HashMap::new(),
+            prefix: Some(generate_random_prefix()),
+        };
+
+        let Err(error) = Actor::spawn(None, SenderAccountsManager, args).await else {
+            panic!("The manager should not start without a database");
+        };
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("after 5 attempts"),
+            "Startup should retry and then fail with an error, got: {message}"
         );
     }
 }
