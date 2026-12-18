@@ -201,6 +201,10 @@ impl IpfsClient {
 
             match op().await {
                 Ok(value) => return Ok(value),
+                Err(e) if cannot_change(&e) => {
+                    tracing::warn!(file = %file, error = %e, "IPFS fetch failed for good, not retrying");
+                    return Err(e);
+                }
                 Err(e) => {
                     tracing::warn!(
                         file = %file,
@@ -219,6 +223,15 @@ impl IpfsClient {
             DipsError::SubgraphManifestUnavailable(format!("{file}: all attempts failed"))
         }))
     }
+}
+
+/// IPFS content never changes, so a file over the size cap or a manifest that does not
+/// parse fails the same way on every attempt.
+fn cannot_change(error: &DipsError) -> bool {
+    matches!(
+        error,
+        DipsError::ManifestTooLarge { .. } | DipsError::InvalidSubgraphManifest(_)
+    )
 }
 
 impl IpfsClient {
