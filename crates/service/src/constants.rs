@@ -107,8 +107,8 @@ pub const GRT_PRICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// about every 30 seconds, and a replica that misses 1 price read serves its old fee for 2 minutes.
 pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(180);
 
-/// How old a replica's last good price read may be before it accepts any fee: 2 read intervals
-/// and a read timeout, so 2 failed reads in a row. Other replicas may serve a lower fee by then.
+/// How old the last good price read, by this replica or another sharing its database, may be
+/// before a replica accepts any fee: 2 read intervals and a read timeout, so 2 failed reads.
 pub const MIN_QUERY_FEE_STALE_AFTER: Duration = Duration::from_secs(130);
 
 /// Maximum number of receipts that can be queued for storage.

@@ -1,8 +1,9 @@
 // Copyright 2023-, Edge & Node, GraphOps, and Semiotic Labs.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The lowest fee the service accepts for a paid query. The indexer sets it in US dollars, and
-//! the service turns it into GRT with the price of GRT, which it reads again every minute.
+//! The lowest fee the service accepts for a paid query, set in US dollars and turned into GRT
+//! with the price of GRT, read every minute. Replicas sharing a database share each price they
+//! read through Postgres notifications, so a replica whose reads fail still charges the same fee.
 
 use std::{
     str::FromStr,
@@ -13,8 +14,11 @@ use std::{
 use anyhow::{ensure, Context};
 use bigdecimal::{num_bigint::BigInt, BigDecimal, RoundingMode, ToPrimitive};
 use indexer_config::MinQueryFeeConfig;
+use indexer_watcher::notifications::{recv_notification, RECONNECT_DELAY};
 use prometheus::{register_counter, register_gauge, Counter, Gauge};
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sqlx::{postgres::PgListener, PgPool};
 use thegraph_core::alloy::{
     network::TransactionBuilder,
     primitives::{address, Address, Bytes},
@@ -43,6 +47,9 @@ const ARBITRUM_ONE_CHAIN_ID: u64 = 42161;
 
 /// Chainlink's GRT/USD price feed on Arbitrum One, which gateways read as well.
 const GRT_USD_PRICE_FEED: Address = address!("0F38D86FceF4955B705F35c9e41d1A16e0637c73");
+
+/// The Postgres notification channel on which replicas share the price of GRT.
+const PRICE_CHANNEL: &str = "indexer_service_grt_price";
 
 sol! {
     function decimals() external view returns (uint8);
@@ -79,6 +86,88 @@ static MIN_QUERY_FEE_GRT: LazyLock<Gauge> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// A read of Chainlink's GRT/USD price feed, by this replica or another.
+#[derive(Clone, Debug, PartialEq)]
+struct Price {
+    /// The feed's round. A later round holds a newer price.
+    round: u128,
+    usd_per_grt: BigDecimal,
+    read_at: SystemTime,
+}
+
+impl Price {
+    /// When a minimum from this price stops applying, if no later read replaces it, or `None` if
+    /// the read is already too old to use.
+    fn applies_until(&self, now: Instant, wall_now: SystemTime) -> Option<Instant> {
+        let age = wall_now.duration_since(self.read_at).unwrap_or_default();
+        MIN_QUERY_FEE_STALE_AFTER
+            .checked_sub(age)
+            .filter(|left| !left.is_zero())
+            .map(|left| now + left)
+    }
+}
+
+/// What a replica sends the others on [`PRICE_CHANNEL`].
+#[derive(Debug, PartialEq)]
+enum Message {
+    /// A read of the price of GRT.
+    Price(Price),
+    /// A replica that has just started asks the others for the price they use.
+    Request,
+}
+
+/// [`Message`] as JSON, with numbers as text so none loses digits.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Payload {
+    Price {
+        round: String,
+        usd_per_grt: String,
+        read_at_ms: u64,
+    },
+    Request,
+}
+
+impl Message {
+    fn to_payload(&self) -> String {
+        let payload = match self {
+            Message::Price(price) => Payload::Price {
+                round: price.round.to_string(),
+                usd_per_grt: price.usd_per_grt.to_string(),
+                read_at_ms: price
+                    .read_at
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            },
+            Message::Request => Payload::Request,
+        };
+        serde_json::to_string(&payload).expect("the payload is plain JSON")
+    }
+
+    fn from_payload(payload: &str) -> anyhow::Result<Self> {
+        Ok(match serde_json::from_str(payload)? {
+            Payload::Price {
+                round,
+                usd_per_grt,
+                read_at_ms,
+            } => {
+                let usd_per_grt = BigDecimal::from_str(&usd_per_grt)?;
+                ensure!(
+                    usd_per_grt > BigDecimal::from(0),
+                    "a price of {usd_per_grt} US dollars per GRT"
+                );
+                Message::Price(Price {
+                    round: round.parse()?,
+                    usd_per_grt,
+                    read_at: UNIX_EPOCH + Duration::from_millis(read_at_ms),
+                })
+            }
+            Payload::Request => Message::Request,
+        })
+    }
+}
+
 /// The minimum fee and the minimums it recently replaced, in GRT wei.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Minimum {
@@ -88,6 +177,8 @@ struct Minimum {
     replaced: Vec<(u128, Instant)>,
     /// When a live minimum stops applying unless another read succeeds. `None` for a fixed price.
     applies_until: Option<Instant>,
+    /// The live price `current` comes from. `None` for a fixed price.
+    price: Option<Price>,
 }
 
 impl Minimum {
@@ -105,14 +196,36 @@ impl Minimum {
         self
     }
 
-    /// Notes a good read of a live price at `now`.
-    fn read_at(mut self, now: Instant) -> Self {
+    /// Notes a good read of a live price at `now`, whose minimum applies until `until`.
+    fn read_at(mut self, now: Instant, until: Instant) -> Self {
         // The service accepted any fee while reads failed, as it does before the first read.
         if self.is_stale(now) {
             self.replaced.push((MINIMAL_VALUE, now));
         }
-        self.applies_until = Some(now + MIN_QUERY_FEE_STALE_AFTER);
+        // A replica may share a read older than the last, from the same round.
+        self.applies_until = Some(self.applies_until.map_or(until, |later| later.max(until)));
         self
+    }
+
+    /// Uses `price`, which gives `minimum` until `until`.
+    fn priced_at(self, price: Price, minimum: u128, now: Instant, until: Instant) -> Self {
+        let mut minimum = self.changed_to(minimum, now).read_at(now, until);
+        minimum.price = Some(price);
+        minimum
+    }
+
+    /// Whether to use `price` at `now`: it is from the round in use or a later one, or the price
+    /// in use has stopped applying.
+    fn takes(&self, price: &Price, now: Instant) -> bool {
+        match &self.price {
+            Some(in_use) if !self.is_stale(now) => price.round >= in_use.round,
+            _ => true,
+        }
+    }
+
+    /// The price in use, to send a replica that asks, while its minimum still applies.
+    fn price_to_share(&self, now: Instant) -> Option<Price> {
+        self.price.clone().filter(|_| !self.is_stale(now))
     }
 
     /// Whether the minimum will have stopped applying by the read after the one at `now`.
@@ -149,8 +262,13 @@ impl Minimum {
 pub struct MinQueryFee(watch::Receiver<Minimum>);
 
 impl MinQueryFee {
-    /// Starts keeping the minimum up to date, or sets none if `config` is `None`.
-    pub fn start(config: Option<&MinQueryFeeConfig>, max_receipt_value: u128) -> Self {
+    /// Starts keeping the minimum up to date, or sets none if `config` is `None`. Replicas that
+    /// share `database` share the price of GRT they read.
+    pub fn start(
+        config: Option<&MinQueryFeeConfig>,
+        max_receipt_value: u128,
+        database: PgPool,
+    ) -> Self {
         let Some(config) = config else {
             tracing::info!("No minimum query fee is set, so the service accepts any fee");
             return Self(watch::channel(Minimum::default()).1);
@@ -159,18 +277,27 @@ impl MinQueryFee {
         GRT_PRICE_USD.set(0.0);
         MIN_QUERY_FEE_GRT.set(0.0);
         LazyLock::force(&GRT_PRICE_READ_FAILURES);
-        let source = match (&config.rpc_url, &config.fixed_grt_price_usd) {
-            (Some(rpc_url), None) => PriceSource::Chainlink(ChainlinkFeed::new(rpc_url.clone())),
-            (None, Some(usd_per_grt)) => PriceSource::Fixed(usd_per_grt.clone()),
-            _ => unreachable!("the config allows exactly 1 source for the price of GRT"),
-        };
         let (sender, receiver) = watch::channel(Minimum::default());
-        tokio::spawn(keep_up_to_date(
-            config.usd.clone(),
-            source,
-            max_receipt_value,
-            sender,
-        ));
+        match (&config.rpc_url, &config.fixed_grt_price_usd) {
+            (Some(rpc_url), None) => {
+                tokio::spawn(follow_other_replicas(
+                    database.clone(),
+                    config.usd.clone(),
+                    sender.clone(),
+                ));
+                tokio::spawn(keep_up_to_date(
+                    config.usd.clone(),
+                    ChainlinkFeed::new(rpc_url.clone()),
+                    max_receipt_value,
+                    sender,
+                    database,
+                ));
+            }
+            (None, Some(usd_per_grt)) => {
+                set_fixed(&config.usd, usd_per_grt, max_receipt_value, &sender)
+            }
+            _ => unreachable!("the config allows exactly 1 source for the price of GRT"),
+        }
         Self(receiver)
     }
 
@@ -199,11 +326,38 @@ impl MinQueryFee {
     }
 }
 
+/// Sets the minimum from a fixed price of GRT, which never stops applying.
+fn set_fixed(
+    usd: &BigDecimal,
+    usd_per_grt: &BigDecimal,
+    max_receipt_value: u128,
+    sender: &watch::Sender<Minimum>,
+) {
+    GRT_PRICE_USD.set(usd_per_grt.to_f64().unwrap_or_default());
+    let Some(minimum) = minimum_wei(usd, usd_per_grt) else {
+        tracing::error!(%usd, %usd_per_grt, "The minimum query fee is too large to use");
+        return;
+    };
+    MIN_QUERY_FEE_GRT.set(minimum as f64 / WEI_PER_GRT as f64);
+    log_if_refuses_every_receipt(minimum, max_receipt_value);
+    tracing::info!(
+        %usd,
+        %usd_per_grt,
+        min_query_fee_grt = format_grt(minimum),
+        "Minimum query fee set"
+    );
+    sender.send_modify(|current| {
+        *current = std::mem::take(current).changed_to(minimum, Instant::now());
+    });
+}
+
+/// Reads the price of GRT every minute, uses it, and sends it to the other replicas.
 async fn keep_up_to_date(
     usd: BigDecimal,
-    mut source: PriceSource,
+    mut feed: ChainlinkFeed,
     max_receipt_value: u128,
     sender: watch::Sender<Minimum>,
+    database: PgPool,
 ) {
     let mut first_read = true;
     loop {
@@ -211,8 +365,8 @@ async fn keep_up_to_date(
             sleep(until_next_read(SystemTime::now())).await;
         }
         first_read = false;
-        let usd_per_grt = match read_price(&mut source, GRT_PRICE_READ_TIMEOUT).await {
-            Ok(usd_per_grt) => usd_per_grt,
+        let price = match read_price(&mut feed, GRT_PRICE_READ_TIMEOUT).await {
+            Ok(price) => price,
             Err(error) => {
                 GRT_PRICE_READ_FAILURES.inc();
                 let is_stale = sender.borrow().stale_by_next_read(Instant::now());
@@ -225,8 +379,8 @@ async fn keep_up_to_date(
                 } else if is_stale {
                     tracing::error!(
                         error = format!("{error:#}"),
-                        "Could not read the price of GRT for 2 minutes, so the service accepts \
-                        any fee until a read succeeds"
+                        "Neither this replica nor another has read the price of GRT for 2 \
+                        minutes, so the service accepts any fee until a read succeeds"
                     );
                 } else {
                     tracing::warn!(
@@ -237,41 +391,154 @@ async fn keep_up_to_date(
                 continue;
             }
         };
-        GRT_PRICE_USD.set(usd_per_grt.to_f64().unwrap_or_default());
-        let Some(minimum) = minimum_wei(&usd, &usd_per_grt) else {
-            tracing::error!(%usd, %usd_per_grt, "The minimum query fee is too large to use");
-            continue;
+        match offer(&sender, &usd, price.clone(), "this replica") {
+            Offer::Used => share(&database, &Message::Price(price)).await,
+            Offer::Older => tracing::debug!(
+                round = price.round,
+                "Kept the price of GRT from a later round another replica read"
+            ),
+            Offer::TooLarge => {
+                tracing::error!(
+                    %usd,
+                    usd_per_grt = %price.usd_per_grt,
+                    "The minimum query fee is too large to use"
+                );
+                continue;
+            }
+        }
+        let minimum = sender.borrow().current;
+        if let Some(minimum) = minimum {
+            log_if_refuses_every_receipt(minimum, max_receipt_value);
+        }
+    }
+}
+
+/// Uses the prices of GRT other replicas read, and sends the price in use to a replica that asks.
+async fn follow_other_replicas(database: PgPool, usd: BigDecimal, sender: watch::Sender<Minimum>) {
+    let mut listener = loop {
+        match listen(&database).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not listen for the price of GRT other replicas read; retrying"
+                );
+                sleep(RECONNECT_DELAY).await;
+            }
+        }
+    };
+    // A replica that has just started may fail to read the price itself.
+    share(&database, &Message::Request).await;
+    loop {
+        let notification = match recv_notification(&mut listener, RECONNECT_DELAY).await {
+            Ok(notification) => notification,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not receive the price of GRT other replicas read; retrying"
+                );
+                sleep(RECONNECT_DELAY).await;
+                continue;
+            }
         };
-        MIN_QUERY_FEE_GRT.set(minimum as f64 / WEI_PER_GRT as f64);
-        if refuses_every_receipt(minimum, max_receipt_value) {
-            tracing::error!(
-                min_query_fee = format_grt(minimum),
-                max_receipt_value_grt = format_grt(max_receipt_value),
-                "The minimum query fee is at or above service.tap.max_receipt_value_grt, so \
-                the service refuses every paid query"
-            );
+        match Message::from_payload(notification.payload()) {
+            Ok(Message::Price(price)) => {
+                let round = price.round;
+                match offer(&sender, &usd, price, "another replica") {
+                    Offer::Used | Offer::Older => {}
+                    Offer::TooLarge => tracing::warn!(
+                        round,
+                        "Ignored a price of GRT from another replica that makes the minimum \
+                        query fee too large to use"
+                    ),
+                }
+            }
+            Ok(Message::Request) => {
+                let price = sender.borrow().price_to_share(Instant::now());
+                if let Some(price) = price {
+                    share(&database, &Message::Price(price)).await;
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                payload = notification.payload(),
+                "Ignored a message about the price of GRT that could not be read"
+            ),
         }
-        if sender.borrow().current != Some(minimum) {
-            tracing::info!(
-                %usd,
-                %usd_per_grt,
-                min_query_fee_grt = format_grt(minimum),
-                "Minimum query fee set"
-            );
+    }
+}
+
+async fn listen(database: &PgPool) -> sqlx::Result<PgListener> {
+    let mut listener = PgListener::connect_with(database).await?;
+    listener.listen(PRICE_CHANNEL).await?;
+    Ok(listener)
+}
+
+/// Sends `message` to every replica that shares `database`, this one included.
+async fn share(database: &PgPool, message: &Message) {
+    let sent = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(PRICE_CHANNEL)
+        .bind(message.to_payload())
+        .execute(database)
+        .await;
+    if let Err(error) = sent {
+        tracing::warn!(%error, "Could not share the price of GRT with other replicas");
+    }
+}
+
+/// What became of a price of GRT offered to a replica.
+enum Offer {
+    Used,
+    /// The replica uses a price from a later round, or the read is too old to use.
+    Older,
+    /// The price makes the minimum too large to hold in GRT wei.
+    TooLarge,
+}
+
+/// Uses `price`, read by this replica or another, unless the replica uses a later one.
+fn offer(sender: &watch::Sender<Minimum>, usd: &BigDecimal, price: Price, read_by: &str) -> Offer {
+    let now = Instant::now();
+    let Some(until) = price.applies_until(now, SystemTime::now()) else {
+        return Offer::Older;
+    };
+    let Some(minimum) = minimum_wei(usd, &price.usd_per_grt) else {
+        return Offer::TooLarge;
+    };
+    let usd_per_grt = price.usd_per_grt.clone();
+    let mut changed = false;
+    let used = sender.send_if_modified(|current| {
+        if !current.takes(&price, now) {
+            return false;
         }
-        let is_fixed = matches!(source, PriceSource::Fixed(_));
-        let now = Instant::now();
-        sender.send_modify(|current| {
-            let changed = std::mem::take(current).changed_to(minimum, now);
-            *current = if is_fixed {
-                changed
-            } else {
-                changed.read_at(now)
-            };
-        });
-        if is_fixed {
-            break;
-        }
+        changed = current.current != Some(minimum);
+        *current = std::mem::take(current).priced_at(price, minimum, now, until);
+        true
+    });
+    if !used {
+        return Offer::Older;
+    }
+    GRT_PRICE_USD.set(usd_per_grt.to_f64().unwrap_or_default());
+    MIN_QUERY_FEE_GRT.set(minimum as f64 / WEI_PER_GRT as f64);
+    if changed {
+        tracing::info!(
+            %usd,
+            %usd_per_grt,
+            min_query_fee_grt = format_grt(minimum),
+            read_by,
+            "Minimum query fee set"
+        );
+    }
+    Offer::Used
+}
+
+fn log_if_refuses_every_receipt(minimum: u128, max_receipt_value: u128) {
+    if refuses_every_receipt(minimum, max_receipt_value) {
+        tracing::error!(
+            min_query_fee = format_grt(minimum),
+            max_receipt_value_grt = format_grt(max_receipt_value),
+            "The minimum query fee is at or above service.tap.max_receipt_value_grt, so \
+            the service refuses every paid query"
+        );
     }
 }
 
@@ -287,30 +554,15 @@ fn until_next_read(now: SystemTime) -> Duration {
     Duration::from_millis((interval - since_epoch % interval) as u64)
 }
 
-/// The price of 1 GRT in US dollars, or an error if `source` takes longer than `timeout`.
-async fn read_price(source: &mut PriceSource, timeout: Duration) -> anyhow::Result<BigDecimal> {
-    tokio::time::timeout(timeout, source.read())
+/// The price of 1 GRT in US dollars, or an error if `feed` takes longer than `timeout`.
+async fn read_price(feed: &mut ChainlinkFeed, timeout: Duration) -> anyhow::Result<Price> {
+    tokio::time::timeout(timeout, feed.read())
         .await
         .unwrap_or_else(|_| {
             Err(anyhow::anyhow!(
                 "the price feed did not answer within {timeout:?}"
             ))
         })
-}
-
-enum PriceSource {
-    Chainlink(ChainlinkFeed),
-    Fixed(BigDecimal),
-}
-
-impl PriceSource {
-    /// The price of 1 GRT in US dollars.
-    async fn read(&mut self) -> anyhow::Result<BigDecimal> {
-        match self {
-            PriceSource::Chainlink(feed) => feed.read().await,
-            PriceSource::Fixed(usd_per_grt) => Ok(usd_per_grt.clone()),
-        }
-    }
 }
 
 struct ChainlinkFeed {
@@ -331,7 +583,7 @@ impl ChainlinkFeed {
 
     /// Reads the price, with the RPC URL cut down to its origin in any error, since the HTTP
     /// client names the full URL and its path or query can hold an API key.
-    async fn read(&mut self) -> anyhow::Result<BigDecimal> {
+    async fn read(&mut self) -> anyhow::Result<Price> {
         let origin = format!("{}/…", self.rpc_url.origin().ascii_serialization());
         // The HTTP client sends any user name and password as a header, and names the URL without.
         let mut without_login = self.rpc_url.clone();
@@ -346,7 +598,7 @@ impl ChainlinkFeed {
         })
     }
 
-    async fn read_unredacted(&mut self) -> anyhow::Result<BigDecimal> {
+    async fn read_unredacted(&mut self) -> anyhow::Result<Price> {
         let decimals = match self.decimals {
             Some(decimals) => decimals,
             None => {
@@ -374,7 +626,11 @@ impl ChainlinkFeed {
             round.answer
         );
         let answer = BigInt::from_str(&round.answer.to_string())?;
-        Ok(BigDecimal::new(answer, decimals.into()))
+        Ok(Price {
+            round: round.roundId.to::<u128>(),
+            usd_per_grt: BigDecimal::new(answer, decimals.into()),
+            read_at: SystemTime::now(),
+        })
     }
 
     async fn call(&self, input: Vec<u8>) -> anyhow::Result<Bytes> {
@@ -424,12 +680,38 @@ mod tests {
 
     use bigdecimal::BigDecimal;
     use serde_json::{json, Value};
+    use sqlx::postgres::PgPoolOptions;
     use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
 
     fn usd(value: &str) -> BigDecimal {
         BigDecimal::from_str(value).unwrap()
+    }
+
+    fn price(round: u128, usd_per_grt: &str, read_at: SystemTime) -> Price {
+        Price {
+            round,
+            usd_per_grt: usd(usd_per_grt),
+            read_at,
+        }
+    }
+
+    /// A database for a service that never connects to it.
+    fn unused_database() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap()
+    }
+
+    /// A URL on a port that was just free, so every read from it fails.
+    fn closed_port_url(path: &str) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("http://127.0.0.1:{port}{path}")
     }
 
     #[test]
@@ -498,7 +780,7 @@ mod tests {
         let read = start + Duration::from_secs(600);
         let minimum = Minimum::default()
             .changed_to(1_000_000_000, start)
-            .read_at(read);
+            .read_at(read, read + MIN_QUERY_FEE_STALE_AFTER);
 
         let stale = read + MIN_QUERY_FEE_STALE_AFTER;
         let just_before = stale - Duration::from_secs(1);
@@ -512,15 +794,15 @@ mod tests {
         let back = start + Duration::from_secs(600);
         let minimum = Minimum::default()
             .changed_to(1_000_000_000, start)
-            .read_at(start)
+            .read_at(start, start + MIN_QUERY_FEE_STALE_AFTER)
             .changed_to(1_000_000_000, back)
-            .read_at(back);
+            .read_at(back, back + MIN_QUERY_FEE_STALE_AFTER);
         assert_eq!(minimum.lowest_accepted(back), MINIMAL_VALUE);
 
         let next_read = back + Duration::from_secs(120);
         let minimum = minimum
             .changed_to(1_000_000_000, next_read)
-            .read_at(next_read);
+            .read_at(next_read, next_read + MIN_QUERY_FEE_STALE_AFTER);
         let later = back + MIN_QUERY_FEE_GRACE_PERIOD;
         assert_eq!(minimum.lowest_accepted(later), 1_000_000_000 - 1_000);
     }
@@ -530,7 +812,7 @@ mod tests {
         let start = Instant::now();
         let minimum = Minimum::default()
             .changed_to(1_000_000_000, start)
-            .read_at(start);
+            .read_at(start, start + MIN_QUERY_FEE_STALE_AFTER);
 
         let first_failure = start + GRT_PRICE_READ_INTERVAL;
         assert!(!minimum.stale_by_next_read(first_failure));
@@ -605,18 +887,16 @@ mod tests {
     async fn reads_the_price_of_grt_from_the_chainlink_feed() {
         let server = price_feed_rpc(ARBITRUM_ONE_CHAIN_ID).await;
         let mut feed = ChainlinkFeed::new(server.uri().parse().unwrap());
-        assert_eq!(feed.read().await.unwrap(), usd("0.01353404"));
+        let price = feed.read().await.unwrap();
+        assert_eq!(price.usd_per_grt, usd("0.01353404"));
+        assert_eq!(price.round, 1);
     }
 
     #[tokio::test]
     async fn keeps_the_rpc_url_out_of_read_errors() {
         // A port that was just free refuses the connection, and that error names the URL.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let rpc_url = format!("http://127.0.0.1:{port}/v2/SECRET_API_KEY");
+        let rpc_url = closed_port_url("/v2/SECRET_API_KEY");
+        let port = rpc_url.parse::<Url>().unwrap().port().unwrap();
         let mut feed = ChainlinkFeed::new(rpc_url.parse().unwrap());
 
         let error = format!("{:#}", feed.read().await.unwrap_err());
@@ -626,12 +906,9 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_the_rpc_url_path_out_of_read_errors_when_it_holds_a_login() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let rpc_url = format!("http://user:SECRET_PASSWORD@127.0.0.1:{port}/v3/SECRET_API_KEY");
+        let rpc_url = closed_port_url("/v3/SECRET_API_KEY")
+            .replace("http://", "http://user:SECRET_PASSWORD@");
+        let port = rpc_url.parse::<Url>().unwrap().port().unwrap();
         let mut feed = ChainlinkFeed::new(rpc_url.parse().unwrap());
 
         let error = format!("{:#}", feed.read().await.unwrap_err());
@@ -654,9 +931,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
             .mount(&server)
             .await;
-        let mut source = PriceSource::Chainlink(ChainlinkFeed::new(server.uri().parse().unwrap()));
+        let mut feed = ChainlinkFeed::new(server.uri().parse().unwrap());
 
-        let read = read_price(&mut source, Duration::from_millis(100));
+        let read = read_price(&mut feed, Duration::from_millis(100));
         let error = tokio::time::timeout(Duration::from_secs(5), read)
             .await
             .expect("the read should give up on its own")
@@ -671,12 +948,137 @@ mod tests {
             rpc_url: None,
             fixed_grt_price_usd: Some(usd("0.5")),
         };
-        let fee = MinQueryFee::start(Some(&config), u128::MAX);
+        let fee = MinQueryFee::start(Some(&config), u128::MAX, unused_database());
         let mut receiver = fee.0.clone();
         receiver
             .wait_for(|minimum| minimum.current.is_some())
             .await
             .unwrap();
         assert_eq!(fee.cost_model().unwrap(), "default => 0.02;");
+    }
+
+    #[test]
+    fn a_replica_uses_the_latest_round_any_replica_read() {
+        let now = Instant::now();
+        let read_at = SystemTime::now();
+        let until = now + MIN_QUERY_FEE_STALE_AFTER;
+        let minimum =
+            Minimum::default().priced_at(price(5, "0.01", read_at), 1_000_000_000, now, until);
+
+        assert!(!minimum.takes(&price(4, "0.02", read_at), now));
+        assert!(minimum.takes(&price(5, "0.01", read_at), now));
+        assert!(minimum.takes(&price(6, "0.02", read_at), now));
+        // Once the minimum stops applying any round is taken, so 1 bad round cannot hold it.
+        assert!(minimum.takes(&price(4, "0.02", read_at), until));
+    }
+
+    #[test]
+    fn a_price_another_replica_read_keeps_the_minimum_applying() {
+        // This replica last read the price at `own_read`, and every read of its own failed after.
+        let start = Instant::now();
+        let read_at = SystemTime::now();
+        let own_read = start + Duration::from_secs(600);
+        let minimum = Minimum::default()
+            .changed_to(1_000_000_000, start)
+            .priced_at(
+                price(1, "0.01", read_at),
+                1_000_000_000,
+                own_read,
+                own_read + MIN_QUERY_FEE_STALE_AFTER,
+            );
+        let past_own_reads = own_read + MIN_QUERY_FEE_STALE_AFTER;
+        assert_eq!(minimum.lowest_accepted(past_own_reads), MINIMAL_VALUE);
+
+        // Another replica read the same round 2 minutes later.
+        let later = own_read + Duration::from_secs(120);
+        let shared = price(1, "0.01", read_at + Duration::from_secs(120));
+        let until = shared
+            .applies_until(later, read_at + Duration::from_secs(120))
+            .unwrap();
+        let minimum = minimum.priced_at(shared, 1_000_000_000, later, until);
+        assert_eq!(
+            minimum.lowest_accepted(past_own_reads),
+            1_000_000_000 - 1_000
+        );
+    }
+
+    #[test]
+    fn a_shared_price_applies_only_while_its_read_is_recent() {
+        let now = Instant::now();
+        let wall_now = SystemTime::now();
+        let read = |ago: u64| price(1, "0.01", wall_now - Duration::from_secs(ago));
+
+        assert_eq!(
+            read(0).applies_until(now, wall_now),
+            Some(now + MIN_QUERY_FEE_STALE_AFTER)
+        );
+        assert_eq!(
+            read(100).applies_until(now, wall_now),
+            Some(now + MIN_QUERY_FEE_STALE_AFTER - Duration::from_secs(100))
+        );
+        assert_eq!(
+            read(MIN_QUERY_FEE_STALE_AFTER.as_secs()).applies_until(now, wall_now),
+            None
+        );
+    }
+
+    #[test]
+    fn replicas_read_the_messages_they_send_each_other() {
+        let read_at = UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+        let latest_possible_round = (1 << 80) - 1;
+        for message in [
+            Message::Price(price(latest_possible_round, "0.01353404", read_at)),
+            Message::Request,
+        ] {
+            assert_eq!(
+                Message::from_payload(&message.to_payload()).unwrap(),
+                message
+            );
+        }
+
+        let no_price = r#"{"kind":"price","round":"1","usd_per_grt":"0","read_at_ms":0}"#;
+        assert!(Message::from_payload(no_price).is_err());
+        assert!(Message::from_payload("not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_replica_whose_reads_fail_uses_the_price_another_replica_read() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let server = price_feed_rpc(ARBITRUM_ONE_CHAIN_ID).await;
+        let config = |rpc_url: String| MinQueryFeeConfig {
+            usd: usd("0.00001"),
+            rpc_url: Some(rpc_url.parse().unwrap()),
+            fixed_grt_price_usd: None,
+        };
+        let has_minimum = |minimum: &Minimum| minimum.current.is_some();
+
+        let healthy =
+            MinQueryFee::start(Some(&config(server.uri())), u128::MAX, test_db.pool.clone());
+        healthy.0.clone().wait_for(has_minimum).await.unwrap();
+        let failing = MinQueryFee::start(
+            Some(&config(closed_port_url("/rpc"))),
+            u128::MAX,
+            test_db.pool.clone(),
+        );
+
+        // The failing replica asks for the price once it listens. Asking again here as well keeps
+        // the test from depending on which replica starts listening first.
+        let mut receiver = failing.0.clone();
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    result = receiver.wait_for(has_minimum) => break result.map(|_| ()),
+                    _ = sleep(Duration::from_millis(500)) => {
+                        share(&test_db.pool, &Message::Request).await;
+                    }
+                }
+            }
+        })
+        .await;
+        received
+            .expect("the failing replica should receive the price within 10 seconds")
+            .unwrap();
+        assert_eq!(failing.cost_model(), healthy.cost_model());
+        assert!(!failing.0.borrow().is_stale(Instant::now()));
     }
 }
