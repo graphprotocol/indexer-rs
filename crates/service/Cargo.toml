@@ -18,6 +18,7 @@ profiler = { path = "../profiler", optional = true }
 anyhow = { workspace = true }
 prometheus = { workspace = true }
 reqwest = { workspace = true }
+rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
 thiserror.workspace = true

@@ -581,7 +581,7 @@ fn create_http_client(
     timeout: Duration,
     tcp_nodelay: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    indexer_monitor::http_client_builder()
         .tcp_nodelay(tcp_nodelay)
         .timeout(timeout)
         .build()
@@ -927,6 +927,69 @@ mod tests {
 
         // Assert
         assert_eq!(result, "0.123456789012345678");
+    }
+
+    /// The HTTP client must speak TLS to an https:// URL, such as a network subgraph behind a
+    /// gateway. Without a TLS backend, reqwest refuses every https:// URL before connecting.
+    #[tokio::test]
+    async fn test_http_client_starts_tls_for_https_urls() {
+        // Arrange: a local server that keeps the first byte the client sends, then hangs up.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_byte = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncReadExt::read_u8(&mut socket).await.unwrap()
+        });
+        let client = create_http_client(Duration::from_secs(5), true).unwrap();
+
+        // Act
+        let result = client.get(format!("https://{addr}/")).send().await;
+
+        // Assert: the request fails, as the server hangs up, but only once a TLS handshake has
+        // begun. Every TLS handshake opens with a record of type 0x16.
+        let error = format!("{:?}", result.expect_err("the server hangs up"));
+        assert!(!error.contains("scheme is not http"), "no TLS: {error}");
+        let first_byte = tokio::time::timeout(Duration::from_secs(5), first_byte)
+            .await
+            .expect("the client never connected")
+            .unwrap();
+        assert_eq!(first_byte, 0x16, "not a TLS handshake");
+    }
+
+    /// Builds the HTTP client. The next test runs this on its own, in a process that finds no CA
+    /// certificates on the system.
+    #[test]
+    #[ignore = "run by test_http_client_builds_without_system_ca_certificates"]
+    fn build_http_client_without_system_ca_certificates() {
+        create_http_client(Duration::from_secs(5), true).unwrap();
+    }
+
+    /// A host or image without a CA bundle must still get an HTTP client. Otherwise the service
+    /// cannot start, even when every URL it uses is plain http.
+    #[test]
+    fn test_http_client_builds_without_system_ca_certificates() {
+        // Arrange: this test binary again, in a child process so the empty CA settings stay there.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "service::tests::build_http_client_without_system_ca_certificates",
+            ])
+            .args(["--ignored", "--nocapture"])
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env_remove("SSL_CERT_DIR");
+
+        // Act
+        let output = child.output().unwrap();
+
+        // Assert
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the client was not built: {stdout}"
+        );
     }
 
     #[test]
