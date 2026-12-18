@@ -208,10 +208,10 @@ curl -X POST \
 ## Cost server - read-only graphql query
 
 ```bash
-curl -X GET \
+curl -X POST \
   -H 'Content-Type: application/json' \
   --data '{"query": "{ costModels(deployments: [\"Qmb5Ysp5oCUXhLA8NmxmYKDAX2nCMnh7Vvb5uffb9n5vss\"]) { deployment model variables }} "}' \
-  http://localhost:7300/cost
+  http://localhost:7600/cost
 ```
 
 ```json

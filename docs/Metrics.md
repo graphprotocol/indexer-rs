@@ -21,10 +21,10 @@
 
 | Metric Name                                 | Description                                                                                 | Labels          |
 |---------------------------------------------|---------------------------------------------------------------------------------------------|-----------------|
-| `indexer_cost_model_seconds_bucket`         | Histogram buckets for the duration of individual `cost_model` queries, in seconds.          | deployment      |
-| `indexer_cost_model_seconds_count`          | Total number of `cost_model` queries processed.                                             | deployment      |
-| `indexer_cost_model_seconds_sum`            | Total duration of all `cost_model` queries processed, in seconds.                           | deployment      |
-| `indexer_cost_model_failed_total`           | Total number of failed `cost_model` queries.                                                | deployment      |
+| `indexer_cost_model_seconds_bucket`         | Histogram buckets for the duration of individual `cost_model` queries, in seconds.          | -               |
+| `indexer_cost_model_seconds_count`          | Total number of `cost_model` queries processed.                                             | -               |
+| `indexer_cost_model_seconds_sum`            | Total duration of all `cost_model` queries processed, in seconds.                           | -               |
+| `indexer_cost_model_failed_total`           | Total number of failed `cost_model` queries.                                                | -               |
 | `indexer_cost_model_invalid_total`          | Total number of `cost_model` queries with invalid deployment IDs.                           | -               |
 | `indexer_cost_model_batch_seconds_bucket`   | Histogram buckets for the duration of batch `cost_model` queries, in seconds.               | -               |
 | `indexer_cost_model_batch_seconds_count`    | Total number of batch `cost_model` queries processed.                                       | -               |
