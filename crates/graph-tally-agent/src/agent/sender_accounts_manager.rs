@@ -1075,7 +1075,8 @@ mod tests {
     };
     use crate::{
         agent::{
-            sender_account::SenderAccountMessage, sender_accounts_manager::handle_notification,
+            sender_account::{SenderAccountConfig, SenderAccountMessage},
+            sender_accounts_manager::handle_notification,
         },
         test::{
             actors::{DummyActor, MockSenderAccount, MockSenderAllocation, TestableActor},
@@ -1475,8 +1476,11 @@ mod tests {
             .unwrap()
     }
 
-    /// Stands in for the manager's own actor when a test calls its handlers directly.
-    struct ManagerStandIn;
+    /// Stands in for the manager's own actor when a test calls its handlers directly, and passes
+    /// on every message the handlers send it.
+    struct ManagerStandIn {
+        messages: mpsc::Sender<SenderAccountsManagerMessage>,
+    }
 
     #[async_trait::async_trait]
     impl Actor for ManagerStandIn {
@@ -1491,12 +1495,35 @@ mod tests {
         ) -> Result<Self::State, ActorProcessingErr> {
             Ok(())
         }
+
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            self.messages.send(message).await?;
+            Ok(())
+        }
     }
 
-    #[tokio::test]
-    async fn test_sender_restart_returns_error_when_database_is_unreachable() {
-        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
-        let (manager, _) = Actor::spawn(None, ManagerStandIn, ()).await.unwrap();
+    async fn spawn_manager_stand_in() -> (
+        ActorRef<SenderAccountsManagerMessage>,
+        mpsc::Receiver<SenderAccountsManagerMessage>,
+    ) {
+        let (messages, received) = mpsc::channel(10);
+        let (manager, _) = Actor::spawn(None, ManagerStandIn { messages }, ())
+            .await
+            .unwrap();
+        (manager, received)
+    }
+
+    /// Reports that the sender's SenderAccount failed, as ractor does to the manager.
+    async fn report_failed_sender_account(
+        manager: ActorRef<SenderAccountsManagerMessage>,
+        state: &mut State,
+        prefix: &str,
+    ) -> Result<(), ActorProcessingErr> {
         let (failed_sender, _) = Actor::spawn(
             Some(format!("{prefix}:horizon:{}", SENDER.1)),
             DummyActor,
@@ -1504,19 +1531,50 @@ mod tests {
         )
         .await
         .unwrap();
+        failed_sender.stop_and_wait(None, None).await.unwrap();
 
-        let result = SenderAccountsManager
+        SenderAccountsManager
             .handle_supervisor_evt(
                 manager,
                 SupervisionEvent::ActorFailed(failed_sender.get_cell(), "sender failed".into()),
-                &mut state,
+                state,
             )
-            .await;
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_sender_restart_is_retried_when_database_is_unreachable() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        let result = report_failed_sender_account(manager, &mut state, &prefix).await;
 
         assert!(
-            result.is_err(),
-            "A failed database lookup during a sender restart should stop the manager with an error"
+            result.is_ok(),
+            "A failed database lookup during a sender restart should not stop the manager"
         );
+        tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("The manager should schedule another restart attempt")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_sender_restart_is_retried_when_database_lookup_times_out() {
+        let (prefix, mut state) = create_state(unreachable_pgpool()).await;
+        state.config = Box::leak(Box::new(SenderAccountConfig {
+            tap_sender_timeout: Duration::from_millis(100),
+            ..state.config.clone()
+        }));
+        let (manager, mut received) = spawn_manager_stand_in().await;
+
+        let result = report_failed_sender_account(manager, &mut state, &prefix).await;
+
+        assert!(result.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("The manager should schedule another restart attempt after a timeout")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1545,6 +1603,7 @@ mod tests {
             "Startup should retry and then fail with an error, got: {message}"
         );
     }
+
     #[tokio::test]
     async fn test_pending_sender_allocations_returns_error_when_database_is_unreachable() {
         let (_, state) = create_state(unreachable_pgpool()).await;
