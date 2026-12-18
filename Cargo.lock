@@ -4571,7 +4571,6 @@ dependencies = [
  "ipfs-api-backend-hyper",
  "prometheus",
  "prost 0.14.6",
- "rand 0.8.6",
  "reqwest 0.12.24",
  "serde",
  "serde_json",
