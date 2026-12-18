@@ -2149,4 +2149,37 @@ mod tests {
             "Denying a sender should return an error when the database cannot be reached"
         );
     }
+    #[tokio::test]
+    async fn test_sender_account_that_fails_to_start_leaves_no_tasks_running() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (allocations_tx, allocations_rx) = watch::channel(HashMap::new());
+        state.indexer_allocations = allocations_rx;
+        let (_escrow_tx, escrow_rx) = watch::channel(state.escrow_accounts_v2.borrow().clone());
+        state.escrow_accounts_v2 = escrow_rx;
+        let supervisor = DummyActor::spawn().await;
+        // Let the test aggregator servers start their own tasks before counting.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runtime = tokio::runtime::Handle::current();
+        let tasks_before = runtime.metrics().num_alive_tasks();
+
+        // The SenderAccount cannot read the denylist without a database, so it fails to start.
+        state
+            .create_sender_account(supervisor.get_cell(), SENDER.1, HashSet::new())
+            .await
+            .unwrap_err();
+        // The sender's own allocations watcher stops at an update once nothing reads it, and the
+        // network subgraph sends 1 every poll.
+        let tasks_stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.metrics().num_alive_tasks() > tasks_before {
+                allocations_tx.send(HashMap::new()).unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            tasks_stopped.is_ok(),
+            "{} tasks of the failed SenderAccount are still running",
+            runtime.metrics().num_alive_tasks() - tasks_before
+        );
+    }
 }
