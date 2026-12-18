@@ -4835,7 +4835,6 @@ dependencies = [
  "indexer-watcher",
  "insta",
  "ipnet",
- "itertools 0.14.0",
  "pin-project 1.2.0",
  "profiler",
  "prometheus",
@@ -4861,7 +4860,6 @@ dependencies = [
  "tower_governor",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "wiremock",
 ]
 
