@@ -547,7 +547,7 @@ pub async fn validate_and_create_rca(
 
     // Files graph-node resolves at deploy time must be retrievable now, or accepting
     // creates an agreement the indexer can never serve. Checked last so cheaper
-    // rejections come first; in parallel, within what remains of the IPFS budget.
+    // rejections come first; a few at a time, within what remains of the IPFS budget.
     let linked_files = manifest.linked_files();
     if linked_files.len() > ipfs::MAX_LINKED_FILES {
         return Err(DipsError::TooManyLinkedFiles {
@@ -559,18 +559,28 @@ pub async fn validate_and_create_rca(
         let remaining = ipfs::IPFS_PHASE_BUDGET
             .saturating_sub(ipfs_phase_start.elapsed())
             .max(ipfs::IPFS_FILE_PHASE_FLOOR);
+        let verified = std::sync::atomic::AtomicUsize::new(0);
         tokio::time::timeout(
             remaining,
-            futures::stream::iter(linked_files.iter().map(Ok))
-                .try_for_each_concurrent(ipfs::IPFS_VERIFY_CONCURRENCY, |file| {
-                    ipfs_fetcher.verify_file(file)
-                }),
+            futures::stream::iter(linked_files.iter().map(Ok)).try_for_each_concurrent(
+                ipfs::IPFS_VERIFY_CONCURRENCY,
+                |file| {
+                    let verified = &verified;
+                    async move {
+                        ipfs_fetcher.verify_file(file).await?;
+                        verified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok::<(), DipsError>(())
+                    }
+                },
+            ),
         )
         .await
         .map_err(|_| {
             DipsError::SubgraphManifestUnavailable(format!(
-                "{deployment_id}: linked files not verified within the {}s IPFS budget",
-                ipfs::IPFS_PHASE_BUDGET.as_secs()
+                "{deployment_id}: verified {} of {} linked files in the {}s left of the IPFS budget",
+                verified.load(std::sync::atomic::Ordering::Relaxed),
+                linked_files.len(),
+                remaining.as_secs()
             ))
         })??;
     }
