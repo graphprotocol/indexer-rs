@@ -1,13 +1,10 @@
 ########################################################################
 # Build image
-FROM node:26.15-bookworm-slim as build
+FROM node:24.24-bookworm-slim as build
 
 ENV NODE_ENV production
 
 RUN apt-get update && apt-get install -y python3 build-essential git curl
-
-# Node images stopped bundling yarn at Node 26
-RUN npm install -g yarn@1.22.22
 
 WORKDIR /opt
 
@@ -23,14 +20,11 @@ RUN yarn --frozen-lockfile --non-interactive --production=false
 
 ########################################################################
 # Runtime image
-FROM node:26.15-bookworm-slim
+FROM node:24.24-bookworm-slim
 
 ENV NODE_ENV production
 
 RUN apt-get update && apt-get install -y python3 build-essential git curl
-
-# Node images stopped bundling yarn at Node 26
-RUN npm install -g yarn@1.22.22
 
 # Install Rust (may be needed for dependencies)
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs > /tmp/rustup.sh && sh /tmp/rustup.sh -y
