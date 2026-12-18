@@ -12,7 +12,7 @@ use base64::prelude::*;
 use graph_tally_aggregator::grpc;
 use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
 use prost::Message;
-use rand::{rng, Rng};
+use rand::{rng, RngExt};
 use rdkafka::{
     config::ClientConfig,
     producer::{BaseRecord, DefaultProducerContext, ThreadedProducer},

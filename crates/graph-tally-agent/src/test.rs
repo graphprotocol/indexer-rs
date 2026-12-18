@@ -15,7 +15,7 @@ use graph_tally_aggregator::{server::run_server, signers::SignerRegistry};
 use graph_tally_core::signed_message::Eip712SignedMessage;
 use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use ractor::{concurrency::JoinHandle, Actor, ActorRef};
-use rand::{distr::Alphanumeric, rng, Rng};
+use rand::{distr::Alphanumeric, rng, RngExt};
 use reqwest::Url;
 use sqlx::{types::BigDecimal, PgPool, Row};
 use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
