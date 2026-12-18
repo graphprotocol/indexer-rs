@@ -65,3 +65,62 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use reqwest::{header, StatusCode};
+    use tower_http::validate_request::ValidateRequest;
+
+    use super::Bearer;
+
+    const TOKEN: &str = "free-query-token";
+
+    fn request_with_authorization(value: Option<&str>) -> Request<Body> {
+        let mut request = Request::new(Body::empty());
+        if let Some(value) = value {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        request
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_token() {
+        let bearer = Bearer::<Body>::new(TOKEN);
+
+        let debug = format!("{bearer:?}");
+
+        assert!(!debug.contains(TOKEN), "{debug}");
+    }
+
+    #[test]
+    fn accepts_the_right_token() {
+        let mut bearer = Bearer::<Body>::new(TOKEN);
+        let mut request = request_with_authorization(Some(&format!("Bearer {TOKEN}")));
+
+        assert!(bearer.validate(&mut request).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_wrong_or_missing_token() {
+        let mut bearer = Bearer::<Body>::new(TOKEN);
+        let longer = format!("Bearer {TOKEN}x");
+        let shorter = format!("Bearer {}", &TOKEN[1..]);
+
+        for value in [
+            None,
+            Some("Bearer wrong-token"),
+            Some(&longer),
+            Some(&shorter),
+            Some(TOKEN),
+        ] {
+            let mut request = request_with_authorization(value);
+
+            let response = bearer.validate(&mut request).unwrap_err();
+
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{value:?}");
+        }
+    }
+}
