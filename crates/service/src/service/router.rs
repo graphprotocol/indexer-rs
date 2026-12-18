@@ -109,6 +109,7 @@ impl ServiceRouter {
             max_cost_model_batch_size,
             max_request_body_size,
             max_status_request_body_size,
+            max_response_body_size,
             ..
         } = self.service;
 
@@ -247,7 +248,10 @@ impl ServiceRouter {
 
             handler = handler
                 // create attestation
-                .route_layer(from_fn(attestation_middleware))
+                .route_layer(from_fn_with_state(
+                    max_response_body_size,
+                    attestation_middleware,
+                ))
                 // inject signer
                 .route_layer(from_fn_with_state(attestation_state, signer_middleware));
 
@@ -356,7 +360,7 @@ impl ServiceRouter {
         // data layer
         let data_routes = Router::new()
             .route("/subgraphs/id/{id}", post_request_handler)
-            .with_state(graphnode_state.clone());
+            .with_state((graphnode_state.clone(), max_response_body_size));
 
         // If url_prefix == "/", use merge; otherwise, it's safe to nest
         let subgraphs_route = if url_prefix == "/" {

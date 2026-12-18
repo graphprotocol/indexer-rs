@@ -14,23 +14,12 @@ use crate::{error::SubgraphServiceError, middleware::AttestationInput, service::
 const GRAPH_ATTESTABLE: &str = "graph-attestable";
 const GRAPH_INDEXED: &str = "graph-indexed";
 
-/// Handles paid query requests by forwarding them to graph-node and wrapping the response.
-///
-/// # Response Status Code Behavior
-///
-/// This handler intentionally returns HTTP 200 OK regardless of the graph-node's response
-/// status code. This is a design decision for the TAP (Timeline Aggregation Protocol) flow:
-///
-/// - The gateway expects a consistent 200 OK response with the GraphQL response wrapped
-///   in the `IndexerResponsePayload` format (via attestation middleware)
-/// - GraphQL errors are conveyed in the response body, not via HTTP status codes
-/// - The graph-node's status code is not propagated to maintain protocol compatibility
-///
-/// This differs from `static_subgraph_request_handler` which preserves status codes
-/// for non-paid, direct subgraph queries.
+/// Forwards a paid query to graph-node and returns its reply, refusing one over the size limit.
+/// The reply goes out as 200 OK whatever graph-node's status, since the gateway expects 200 with
+/// the body wrapped by the attestation middleware; `static_subgraph_request_handler` keeps it.
 pub async fn request_handler(
     Path(deployment): Path<DeploymentId>,
-    State(state): State<GraphNodeState>,
+    State((state, max_response_body_size)): State<(GraphNodeState, usize)>,
     req: String,
 ) -> Result<impl IntoResponse, SubgraphServiceError> {
     tracing::trace!(deployment = %deployment, "Handling request for deployment");
@@ -55,10 +44,7 @@ pub async fn request_handler(
         .is_some_and(|value| value.to_str().map(|value| value == "true").unwrap_or(false));
 
     let graph_indexed = response.headers().get(GRAPH_INDEXED).cloned();
-    let body = response
-        .text()
-        .await
-        .map_err(SubgraphServiceError::QueryForwardingError)?;
+    let body = read_reply(response, max_response_body_size).await?;
     let attestation_input = if attestable {
         AttestationInput::Attestable { req }
     } else {
@@ -73,6 +59,30 @@ pub async fn request_handler(
     }
 
     Ok(response)
+}
+
+async fn read_reply(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<String, SubgraphServiceError> {
+    let expected_length = response.content_length().unwrap_or(0);
+    if expected_length > limit as u64 {
+        return Err(SubgraphServiceError::ResponseTooLarge(limit));
+    }
+    let mut body = Vec::with_capacity(expected_length as usize);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(SubgraphServiceError::QueryForwardingError)?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(SubgraphServiceError::ResponseTooLarge(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // Invalid UTF-8 is replaced rather than refused, as reqwest's `text()` did before.
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -96,7 +106,7 @@ mod tests {
 
     const QUERY: &str = r#"{"query":"{ _meta { block { number } } }"}"#;
 
-    fn paid_query_router(graph_node_url: Url, _max_response_body_size: usize) -> Router {
+    fn paid_query_router(graph_node_url: Url, max_response_body_size: usize) -> Router {
         let state = GraphNodeState {
             graph_node_client: reqwest::Client::new(),
             graph_node_status_url: graph_node_url.join("/status").unwrap(),
@@ -104,7 +114,7 @@ mod tests {
         };
         Router::new()
             .route("/subgraphs/id/{id}", post(request_handler))
-            .with_state(state)
+            .with_state((state, max_response_body_size))
     }
 
     async fn graph_node_replying(reply: &str) -> MockServer {

@@ -360,6 +360,9 @@ impl Config {
         if self.service.max_status_request_body_size == 0 {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
         }
+        if self.service.max_response_body_size == 0 {
+            return Err("service.max_response_body_size must be greater than 0".to_string());
+        }
         if self.service.max_status_request_body_size > self.service.max_request_body_size {
             tracing::warn!(
                 "`service.max_status_request_body_size` ({}) is larger than \
@@ -714,6 +717,10 @@ pub struct ServiceConfig {
     /// Default: 32KB (32_768 bytes)
     #[serde(default = "default_max_status_request_body_size")]
     pub max_status_request_body_size: usize,
+    /// Largest graph-node reply to a paid query, in bytes; a larger reply is refused.
+    /// Default: 50MB (52_428_800 bytes), the size above which the gateway discards a reply.
+    #[serde(default = "default_max_response_body_size")]
+    pub max_response_body_size: usize,
 }
 
 fn default_max_cost_model_batch_size() -> usize {
@@ -729,6 +736,11 @@ fn default_max_request_body_size() -> usize {
 /// Default max status request body size: 32KB
 fn default_max_status_request_body_size() -> usize {
     32 * 1024
+}
+
+/// Default max graph-node reply size: 50MB
+fn default_max_response_body_size() -> usize {
+    50 * 1024 * 1024
 }
 
 #[serde_as]

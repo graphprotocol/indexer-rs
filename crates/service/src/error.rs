@@ -112,6 +112,10 @@ pub enum SubgraphServiceError {
     InvalidDeployment(DeploymentId),
     #[error("Failed to process query: {0}")]
     QueryForwardingError(#[source] reqwest::Error),
+    #[error(
+        "Graph-node reply is larger than the {0} bytes allowed by service.max_response_body_size"
+    )]
+    ResponseTooLarge(usize),
 }
 
 impl StatusCodeExt for SubgraphServiceError {
@@ -120,7 +124,7 @@ impl StatusCodeExt for SubgraphServiceError {
         match self {
             InvalidStatusQuery(_) | UnsupportedStatusQueryFields(_) => StatusCode::BAD_REQUEST,
             InvalidDeployment(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            StatusQueryError(_) => StatusCode::BAD_GATEWAY,
+            StatusQueryError(_) | ResponseTooLarge(_) => StatusCode::BAD_GATEWAY,
             QueryForwardingError(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
