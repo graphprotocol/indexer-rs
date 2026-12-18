@@ -23,3 +23,31 @@ pub async fn connect(config: indexer_config::DatabaseConfig) -> PgPool {
         .await
         .expect("Could not connect to DATABASE_URL")
 }
+
+#[cfg(test)]
+mod tests {
+    use indexer_config::DatabaseConfig;
+    use reqwest::Url;
+
+    use super::connect;
+
+    #[tokio::test(start_paused = true)]
+    async fn test_connect_does_not_panic_when_database_is_unreachable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = DatabaseConfig::PostgresUrl {
+            postgres_url: Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+                .unwrap(),
+        };
+
+        let outcome = tokio::spawn(connect(config)).await;
+
+        assert!(
+            outcome.is_ok(),
+            "Connecting to a database that is not up yet should not panic"
+        );
+    }
+}
