@@ -97,9 +97,19 @@ pub const STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL: Duration = Duration::fr
 // TAP RECEIPT PROCESSING
 // =============================================================================
 
-/// How long after the service starts receipts may pay less than the minimum query fee. Gateways
-/// read /cost about every 30 seconds, and replicas restarted one by one serve different fees.
+/// How often the service reads the price of GRT to keep the minimum query fee in US dollars.
+pub const GRT_PRICE_READ_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a read of the price of GRT may take before it counts as failed.
+pub const GRT_PRICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long receipts may still pay a minimum query fee after it was replaced. Gateways read /cost
+/// about every 30 seconds, and a replica that misses 1 price read serves its old fee for 2 minutes.
 pub const MIN_QUERY_FEE_GRACE_PERIOD: Duration = Duration::from_secs(180);
+
+/// How old a replica's last good price read may be before it accepts any fee: 2 read intervals
+/// and a read timeout, so 2 failed reads in a row. Other replicas may serve a lower fee by then.
+pub const MIN_QUERY_FEE_STALE_AFTER: Duration = Duration::from_secs(130);
 
 /// Maximum number of receipts that can be queued for storage.
 ///

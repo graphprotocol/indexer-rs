@@ -154,8 +154,11 @@ max_receipt_value_grt = "0.001" # 0.001 GRT. We use strings to prevent rounding 
 [service.min_query_fee]
 # US dollars per query. Use a string to prevent rounding errors.
 usd = "0.00001"
-# The price of 1 GRT in US dollars, which turns the fee into GRT.
-fixed_grt_price_usd = "0.0135"
+# An Arbitrum One RPC. The service reads Chainlink's GRT/USD price feed through it once a minute.
+rpc_url = "https://arb1.arbitrum.io/rpc"
+# On a network without that price feed, such as a testnet, set a fixed price of 1 GRT in US
+# dollars instead of rpc_url.
+# fixed_grt_price_usd = "0.0135"
 
 ################################################
 # Specific configurations to graph-tally-agent #
