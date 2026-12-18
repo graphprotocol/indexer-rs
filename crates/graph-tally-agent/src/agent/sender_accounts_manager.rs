@@ -876,13 +876,15 @@ async fn new_receipts_watcher(
     escrow_accounts_rx: Receiver<EscrowAccounts>,
     prefix: Option<String>,
 ) {
-    pglistener
-        .listen("tap_horizon_receipt_notification")
-        .await
-        .expect(
-            "should be able to subscribe to Postgres Notify events on the channel \
-            'tap_horizon_receipt_notification'",
+    if let Err(error) = pglistener.listen("tap_horizon_receipt_notification").await {
+        tracing::error!(
+            %error,
+            "Could not subscribe to Postgres Notify events on the channel \
+            'tap_horizon_receipt_notification', stopping the manager"
         );
+        kill_manager(&actor_cell).await;
+        return;
+    }
 
     tracing::info!(
         "New receipts watcher started and listening for Horizon notifications, prefix: {:?}",
@@ -935,12 +937,16 @@ async fn new_receipts_watcher(
             }
         }
     }
-    // shutdown the whole system
-    actor_cell
-        .kill_and_wait(None)
-        .await
-        .expect("Failed to kill manager.");
-    tracing::error!("Manager killed");
+    kill_manager(&actor_cell).await;
+}
+
+/// Kills the manager when the receipts watcher stops, so the agent exits with an error and its
+/// supervisor restarts it.
+async fn kill_manager(manager: &ActorCell) {
+    match manager.kill_and_wait(None).await {
+        Ok(()) => tracing::error!("Manager killed"),
+        Err(error) => tracing::error!(%error, "Failed to kill the manager"),
+    }
 }
 
 /// Handles a new detected [NewReceiptNotification] and routes to proper
