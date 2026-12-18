@@ -391,8 +391,8 @@ async fn keep_up_to_date(
                 continue;
             }
         };
-        match offer(&sender, &usd, price.clone(), "this replica") {
-            Offer::Used => share(&database, &Message::Price(price)).await,
+        match use_and_share(&sender, &usd, &database, price.clone()).await {
+            Offer::Used => {}
             Offer::Older => tracing::debug!(
                 round = price.round,
                 "Kept the price of GRT from a later round than this read"
@@ -427,8 +427,6 @@ async fn follow_other_replicas(database: PgPool, usd: BigDecimal, sender: watch:
             }
         }
     };
-    // A replica that has just started may fail to read the price itself.
-    share(&database, &Message::Request).await;
     loop {
         let notification = match recv_notification(&mut listener, RECONNECT_DELAY).await {
             Ok(notification) => notification,
@@ -468,10 +466,27 @@ async fn follow_other_replicas(database: PgPool, usd: BigDecimal, sender: watch:
     }
 }
 
+/// Listens for what other replicas send, then asks them for the price they use, since a replica
+/// that has just started may fail to read it itself.
 async fn listen(database: &PgPool) -> sqlx::Result<PgListener> {
     let mut listener = PgListener::connect_with(database).await?;
     listener.listen(PRICE_CHANNEL).await?;
+    share(database, &Message::Request).await;
     Ok(listener)
+}
+
+/// Uses `price`, read by this replica, and sends it to the other replicas if it is used.
+async fn use_and_share(
+    sender: &watch::Sender<Minimum>,
+    usd: &BigDecimal,
+    database: &PgPool,
+    price: Price,
+) -> Offer {
+    let offered = offer(sender, usd, price.clone(), "this replica");
+    if offered == Offer::Used {
+        share(database, &Message::Price(price)).await;
+    }
+    offered
 }
 
 /// Sends `message` to every replica that shares `database`, this one included.
@@ -1072,9 +1087,57 @@ mod tests {
         assert!(Message::from_payload("not json").is_err());
     }
 
+    /// The next message on `listener`, or a panic after 10 seconds.
+    async fn next_message(listener: &mut PgListener) -> Message {
+        let notification = tokio::time::timeout(Duration::from_secs(10), listener.recv())
+            .await
+            .expect("a message should arrive within 10 seconds")
+            .unwrap();
+        Message::from_payload(notification.payload()).unwrap()
+    }
+
+    async fn listen_as_another_replica(database: &PgPool) -> PgListener {
+        let mut listener = PgListener::connect_with(database).await.unwrap();
+        listener.listen(PRICE_CHANNEL).await.unwrap();
+        listener
+    }
+
+    #[tokio::test]
+    async fn a_replica_sends_the_others_each_price_it_uses() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let mut other_replica = listen_as_another_replica(&test_db.pool).await;
+        let (sender, _receiver) = watch::channel(Minimum::default());
+
+        // Messages carry the read time to the millisecond.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let read = price(
+            7,
+            "0.01353404",
+            UNIX_EPOCH + Duration::from_millis(now_ms as u64),
+        );
+        let offered = use_and_share(&sender, &usd("0.00001"), &test_db.pool, read.clone()).await;
+
+        assert_eq!(offered, Offer::Used);
+        assert_eq!(next_message(&mut other_replica).await, Message::Price(read));
+    }
+
+    #[tokio::test]
+    async fn a_starting_replica_asks_the_others_for_the_price_they_use() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let mut other_replica = listen_as_another_replica(&test_db.pool).await;
+
+        let _listener = listen(&test_db.pool).await.unwrap();
+
+        assert_eq!(next_message(&mut other_replica).await, Message::Request);
+    }
+
     #[tokio::test]
     async fn a_replica_whose_reads_fail_uses_the_price_another_replica_read() {
         let test_db = test_assets::setup_shared_test_db().await;
+        let mut observer = listen_as_another_replica(&test_db.pool).await;
         let server = price_feed_rpc(ARBITRUM_ONE_CHAIN_ID).await;
         let config = |rpc_url: String| MinQueryFeeConfig {
             usd: usd("0.00001"),
@@ -1085,30 +1148,22 @@ mod tests {
 
         let healthy =
             MinQueryFee::start(Some(&config(server.uri())), u128::MAX, test_db.pool.clone());
+        // The healthy replica asks for the price once it listens, so it hears the next request.
+        while next_message(&mut observer).await != Message::Request {}
         healthy.0.clone().wait_for(has_minimum).await.unwrap();
+
         let failing = MinQueryFee::start(
             Some(&config(closed_port_url("/rpc"))),
             u128::MAX,
             test_db.pool.clone(),
         );
-
-        // The failing replica asks for the price once it listens. Asking again here as well keeps
-        // the test from depending on which replica starts listening first.
-        let mut receiver = failing.0.clone();
-        let received = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                tokio::select! {
-                    result = receiver.wait_for(has_minimum) => break result.map(|_| ()),
-                    _ = sleep(Duration::from_millis(500)) => {
-                        share(&test_db.pool, &Message::Request).await;
-                    }
-                }
-            }
-        })
-        .await;
-        received
-            .expect("the failing replica should receive the price within 10 seconds")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            failing.0.clone().wait_for(has_minimum),
+        )
+        .await
+        .expect("the failing replica should receive the price within 10 seconds")
+        .unwrap();
         assert_eq!(failing.cost_model(), healthy.cost_model());
         assert!(!failing.0.borrow().is_stale(Instant::now()));
     }
