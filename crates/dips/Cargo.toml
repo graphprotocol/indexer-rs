@@ -14,6 +14,7 @@ rpc = [
     "dep:bytes",
     "dep:graph-networks-registry",
     "dep:serde",
+    "dep:serde_json",
     "dep:serde_yaml",
     "dep:prometheus",
     "dep:governor",
@@ -24,6 +25,7 @@ db = [
     "dep:indexer-query",
     "dep:graph-networks-registry",
     "dep:serde",
+    "dep:serde_json",
     "dep:serde_yaml",
     "dep:prometheus",
 ]
@@ -41,6 +43,7 @@ indexer-query = { path = "../query", optional = true }
 thiserror.workspace = true
 graph-networks-registry = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 prometheus = { workspace = true, optional = true }
 
@@ -65,6 +68,7 @@ graph-networks-registry.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-test = "0.2.5"
 wiremock.workspace = true
 
 [build-dependencies]

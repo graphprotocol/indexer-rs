@@ -4642,6 +4642,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-test",
  "uuid",
  "webpki-root-certs 1.0.12",
  "wiremock",

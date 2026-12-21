@@ -121,7 +121,7 @@ pub(crate) const IPFS_MAX_MANIFEST_BYTES: usize = 25 * 1024 * 1024;
 /// the cost of failing proposals whose one attempt hits a transient error.
 pub(crate) const IPFS_DURESS_THRESHOLD: usize = 200;
 
-/// Most bytes of a non-200 reply's body kept for the error message. Kubo's JSON
+/// Most bytes of a non-200 reply's body read for the local log. Kubo's JSON
 /// errors fit well inside this; the rest of a longer body is never read.
 const IPFS_ERROR_BODY_MAX_BYTES: usize = 1024;
 
@@ -267,9 +267,12 @@ impl IpfsClient {
 
         let status = response.status();
         if status != StatusCode::OK {
-            let body = error_body(response).await;
+            let reason = error_reason(response).await;
+            tracing::warn!(file = %file, %status, reason = %reason, "IPFS node refused a call");
+            // Only the status reaches the proposal's sender: a proxy in front of the node
+            // can answer with its own page, naming hosts.
             return Err(DipsError::SubgraphManifestUnavailable(format!(
-                "{file}: IPFS API returned {status}: {body}"
+                "{file}: IPFS API returned {status}"
             )));
         }
         Ok(response)
@@ -358,26 +361,35 @@ fn kubo_cat_url(url: &str) -> anyhow::Result<Url> {
     Ok(cat_url)
 }
 
-/// A request that failed in transport, with its whole chain of causes, since
-/// reqwest's own message leaves out why (refused, reset, TLS). The URL is left
-/// out because this text reaches the proposal's sender.
+/// A request that failed in transport. Its whole chain of causes goes to the local log, since
+/// reqwest's own message leaves out why (refused, reset, TLS). The sender gets only the kind:
+/// a cause can name hosts, such as a TLS error listing a certificate's names.
 fn transport_error(file: &str, error: reqwest::Error) -> DipsError {
     use std::fmt::Write;
 
+    let kind = if error.is_timeout() {
+        "the IPFS node timed out"
+    } else if error.is_connect() {
+        "could not connect to the IPFS node"
+    } else if error.is_body() || error.is_decode() {
+        "the IPFS node's reply broke off"
+    } else {
+        "the request to the IPFS node failed"
+    };
     let error = error.without_url();
-    let mut message = format!("{file}: {error}");
+    let mut cause = error.to_string();
     let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
+    while let Some(next) = source {
         // Writing to a String cannot fail.
-        let _ = write!(message, ": {cause}");
-        source = cause.source();
+        let _ = write!(cause, ": {next}");
+        source = next.source();
     }
-    DipsError::SubgraphManifestUnavailable(message)
+    tracing::warn!(file = %file, cause = %cause, "IPFS request failed");
+    DipsError::SubgraphManifestUnavailable(format!("{file}: {kind}"))
 }
 
-/// The start of a non-200 reply's body, for the error message: Kubo puts the
-/// reason there, as `{"Message": "...", "Code": 0, "Type": "error"}`.
-async fn error_body(mut response: reqwest::Response) -> String {
+/// Why the node refused a call, read from the start of its reply's body.
+async fn error_reason(mut response: reqwest::Response) -> String {
     let mut body: Vec<u8> = Vec::new();
     let mut truncated = false;
     loop {
@@ -394,12 +406,27 @@ async fn error_body(mut response: reqwest::Response) -> String {
             Err(e) => return format!("body unreadable ({})", e.without_url()),
         }
     }
-    let text = String::from_utf8_lossy(&body);
-    let text = text.trim();
-    match (text.is_empty(), truncated) {
-        (true, _) => "empty body".to_string(),
-        (false, true) => format!("{text} (truncated)"),
-        (false, false) => text.to_string(),
+    error_reason_from_body(&body, truncated)
+}
+
+/// The `Message` of Kubo's JSON error, `{"Message": "...", "Code": 0, "Type": "error"}`. Any
+/// other body, such as a proxy's HTML page, is described by its size only.
+fn error_reason_from_body(body: &[u8], truncated: bool) -> String {
+    #[derive(Deserialize)]
+    struct KuboError {
+        #[serde(rename = "Message")]
+        message: String,
+    }
+
+    if body.is_empty() {
+        return "empty body".to_string();
+    }
+    if truncated {
+        return format!("reply over {IPFS_ERROR_BODY_MAX_BYTES} bytes that is not a Kubo error");
+    }
+    match serde_json::from_slice::<KuboError>(body) {
+        Ok(error) => error.message,
+        Err(_) => format!("{}-byte reply that is not a Kubo error", body.len()),
     }
 }
 
@@ -604,6 +631,7 @@ mod test {
         Arc,
     };
 
+    use tracing_test::traced_test;
     use wiremock::{
         matchers::{method, path, query_param},
         Mock, MockBuilder, MockServer, ResponseTemplate,
@@ -611,9 +639,10 @@ mod test {
 
     use crate::{
         ipfs::{
-            DataSource, FailingIpfsFetcher, GraphManifest, IpfsClient, IpfsFetcher,
-            MockIpfsFetcher, IPFS_DURESS_THRESHOLD, IPFS_FETCH_TIMEOUT, IPFS_FILE_PHASE_FLOOR,
-            IPFS_MAX_ATTEMPTS, IPFS_MAX_MANIFEST_BYTES, IPFS_PHASE_BUDGET, IPFS_RETRY_BASE_DELAY,
+            error_reason_from_body, DataSource, FailingIpfsFetcher, GraphManifest, IpfsClient,
+            IpfsFetcher, MockIpfsFetcher, IPFS_DURESS_THRESHOLD, IPFS_FETCH_TIMEOUT,
+            IPFS_FILE_PHASE_FLOOR, IPFS_MAX_ATTEMPTS, IPFS_MAX_MANIFEST_BYTES, IPFS_PHASE_BUDGET,
+            IPFS_RETRY_BASE_DELAY,
         },
         DipsError,
     };
@@ -632,6 +661,26 @@ mod test {
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .and(query_param("arg", cid))
+    }
+
+    #[test]
+    fn error_reason_keeps_only_the_message_of_a_kubo_error() {
+        // Arrange
+        let kubo = br#"{"Message":"merkledag: not found","Code":0,"Type":"error"}"#;
+        let html = b"<html>502 Bad Gateway</html>";
+        let long = [b'a'; 1024];
+
+        // Act + Assert
+        assert_eq!(error_reason_from_body(kubo, false), "merkledag: not found");
+        assert_eq!(
+            error_reason_from_body(html, false),
+            "28-byte reply that is not a Kubo error"
+        );
+        assert_eq!(
+            error_reason_from_body(&long, true),
+            "reply over 1024 bytes that is not a Kubo error"
+        );
+        assert_eq!(error_reason_from_body(b"", false), "empty body");
     }
 
     #[test]
@@ -744,7 +793,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn non_200_reply_is_unavailable_with_the_reason_and_is_retried() {
+    #[traced_test]
+    async fn non_200_reply_is_unavailable_with_its_status_and_is_retried() {
         // Arrange
         let server = MockServer::start().await;
         kubo_cat(CID)
@@ -767,7 +817,39 @@ mod test {
         };
         assert!(message.starts_with(CID), "{message}");
         assert!(message.contains("500 Internal Server Error"), "{message}");
-        assert!(message.contains("merkledag: not found"), "{message}");
+        // Kubo's reason goes to the local log only, not to the proposal's sender.
+        assert!(!message.contains("merkledag"), "{message}");
+        assert!(logs_contain("merkledag: not found"));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_proxy_error_page_reaches_neither_the_sender_nor_the_log() {
+        // Arrange: a proxy in front of the node answers with its own page, naming a host.
+        let page = "<html><h1>502 Bad Gateway</h1>upstream ipfs-0.internal:5001</html>";
+        let server = MockServer::start().await;
+        kubo_cat(CID)
+            .respond_with(ResponseTemplate::new(502).set_body_string(page))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, IPFS_DURESS_THRESHOLD + 1);
+
+        // Act
+        let result = client.verify_file(CID).await;
+
+        // Assert
+        let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+            panic!("expected SubgraphManifestUnavailable, got {result:?}");
+        };
+        assert!(message.contains("502 Bad Gateway"), "{message}");
+        assert!(!message.contains("ipfs-0.internal"), "{message}");
+        assert!(!logs_contain("ipfs-0.internal"));
+        assert!(logs_contain(&format!(
+            "{}-byte reply that is not a Kubo error",
+            page.len()
+        )));
         server.verify().await;
     }
 
@@ -801,7 +883,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn connection_failure_names_the_cause_but_not_the_node_url() {
+    #[traced_test]
+    async fn connection_failure_tells_the_sender_its_kind_and_logs_its_cause() {
         // Arrange: a port nothing listens on once its listener is dropped.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -820,7 +903,10 @@ mod test {
             panic!("expected SubgraphManifestUnavailable, got {result:?}");
         };
         assert!(!message.contains("127.0.0.1"), "{message}");
-        assert!(message.to_lowercase().contains("connect"), "{message}");
+        assert!(message.contains("could not connect"), "{message}");
+        // The causes can name hosts, such as a TLS error listing a certificate's names.
+        assert!(!message.contains("refused"), "{message}");
+        assert!(logs_contain("Connection refused"));
     }
 
     #[test]
