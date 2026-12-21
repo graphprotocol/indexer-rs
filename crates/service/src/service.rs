@@ -30,7 +30,6 @@ use indexer_dips::{
 };
 use indexer_monitor::{DeploymentDetails, SubgraphClient};
 use ipnet::IpNet;
-use release::IndexerServiceRelease;
 use reqwest::Url;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
@@ -100,8 +99,6 @@ pub async fn run() -> anyhow::Result<()> {
         })?;
 
     // Parse basic configurations
-    build_info::build_info!(fn build_info);
-    let release = IndexerServiceRelease::from(build_info());
 
     let http_client =
         create_http_client(HTTP_CLIENT_TIMEOUT, true).context("Failed to create HTTP client")?;
@@ -228,7 +225,6 @@ pub async fn run() -> anyhow::Result<()> {
         .domain_separator_v2(domain_separator_v2.clone())
         .graph_node(config.graph_node)
         .http_client(http_client)
-        .release(release)
         .indexer(config.indexer)
         .service(config.service)
         .blockchain(config.blockchain)
