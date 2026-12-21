@@ -130,10 +130,8 @@ impl Config {
     }
 
     /// Move a deprecated `[tap]` section, from the file or `*_TAP__*` environment variables, to
-    /// `[graph_tally]`.
-    ///
-    /// A serde alias is not enough: the defaults already fill `[graph_tally]`, so a user `[tap]`
-    /// would arrive as a second copy of the same field and fail to deserialize.
+    /// `[graph_tally]`. A serde alias is not enough: the defaults already fill `[graph_tally]`, so
+    /// a user `[tap]` would arrive as a second copy of the same field and fail to deserialize.
     fn migrate_tap_section(user_config: Figment) -> Result<Figment, String> {
         if !user_config.contains("tap") {
             return Ok(user_config);
@@ -359,6 +357,9 @@ impl Config {
         }
         if self.service.max_status_request_body_size == 0 {
             return Err("service.max_status_request_body_size must be greater than 0".to_string());
+        }
+        if self.service.max_response_body_size == 0 {
+            return Err("service.max_response_body_size must be greater than 0".to_string());
         }
         if self.service.max_status_request_body_size > self.service.max_request_body_size {
             tracing::warn!(
@@ -714,6 +715,10 @@ pub struct ServiceConfig {
     /// Default: 32KB (32_768 bytes)
     #[serde(default = "default_max_status_request_body_size")]
     pub max_status_request_body_size: usize,
+    /// Largest reply from graph-node or the network subgraph that the service reads, in bytes; a
+    /// larger reply is refused. Default: 50MB (52_428_800 bytes), the gateway's limit on a reply.
+    #[serde(default = "default_max_response_body_size")]
+    pub max_response_body_size: usize,
 }
 
 fn default_max_cost_model_batch_size() -> usize {
@@ -729,6 +734,11 @@ fn default_max_request_body_size() -> usize {
 /// Default max status request body size: 32KB
 fn default_max_status_request_body_size() -> usize {
     32 * 1024
+}
+
+/// Default max graph-node reply size: 50MB
+fn default_max_response_body_size() -> usize {
+    50 * 1024 * 1024
 }
 
 #[serde_as]
@@ -2074,6 +2084,21 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("metrics.port"));
+    }
+
+    /// Test that config validation rejects a graph-node reply size limit of 0.
+    #[sealed_test(files = ["minimal-config-example.toml"])]
+    fn test_validation_rejects_zero_max_response_body_size() {
+        env::set_var("INDEXER_SERVICE_SERVICE__MAX_RESPONSE_BODY_SIZE", "0");
+        let result = Config::parse(
+            ConfigPrefix::Service,
+            Some(PathBuf::from("minimal-config-example.toml")).as_ref(),
+        );
+
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("service.max_response_body_size"));
     }
 
     // === DIPS Startup Validation Tests ===

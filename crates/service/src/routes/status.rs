@@ -14,8 +14,9 @@ use axum::{
     response::IntoResponse,
 };
 use graphql::graphql_parser::query as q;
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 
+use super::reply::read_reply_text;
 use crate::{
     constants::STATUS_QUERY_MAX_SELECTION_DEPTH, error::SubgraphServiceError,
     service::GraphNodeState,
@@ -46,11 +47,8 @@ struct StatusRequest {
     query: String,
 }
 
-/// Recursively extracts all field names from a selection set, including those
-/// inside inline fragments and fragment spreads.
-///
-/// This function prevents bypass attacks where forbidden fields are hidden inside
-/// inline fragments (`... { forbiddenField }`) or named fragment spreads (`...FragmentName`).
+/// Collects every root field name in a selection set, including those inside inline fragments
+/// and fragment spreads, so a forbidden field cannot get through hidden inside a fragment.
 fn extract_root_fields<'a>(
     selection_set: &'a q::SelectionSet<String>,
     fragments: &'a HashMap<String, q::FragmentDefinition<String>>,
@@ -106,10 +104,8 @@ fn extract_root_fields<'a>(
     Ok(fields)
 }
 
-/// Forwards GraphQL status queries to graph-node after validating allowed root fields.
-///
-/// This handler uses direct HTTP forwarding for optimal performance, avoiding
-/// the overhead of multiple serialization/deserialization layers.
+/// Forwards a status query to graph-node once its root fields are allowed, and passes the reply
+/// on as it is rather than parsing it into types and back.
 pub async fn status(
     State((state, max_request_body_size)): State<(GraphNodeState, usize)>,
     body: Bytes,
@@ -197,18 +193,16 @@ pub async fn status(
     // Check for HTTP errors
     let status = response.status();
     if !status.is_success() {
-        let text = response
-            .text()
+        let text = read_reply_text(response, state.max_response_body_size)
             .await
-            .unwrap_or_else(|_| "Failed to read error response".to_string());
+            .unwrap_or_else(|error| format!("Failed to read error response: {error}"));
         return Err(SubgraphServiceError::StatusQueryError(anyhow::anyhow!(
             "Graph node returned {status}: {text}"
         )));
     }
 
     // Return the response body after validating it's valid JSON
-    let response_body = response
-        .text()
+    let response_body = read_reply_text(response, state.max_response_body_size)
         .await
         .map_err(|e| SubgraphServiceError::StatusQueryError(e.into()))?;
 
@@ -220,8 +214,8 @@ pub async fn status(
         )));
     }
 
-    // Validate the response is valid JSON before forwarding
-    serde_json::from_str::<serde_json::Value>(&response_body).map_err(|e| {
+    // Validate the response is valid JSON before forwarding, without building a copy of it
+    serde_json::from_str::<IgnoredAny>(&response_body).map_err(|e| {
         SubgraphServiceError::StatusQueryError(anyhow::anyhow!(
             "Graph node returned invalid JSON response: {}",
             e
@@ -255,6 +249,13 @@ mod tests {
     use crate::service::GraphNodeState;
 
     async fn setup_test_router(mock_server: &MockServer) -> Router {
+        setup_test_router_with_reply_limit(mock_server, 1024 * 1024).await
+    }
+
+    async fn setup_test_router_with_reply_limit(
+        mock_server: &MockServer,
+        max_response_body_size: usize,
+    ) -> Router {
         let graph_node_status_url: Url = mock_server
             .uri()
             .parse::<Url>()
@@ -266,6 +267,7 @@ mod tests {
             graph_node_client: reqwest::Client::new(),
             graph_node_status_url,
             graph_node_query_base_url: mock_server.uri().parse().unwrap(),
+            max_response_body_size,
         };
 
         Router::new().route("/status", post(status).with_state((state, 32 * 1024)))
@@ -797,5 +799,97 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert!(json["message"].as_str().unwrap().contains("invalid"));
+    }
+
+    #[tokio::test]
+    async fn test_truncated_json_response_from_graph_node_returns_bad_gateway() {
+        let mock_server = MockServer::start().await;
+
+        // Graph-node returns 200 with JSON that stops partway through
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"data": {"indexingStatuses": [{"subgraph": "Qm123"}"#),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let app = setup_test_router(&mock_server).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph}}"}).to_string(),
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert!(json["message"].as_str().unwrap().contains("invalid"));
+    }
+
+    #[tokio::test]
+    async fn test_reply_over_the_limit_returns_bad_gateway() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"indexingStatuses": [{"subgraph": "Qm123", "health": "healthy"}]}
+            })))
+            .mount(&mock_server)
+            .await;
+        let app = setup_test_router_with_reply_limit(&mock_server, 10).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph health}}"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("10 bytes"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_error_reply_over_the_limit_is_not_passed_on() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("x".repeat(100)))
+            .mount(&mock_server)
+            .await;
+        let app = setup_test_router_with_reply_limit(&mock_server, 10).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/status")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"query": "{indexingStatuses {subgraph}}"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["message"].as_str().unwrap();
+        assert!(!message.contains("xxxxxxxxxxx"), "{message}");
+        assert!(message.contains("10 bytes"), "{message}");
     }
 }
