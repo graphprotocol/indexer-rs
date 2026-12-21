@@ -633,7 +633,7 @@ impl State {
                             failed_senders.push(sender_id);
                         }
                     }
-                    if failed_senders.is_empty() {
+                    if failed_senders.is_empty() && self.senders_awaiting_restart.is_empty() {
                         self.failed_restart_rounds = 0;
                     } else {
                         self.schedule_restart_round(myself, failed_senders);
@@ -2230,6 +2230,32 @@ mod tests {
         assert_eq!(
             state.senders_awaiting_restart,
             HashSet::from([SENDER.1, SENDER_2.1])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_other_sender_restart_keeps_the_backoff_of_a_waiting_sender() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (prefix, mut state) = create_state(test_db.pool.clone()).await;
+        state.sender_ids_v2.extend([SENDER.1, SENDER_2.1]);
+        // SENDER_2's SenderAccount failed to start in 3 rounds in a row, so it waits longer.
+        state.senders_awaiting_restart.insert(SENDER_2.1);
+        state.failed_restart_rounds = 3;
+        let (manager, _received) = spawn_manager_stand_in().await;
+
+        report_failed_sender_account(manager, &mut state, &prefix, SENDER.1)
+            .await
+            .unwrap();
+
+        let sender_account =
+            ActorRef::<SenderAccountMessage>::where_is(format!("{prefix}:horizon:{}", SENDER.1));
+        assert!(
+            sender_account.is_some(),
+            "The failed sender should restart at once"
+        );
+        assert_eq!(
+            state.failed_restart_rounds, 3,
+            "Another sender's restart should not cut the wait of a sender still waiting"
         );
     }
 }
