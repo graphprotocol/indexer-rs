@@ -319,7 +319,7 @@ async fn start_dips(
 
     tracing::info!(
         supported_networks = ?supported_networks,
-        ipfs_url = %ipfs_url,
+        ipfs_url = %ipfs_url_for_logs(ipfs_url),
         max_new_agreements_per_24h = ?max_new_agreements_per_24h,
         "DIPs configuration loaded"
     );
@@ -607,6 +607,15 @@ async fn shutdown_handler(shutdown_token: CancellationToken) {
 
     tracing::info!("Signal received, starting graceful shutdown");
     shutdown_token.cancel();
+}
+
+/// `url` without its username and password, which the IPFS client sends to the node.
+fn ipfs_url_for_logs(url: &Url) -> Url {
+    let mut url = url.clone();
+    // Both refuse only a URL with no host, which has no username or password to drop.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
 }
 
 #[cfg(test)]
@@ -1000,5 +1009,19 @@ mod tests {
 
         // Assert
         assert_eq!(result, "12345.6789");
+    }
+
+    #[test]
+    fn test_ipfs_url_for_logs_drops_the_username_and_password() {
+        // Arrange
+        let url: Url = "https://user:secret@ipfs.example:5001/ipfs/"
+            .parse()
+            .unwrap();
+
+        // Act
+        let logged = ipfs_url_for_logs(&url);
+
+        // Assert
+        assert_eq!(logged.as_str(), "https://ipfs.example:5001/ipfs/");
     }
 }

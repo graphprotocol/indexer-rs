@@ -346,10 +346,11 @@ impl IpfsClient {
 /// The Kubo RPC `cat` endpoint of the node at `url`: its scheme, host and port
 /// with the path `/api/v0/cat`. Any path, query or fragment on `url` is dropped.
 fn kubo_cat_url(url: &str) -> anyhow::Result<Url> {
-    let mut cat_url = Url::parse(url).with_context(|| format!("invalid IPFS URL {url:?}"))?;
+    // The URL stays out of these errors, since it can carry a password.
+    let mut cat_url = Url::parse(url).context("invalid IPFS URL")?;
     anyhow::ensure!(
         !cat_url.cannot_be_a_base(),
-        "IPFS URL {url:?} has no host to send API calls to"
+        "IPFS URL has no host to send API calls to"
     );
     cat_url.set_path("/api/v0/cat");
     cat_url.set_query(None);
@@ -631,6 +632,18 @@ mod test {
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .and(query_param("arg", cid))
+    }
+
+    #[test]
+    fn bad_ipfs_url_errors_leave_the_url_out() {
+        // Arrange: 1 URL that does not parse and 1 with no host, both holding a password.
+        for url in ["http://user:secret@[::1", "mailto:user:secret@example.com"] {
+            // Act
+            let error = IpfsClient::new(url, Arc::new(AtomicUsize::new(0))).unwrap_err();
+
+            // Assert
+            assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+        }
     }
 
     /// Builds the IPFS client. The next test runs this on its own, in a process that finds no
