@@ -3,7 +3,12 @@
 
 use std::string::FromUtf8Error;
 
-use axum::{body::to_bytes, extract::Request, middleware::Next, response::Response};
+use axum::{
+    body::to_bytes,
+    extract::{Request, State},
+    middleware::Next,
+    response::Response,
+};
 use indexer_attestation::AttestationSigner;
 use reqwest::StatusCode;
 use serde::Serialize;
@@ -25,31 +30,11 @@ pub struct IndexerResponsePayload {
     attestation: Option<Attestation>,
 }
 
-/// Check if the query is attestable and generates attestation
-///
-/// Executes query -> return subgraph response: (string, attestable (bool))
-/// if attestable && allocation id:
-///     - look for signer
-///     - create attestation
-///     - return response with attestation
-/// else:
-///     - return with no attestation
-///
-/// Requires AttestationSigner
-///
-/// # Response Status Code Behavior
-///
-/// This middleware wraps the inner response in `IndexerResponsePayload` and returns
-/// HTTP 200 OK regardless of the inner response's status code. This is intentional:
-///
-/// - The gateway protocol expects 200 OK with the wrapped payload format
-/// - GraphQL errors are conveyed in the `graphQLResponse` field, not via HTTP status
-/// - This maintains compatibility with the TAP payment flow where the gateway
-///   needs to parse the attestation from a successful HTTP response
-///
-/// The inner response's headers are preserved, but the status code is intentionally
-/// normalized to 200 OK for protocol compatibility.
+/// Wraps the handler's reply in `IndexerResponsePayload`, with an attestation when the reply is
+/// attestable and a signer is set. The status is always 200 OK, since the gateway reads the
+/// attestation only from a successful response; GraphQL errors travel in `graphQLResponse`.
 pub async fn attestation_middleware(
+    State(max_response_body_size): State<usize>,
     request: Request,
     next: Next,
 ) -> Result<Response, AttestationError> {
@@ -57,7 +42,7 @@ pub async fn attestation_middleware(
 
     let (parts, graphql_response) = next.run(request).await.into_parts();
     let attestation_response = parts.extensions.get::<AttestationInput>();
-    let bytes = to_bytes(graphql_response, usize::MAX).await?;
+    let bytes = to_bytes(graphql_response, max_response_body_size).await?;
     let res = String::from_utf8(bytes.into())?;
 
     let attestation = match (signer, attestation_response) {
@@ -111,8 +96,8 @@ mod attestation_tests {
     use axum::{
         body::{to_bytes, Body},
         http::{Request, Response},
-        middleware::from_fn,
-        routing::get,
+        middleware::from_fn_with_state,
+        routing::{get, MethodRouter},
         Router,
     };
     use indexer_allocation::Allocation;
@@ -128,6 +113,14 @@ mod attestation_tests {
 
     const REQUEST: &str = "request";
     const RESPONSE: &str = "response";
+    const MAX_RESPONSE_BODY_SIZE: usize = 1024;
+
+    fn app_with_limit(route: MethodRouter, max_response_body_size: usize) -> Router {
+        Router::new().route("/", route).layer(from_fn_with_state(
+            max_response_body_size,
+            attestation_middleware,
+        ))
+    }
 
     fn allocation_signer() -> (Allocation, AttestationSigner) {
         let allocation = INDEXER_ALLOCATIONS
@@ -163,7 +156,6 @@ mod attestation_tests {
     #[tokio::test]
     async fn test_create_attestation() {
         let (allocation, signer) = allocation_signer();
-        let middleware = from_fn(attestation_middleware);
 
         let handle = move |_: Request<Body>| async move {
             let mut res = Response::new(RESPONSE.to_string());
@@ -173,7 +165,7 @@ mod attestation_tests {
             res
         };
 
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         // with signer
         let res = send_request(app, Some(signer.clone())).await;
@@ -193,8 +185,7 @@ mod attestation_tests {
         let (_, signer) = allocation_signer();
         let handle = move |_: Request<Body>| async move { Response::new(RESPONSE.to_string()) };
 
-        let middleware = from_fn(attestation_middleware);
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         let res = send_request(app, Some(signer.clone())).await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -210,10 +201,20 @@ mod attestation_tests {
             Response::new(RESPONSE.to_string());
         };
 
-        let middleware = from_fn(attestation_middleware);
-        let app = Router::new().route("/", get(handle)).layer(middleware);
+        let app = app_with_limit(get(handle), MAX_RESPONSE_BODY_SIZE);
 
         let res = send_request(app, None).await;
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_reply_over_the_limit_is_refused() {
+        let (_, signer) = allocation_signer();
+        let handle = move |_: Request<Body>| async move { Response::new(RESPONSE.to_string()) };
+
+        let app = app_with_limit(get(handle), RESPONSE.len() - 1);
+
+        let res = send_request(app, Some(signer)).await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 }
