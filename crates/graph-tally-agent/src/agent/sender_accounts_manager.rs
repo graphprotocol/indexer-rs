@@ -13,7 +13,11 @@ use anyhow::{anyhow, bail, Context};
 use futures::{stream, StreamExt};
 use indexer_allocation::Allocation;
 use indexer_monitor::{EscrowAccounts, SubgraphClient};
-use indexer_watcher::{map_watcher, watch_pipe};
+use indexer_watcher::{
+    map_watcher,
+    notifications::{recv_notification, RECONNECT_DELAY},
+    watch_pipe,
+};
 use prometheus::{register_counter_vec, CounterVec};
 use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef, SupervisionEvent};
 use reqwest::Url;
@@ -766,7 +770,7 @@ async fn new_receipts_watcher(
     loop {
         tracing::debug!("Waiting for notification from pglistener...");
 
-        let Ok(pg_notification) = pglistener.recv().await else {
+        let Ok(pg_notification) = recv_notification(&mut pglistener, RECONNECT_DELAY).await else {
             tracing::error!(
                 "should be able to receive Postgres Notify events on the channel \
                 'scalar_tap_receipt_notification'/'tap_horizon_receipt_notification'"

@@ -14,10 +14,12 @@ indexer-config = { path = "../config" }
 indexer-dips = { path = "../dips" }
 indexer-query = { path = "../query" }
 indexer-receipt = { path = "../indexer-receipt" }
+indexer-watcher = { path = "../watcher" }
 profiler = { path = "../profiler", optional = true }
 anyhow = { workspace = true }
 prometheus = { workspace = true }
 reqwest = { workspace = true }
+rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
 thiserror.workspace = true
@@ -40,11 +42,10 @@ graphql = { git = "https://github.com/edgeandnode/toolshed", tag = "v0.4.0" }
 graph_tally_core.workspace = true
 graph_tally_graph.workspace = true
 graph_tally_aggregator.workspace = true
-uuid.workspace = true
 bon.workspace = true
-tower_governor = { version = "0.7.0", features = ["axum"] }
-governor = "0.8.0"
-tower-http = { version = "0.6.2", features = [
+tower_governor = { version = "0.8.0", features = ["axum", "tonic"] }
+governor = "0.10.4"
+tower-http = { version = "0.7.0", features = [
     "auth",
     "cors",
     "limit",
@@ -60,14 +61,12 @@ bip39.workspace = true
 tower = { version = "0.5.1", features = ["timeout", "util"] }
 pin-project = "1.1.7"
 tonic.workspace = true
-itertools = "0.14.0"
 graph-networks-registry.workspace = true
 ipnet.workspace = true
 
 
 [dev-dependencies]
 futures.workspace = true
-hex-literal.workspace = true
 insta.workspace = true
 rstest.workspace = true
 sqlx = { workspace = true, features = ["migrate"] }

@@ -13,7 +13,7 @@ use std::{
 use bip39::Mnemonic;
 use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
 use indexer_allocation::{Allocation, AllocationStatus, SubgraphDeployment};
-use sqlx::{migrate, migrate::Migrator, postgres::PgPoolOptions, PgPool, Postgres};
+use sqlx::{migrate, migrate::Migrator, postgres::PgPoolOptions, AssertSqlSafe, PgPool, Postgres};
 use thegraph_core::{
     alloy::{
         primitives::{address, Address, U256},
@@ -459,7 +459,7 @@ pub fn pgpool() -> Pin<Box<dyn Future<Output = PgPool>>> {
 
         if let Some(migrator) = args.migrator {
             migrator
-                .run_direct(&mut conn)
+                .run(&mut conn)
                 .await
                 .expect("failed to apply migrations");
         }
@@ -554,10 +554,12 @@ pub async fn setup_shared_test_db() -> TestDatabase {
         .expect("Failed to connect to admin database");
 
     // Create unique database for this test
-    sqlx::query(&format!("CREATE DATABASE \"{unique_db_name}\""))
-        .execute(&admin_pool)
-        .await
-        .expect("Failed to create test database");
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE \"{unique_db_name}\""
+    )))
+    .execute(&admin_pool)
+    .await
+    .expect("Failed to create test database");
 
     // Connect to our test database
     let connection_string =
@@ -638,10 +640,12 @@ pub async fn setup_test_db_with_migrator(migrator: Migrator) -> TestDatabase {
         .expect("Failed to connect to admin database");
 
     // Create unique database for this test
-    sqlx::query(&format!("CREATE DATABASE \"{unique_db_name}\""))
-        .execute(&admin_pool)
-        .await
-        .expect("Failed to create test database");
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE \"{unique_db_name}\""
+    )))
+    .execute(&admin_pool)
+    .await
+    .expect("Failed to create test database");
 
     // Connect to our test database
     let connection_string =

@@ -36,45 +36,42 @@ axum = { version = "0.8.6", default-features = false, features = [
 ] }
 base64 = "0.22.1"
 bigdecimal = "0.4.3"
-bip39 = "2.0.0"
+bip39 = "3.0.0"
 bon = "3.3"
 build-info = "0.0.47"
 build-info-build = { version = "0.0.47", default-features = false }
 clap = "4.4.3"
-educe = "0.6.0"
-env_logger = { version = "0.11.0", default-features = false }
+educe = "0.8.0"
 futures = "0.3"
 futures-util = { version = "0.3.28", default-features = false }
 graphql_client = { version = "0.14.0", features = ["reqwest-rustls"] }
-graph-networks-registry = "0.6.1"
+graph-networks-registry = "0.9.0"
 graph_tally_aggregator = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
 graph_tally_core = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a", default-features = false }
 graph_tally_graph = { git = "https://github.com/graphprotocol/graph-tally", rev = "acc465b865bda96b5655d948187f59248ea5912a" }
-hex-literal = "0.4.1"
 insta = "1.42.2"
 ipnet = "2.11.0"
-itertools = "0.14.0"
 prometheus = "0.14.0"
 prost = "0.14.1"
-ractor = { version = "0.15.7", features = [
+ractor = { version = "0.16.0", features = [
     "async-trait",
     "tokio_runtime",
 ], default-features = false }
-rand = "0.9.0"
-reqwest = { version = "0.12", features = [
+rand = "0.10.0"
+reqwest = { version = "0.13", features = [
     "charset",
-    "h2",
+    "rustls",
 ], default-features = false }
-rstest = "0.24.0"
+rstest = "0.29.0"
 ruint = { version = "1.12.3", features = [
     "num-traits",
 ], default-features = false }
+rustls = { version = "0.23", features = ["ring", "std"], default-features = false }
 serde = { version = "1.0.206", default-features = false }
 serde_json = "1.0.124"
 serde_yaml = "0.9.21"
-serial_test = "3.2.0"
-sha2 = "0.10"
-sqlx = { version = "0.8.2", features = [
+sha2 = "0.11"
+sqlx = { version = "0.9.0", features = [
     "bigdecimal",
     "chrono",
     "json",
@@ -88,8 +85,8 @@ sqlx = { version = "0.8.2", features = [
 stdext = "0.3.3"
 tempfile = "3.8.0"
 test-log = { version = "0.2.12", default-features = false }
-testcontainers-modules = { version = "0.12.1", features = ["postgres"] }
-test-with = "0.14.6"
+testcontainers-modules = { version = "0.16.0", features = ["postgres"] }
+test-with = "0.17.0"
 thegraph-core = { version = "0.15.2", features = [
     "attestation",
     "alloy-eip712",
@@ -116,11 +113,12 @@ tracing-subscriber = { version = "0.3", features = [
     "ansi",
 ], default-features = false }
 uuid = { version = "1.11.0", features = ["v7"] }
+webpki-root-certs = "1.0.4"
 wiremock = "0.6.1"
 wiremock-grpc = { git = "https://github.com/suchapalaver/wiremock-grpc-rs.git", branch = "main" }
-rdkafka = { version = "0.38.0", features = ["gssapi", "tracing"] }
+rdkafka = { version = "0.40.0", features = ["gssapi", "tracing"] }
 regex = "1"
-toml = "0.8"
+toml = "1.0"
 
 # Insta benefits from being compiled in release mode, even as dev dependency
 # see https://insta.rs/docs/quickstart

@@ -11,6 +11,14 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 async fn main() -> anyhow::Result<()> {
     use anyhow::Context;
 
+    // reqwest 0.13 adds aws-lc-rs to rustls beside ring, so rustls can no longer pick a provider
+    // by itself. Install ring, which every TLS client used before, before any of them starts.
+    // rustls 0.23.48 deprecates ring's provider for lacking post-quantum key exchange.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("no TLS crypto provider is installed before main starts");
+
     // Before anything logs, including the warnings emitted while parsing the configuration.
     init_tracing();
 

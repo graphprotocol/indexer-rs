@@ -19,9 +19,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio.workspace = true
 bip39.workspace = true
+webpki-root-certs.workspace = true
 
 [dev-dependencies]
-env_logger.workspace = true
 rstest.workspace = true
 test-assets = { path = "../test-assets" }
 test-log.workspace = true

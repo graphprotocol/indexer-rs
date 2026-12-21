@@ -4,6 +4,7 @@
 /// A request to propose a new *indexing agreement* to an *indexer*.
 ///
 /// See the `DipsService.SubmitAgreementProposal` method.
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubmitAgreementProposalRequest {
     #[prost(uint64, tag = "1")]
@@ -20,6 +21,7 @@ pub struct SubmitAgreementProposalRequest {
 /// rejection carries a `RejectReason` plus an optional free-text detail.
 ///
 /// See the `DipsService.SubmitAgreementProposal` method.
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubmitAgreementProposalResponse {
     #[prost(oneof = "submit_agreement_proposal_response::Outcome", tags = "1, 2")]
@@ -27,6 +29,7 @@ pub struct SubmitAgreementProposalResponse {
 }
 /// Nested message and enum types in `SubmitAgreementProposalResponse`.
 pub mod submit_agreement_proposal_response {
+    #[allow(clippy::all)]
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Outcome {
         /// / Set when the proposal was accepted.
@@ -41,11 +44,13 @@ pub mod submit_agreement_proposal_response {
 ///
 /// An accepted *indexing agreement* proposal. Empty for now; accept-only fields
 /// can be added later without disturbing the reject path.
+#[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Accepted {}
 /// *
 ///
 /// A rejected *indexing agreement* proposal.
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Rejected {
     /// / Why the proposal was rejected.
@@ -60,6 +65,7 @@ pub struct Rejected {
 /// The reason an *indexer* rejected an *indexing agreement* proposal. Values may
 /// be added over time; an older reader should treat an unrecognised reason as
 /// UNSPECIFIED (the catch-all).
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RejectReason {
@@ -160,6 +166,7 @@ pub mod indexer_dips_service_client {
         missing_docs,
         clippy::wildcard_imports,
         clippy::let_unit_value,
+        clippy::double_must_use,
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
@@ -287,6 +294,7 @@ pub mod indexer_dips_service_server {
         missing_docs,
         clippy::wildcard_imports,
         clippy::let_unit_value,
+        clippy::double_must_use,
     )]
     use tonic::codegen::*;
     /// Generated trait containing gRPC methods that should be implemented for use with IndexerDipsServiceServer.
