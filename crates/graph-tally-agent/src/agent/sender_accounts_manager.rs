@@ -419,6 +419,7 @@ impl Actor for SenderAccountsManager {
                     .collect();
                 if senders.is_empty() {
                     state.failed_restart_rounds = 0;
+                    state.restart_lookup_failed = false;
                 } else {
                     state.restart_sender_accounts(&myself, senders).await;
                 }
@@ -2256,6 +2257,29 @@ mod tests {
         assert_eq!(
             state.failed_restart_rounds, 3,
             "Another sender's restart should not cut the wait of a sender still waiting"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_restart_round_with_no_sender_left_forgets_a_failed_lookup() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        // The last lookup failed, and its sender left escrow before the round.
+        state.restart_lookup_failed = true;
+        state.senders_awaiting_restart.insert(SENDER.1);
+        let (manager, _received) = spawn_manager_stand_in().await;
+
+        SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::RetrySenderAccountRestarts,
+                &mut state,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !state.restart_lookup_failed,
+            "A round with no sender left should not keep the failed lookup for later senders"
         );
     }
 }
