@@ -26,7 +26,7 @@ This section lists the routes currently exposed by the Subgraph Service. Each ro
 
 | Route                   | Description                                                                                  |
 |-------------------------|----------------------------------------------------------------------------------------------|
-| `/cost`                 | Serves no cost models, so gateways pay their own minimum fee.                                |
+| `/cost`                 | Serves the minimum query fee as a cost model, the price gateways read.                       |
 
 ## Subgraph Routes
 

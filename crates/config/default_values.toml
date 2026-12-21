@@ -12,7 +12,7 @@ ipfs_url = "https://api.thegraph.com/ipfs/"
 serve_network_subgraph = false
 host_and_port = "0.0.0.0:7600"
 url_prefix = "/"
-max_cost_model_batch_size = 200
+max_cost_model_batch_size = 10000
 # Maximum request body size in bytes (2MB default)
 max_request_body_size = 2097152
 # Maximum status request body size in bytes (32KB default)
