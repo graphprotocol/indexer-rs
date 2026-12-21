@@ -4,7 +4,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
-    future::Future,
     str::FromStr,
     sync::LazyLock,
     time::Duration,
@@ -33,7 +32,10 @@ use tokio::sync::watch::Receiver;
 use super::sender_account::{
     SenderAccount, SenderAccountArgs, SenderAccountConfig, SenderAccountMessage,
 };
-use crate::agent::sender_allocation::SenderAllocationMessage;
+use crate::{
+    agent::sender_allocation::SenderAllocationMessage,
+    backoff::{retry_with_backoff, STARTUP_ATTEMPTS, STARTUP_FIRST_RETRY_DELAY},
+};
 
 pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
     register_counter_vec!(
@@ -45,10 +47,6 @@ pub(crate) static RECEIPTS_CREATED: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Startup tries each database step this many times before it gives up, waiting 1s, 2s, 4s and 8s.
-const STARTUP_ATTEMPTS: u32 = 5;
-const STARTUP_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// A failed sender restart is tried again after 1s, with the wait doubling up to 60s.
 const SENDER_RESTART_FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -322,8 +320,10 @@ impl Actor for SenderAccountsManager {
                 state.create_or_deny_sender(myself.get_cell(), sender_id, allocation_ids)
             })
             .buffer_unordered(10) // Limit concurrency to 10 senders at a time
-            .collect::<Vec<()>>()
-            .await;
+            .collect::<Vec<anyhow::Result<()>>>()
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<Vec<()>>>()?;
 
         // Start the new_receipts_watcher task that will consume from the `pglistener`
         // after starting all senders
@@ -371,7 +371,7 @@ impl Actor for SenderAccountsManager {
                 for sender in target_senders.difference(&state.sender_ids_v2) {
                     state
                         .create_or_deny_sender(myself.get_cell(), *sender, HashSet::new())
-                        .await;
+                        .await?;
                 }
 
                 // Remove sender accounts
@@ -393,7 +393,7 @@ impl Actor for SenderAccountsManager {
                 if senders.is_empty() {
                     state.failed_restart_rounds = 0;
                 } else {
-                    state.restart_sender_accounts(&myself, senders).await;
+                    state.restart_sender_accounts(&myself, senders).await?;
                 }
             }
         }
@@ -442,7 +442,7 @@ impl Actor for SenderAccountsManager {
                 };
 
                 if state.should_restart(&sender_id) {
-                    state.restart_sender_account(&myself, sender_id).await;
+                    state.restart_sender_account(&myself, sender_id).await?;
                 }
             }
             _ => {}
@@ -463,19 +463,14 @@ impl State {
         sender_allocation_id
     }
 
-    /// Helper function to create a [SenderAccount]
-    ///
-    /// It takes the current [SenderAccountsManager] cell to use it
-    /// as supervisor, sender address and a list of initial allocations
-    ///
-    /// In case there's an error creating it, deny so it
-    /// can no longer send queries
+    /// Starts a sender's [SenderAccount] under the manager. When that fails, it denies the sender
+    /// so it can no longer send queries, and returns an error if the denial fails too.
     async fn create_or_deny_sender(
         &self,
         supervisor: ActorCell,
         sender_id: Address,
         allocation_ids: HashSet<AllocationId>,
-    ) {
+    ) -> anyhow::Result<()> {
         tracing::info!(
             sender = %sender_id,
             initial_allocations = allocation_ids.len(),
@@ -499,8 +494,9 @@ impl State {
                 sender_id,
                 e
             );
-            SenderAccount::deny_sender(&self.pgpool, sender_id).await;
+            SenderAccount::deny_sender(&self.pgpool, sender_id).await?;
         }
+        Ok(())
     }
 
     /// Helper function to create a [SenderAccount]
@@ -562,14 +558,14 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         sender_id: Address,
-    ) {
+    ) -> anyhow::Result<()> {
         if !self.senders_awaiting_restart.is_empty() {
             tracing::info!(%sender_id, "SenderAccount will restart with the next restart round");
             self.senders_awaiting_restart.insert(sender_id);
-            return;
+            return Ok(());
         }
         self.restart_sender_accounts(myself, HashSet::from([sender_id]))
-            .await;
+            .await
     }
 
     /// Restarts the [SenderAccount]s of `senders` after 1 lookup of pending allocations. When the
@@ -578,7 +574,7 @@ impl State {
         &mut self,
         myself: &ActorRef<SenderAccountsManagerMessage>,
         senders: HashSet<Address>,
-    ) {
+    ) -> anyhow::Result<()> {
         let lookup_timeout = self.config.tap_sender_timeout;
         let error =
             match tokio::time::timeout(lookup_timeout, self.get_pending_sender_allocation_id_v2())
@@ -590,9 +586,9 @@ impl State {
                         let allocations =
                             pending_allocations.remove(&sender_id).unwrap_or_default();
                         self.create_or_deny_sender(myself.get_cell(), sender_id, allocations)
-                            .await;
+                            .await?;
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(Err(error)) => error,
                 Err(_) => anyhow!("timed out after {lookup_timeout:?}"),
@@ -610,6 +606,7 @@ impl State {
         myself.send_after(retry_in, || {
             SenderAccountsManagerMessage::RetrySenderAccountRestarts
         });
+        Ok(())
     }
 
     /// Gathers the Horizon allocations with outstanding receipts or unfinalized RAVs, per sender,
@@ -858,46 +855,6 @@ fn sender_restart_retry_delay(failed_rounds: u32) -> Duration {
     SENDER_RESTART_FIRST_RETRY_DELAY
         .saturating_mul(2u32.saturating_pow(doublings))
         .min(SENDER_RESTART_MAX_RETRY_DELAY)
-}
-
-/// Runs `step` until it succeeds, up to `attempts` times, doubling the wait between tries.
-async fn retry_with_backoff<T, F, Fut>(
-    step_name: &str,
-    attempts: u32,
-    first_delay: Duration,
-    mut step: F,
-) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = anyhow::Result<T>>,
-{
-    let mut attempt = 1;
-    let mut delay = first_delay;
-    loop {
-        let error = match step().await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        if attempt >= attempts {
-            tracing::error!(
-                step = step_name,
-                attempt,
-                error = format!("{error:#}"),
-                "Startup step failed, giving up"
-            );
-            return Err(error.context(format!("failed to {step_name} after {attempt} attempts")));
-        }
-        tracing::warn!(
-            step = step_name,
-            attempt,
-            retry_in = ?delay,
-            error = format!("{error:#}"),
-            "Startup step failed, retrying"
-        );
-        tokio::time::sleep(delay).await;
-        delay *= 2;
-        attempt += 1;
-    }
 }
 
 /// Continuously listens for new receipt notifications from Postgres and forwards them to the
@@ -1159,20 +1116,19 @@ mod tests {
     };
 
     use super::{
-        new_receipts_watcher, retry_with_backoff, sender_restart_retry_delay,
-        NewReceiptNotification, SenderAccountsManager, SenderAccountsManagerArgs,
-        SenderAccountsManagerMessage, State,
+        new_receipts_watcher, sender_restart_retry_delay, NewReceiptNotification,
+        SenderAccountsManager, SenderAccountsManagerArgs, SenderAccountsManagerMessage, State,
     };
     use crate::{
         agent::{
-            sender_account::{SenderAccountConfig, SenderAccountMessage},
+            sender_account::{SenderAccount, SenderAccountConfig, SenderAccountMessage},
             sender_accounts_manager::handle_notification,
         },
         test::{
             actors::{DummyActor, MockSenderAccount, MockSenderAllocation, TestableActor},
             create_rav_v2, create_received_receipt_v2, create_sender_accounts_manager,
             generate_random_prefix, get_grpc_url, get_sender_account_config, store_rav_v2,
-            store_receipt, ALLOCATION_ID_0, ALLOCATION_ID_1, INDEXER, SENDER_2,
+            store_receipt, unreachable_pgpool, ALLOCATION_ID_0, ALLOCATION_ID_1, INDEXER, SENDER_2,
             TAP_EIP712_DOMAIN_SEPARATOR_V2,
         },
     };
@@ -1351,7 +1307,8 @@ mod tests {
         let (_prefix, state) = create_state(pgpool.clone()).await;
         state
             .create_or_deny_sender(supervisor.get_cell(), INDEXER.1, HashSet::new())
-            .await;
+            .await
+            .unwrap();
 
         let denied = sqlx::query(
             r#"
@@ -1557,19 +1514,6 @@ mod tests {
             "Expected empty result when signer is not in escrow accounts"
         );
     }
-    /// A pool pointed at a local port with no database behind it, so every query fails.
-    fn unreachable_pgpool() -> PgPool {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(500))
-            .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
-            .unwrap()
-    }
-
     /// A pool whose only connection completes the Postgres handshake, then answers every query
     /// with an error while staying open, as a database that refuses LISTEN would.
     fn pgpool_that_refuses_queries() -> PgPool {
@@ -1983,46 +1927,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_retry_with_backoff_doubles_the_wait_then_gives_up() {
-        let start = tokio::time::Instant::now();
-        let mut attempt_times = Vec::new();
-
-        let result: anyhow::Result<()> =
-            retry_with_backoff("run a failing step", 5, Duration::from_secs(1), || {
-                attempt_times.push(start.elapsed());
-                async { Err(anyhow::anyhow!("step failed")) }
-            })
-            .await;
-
-        let error = format!("{:#}", result.unwrap_err());
-        assert_eq!(
-            error,
-            "failed to run a failing step after 5 attempts: step failed"
-        );
-        let waits_in_secs: Vec<u64> = attempt_times.iter().map(|time| time.as_secs()).collect();
-        assert_eq!(waits_in_secs, vec![0, 1, 3, 7, 15]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_retry_with_backoff_returns_the_first_success() {
-        let mut attempts = 0;
-
-        let result = retry_with_backoff("run a flaky step", 5, Duration::from_secs(1), || {
-            attempts += 1;
-            let attempt = attempts;
-            async move {
-                if attempt < 3 {
-                    Err(anyhow::anyhow!("step failed"))
-                } else {
-                    Ok(attempt)
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(result.unwrap(), 3);
-    }
     #[tokio::test]
     async fn test_receipts_watcher_stops_the_manager_when_listen_fails() {
         let pgpool = pgpool_that_refuses_queries();
@@ -2048,6 +1952,36 @@ mod tests {
         assert!(
             watcher_result.is_ok(),
             "The receipts watcher should not panic when it cannot subscribe to notifications"
+        );
+    }
+    #[tokio::test]
+    async fn test_deny_sender_returns_error_when_database_is_unreachable() {
+        let result = SenderAccount::deny_sender(&unreachable_pgpool(), SENDER.1).await;
+
+        assert!(
+            result.is_err(),
+            "Denying a sender should return an error when the database cannot be reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_new_sender_that_can_neither_start_nor_be_denied_fails_the_manager() {
+        let (_, mut state) = create_state(unreachable_pgpool()).await;
+        let (manager, _received) = spawn_manager_stand_in().await;
+
+        // INDEXER has no aggregator endpoint, so the manager cannot start it, and without a
+        // database it cannot deny it either.
+        let result = SenderAccountsManager
+            .handle(
+                manager,
+                SenderAccountsManagerMessage::UpdateSenderAccountsV2(HashSet::from([INDEXER.1])),
+                &mut state,
+            )
+            .await;
+
+        assert!(
+            result.is_err(),
+            "The manager should fail rather than serve a sender it could neither start nor deny"
         );
     }
 }
