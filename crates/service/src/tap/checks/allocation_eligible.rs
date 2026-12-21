@@ -9,7 +9,7 @@ use indexer_allocation::Allocation;
 use thegraph_core::{alloy::primitives::Address, AllocationId, CollectionId};
 use tokio::sync::watch::Receiver;
 
-use crate::tap::{AgoraQuery, CheckingReceipt, TapReceipt};
+use crate::tap::{CheckingReceipt, QueriedDeployment, TapReceipt};
 
 pub struct AllocationEligible {
     indexer_allocations: Receiver<HashMap<Address, Allocation>>,
@@ -57,9 +57,9 @@ impl Check<TapReceipt> for AllocationEligible {
         // The attestation names the allocation's deployment, so a receipt for an allocation on
         // another deployment would get this response signed as that deployment's.
         let queried_deployment = ctx
-            .get::<AgoraQuery>()
+            .get::<QueriedDeployment>()
             .ok_or_else(|| CheckError::Failed(anyhow!("Could not find the queried deployment")))?
-            .deployment_id;
+            .0;
         if allocation_deployment != queried_deployment {
             return Err(CheckError::Failed(anyhow!(
                 "Receipt allocation ID `{allocation_id}` is on deployment \
@@ -80,7 +80,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::tap::AgoraQuery;
+    use crate::tap::QueriedDeployment;
 
     fn make_check() -> AllocationEligible {
         let allocations = watch::channel(INDEXER_ALLOCATIONS.clone()).1;
@@ -93,11 +93,7 @@ mod tests {
 
     fn context_for(deployment_id: DeploymentId) -> Context {
         let mut ctx = Context::new();
-        ctx.insert(AgoraQuery {
-            deployment_id,
-            query: "{ __typename }".to_string(),
-            variables: String::new(),
-        });
+        ctx.insert(QueriedDeployment(deployment_id));
         ctx
     }
 

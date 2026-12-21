@@ -97,19 +97,6 @@ pub const STATIC_SUBGRAPH_RATE_LIMIT_REPLENISH_INTERVAL: Duration = Duration::fr
 // TAP RECEIPT PROCESSING
 // =============================================================================
 
-/// Grace period for TAP receipt value checks.
-///
-/// When validating minimum receipt values against cost models, receipts
-/// within this grace period of their timestamp are allowed even if
-/// the cost model has changed. This prevents race conditions where
-/// a receipt is generated just before a cost model update.
-///
-/// 60 seconds provides buffer for:
-/// - Network propagation delays
-/// - Clock skew between gateway and indexer
-/// - Cost model update propagation
-pub const TAP_RECEIPT_GRACE_PERIOD: Duration = Duration::from_secs(60);
-
 /// Maximum number of receipts that can be queued for storage.
 ///
 /// The receipt storage pipeline uses an async channel to decouple
@@ -146,27 +133,6 @@ pub const TAP_RECEIPT_STORAGE_BATCH_SIZE: usize = 100;
 /// 10 levels is far more than any legitimate query needs while
 /// providing protection against malicious inputs.
 pub const STATUS_QUERY_MAX_SELECTION_DEPTH: usize = 10;
-
-// =============================================================================
-// QUERY PRICING
-// =============================================================================
-
-/// Most selections a query may hold before the cost model prices it, counting a
-/// fragment's selections again at every spread of it.
-///
-/// The cost model works through every selection on the request's own thread. In a
-/// test, pricing 100,000 plain fields took about 0.15 s. The limit does not weigh a
-/// selection's directives or argument values, so a query heavy in those can still take
-/// seconds to price. 100,000 is far more than real queries use.
-pub const MAX_PRICED_QUERY_SELECTIONS: usize = 100_000;
-
-/// Most levels a query may nest before the cost model prices it, counting the levels
-/// inside every fragment it spreads.
-///
-/// The cost model goes 1 call deeper for each level, on the request's own thread, so a
-/// deeper query could overflow that thread's stack and abort the service. A query about
-/// 18,000 levels deep did so in a test. 1,000 is far more than real queries use.
-pub const MAX_PRICED_QUERY_DEPTH: usize = 1_000;
 
 // =============================================================================
 // MONITORING AND BACKGROUND TASKS

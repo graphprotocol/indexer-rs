@@ -207,6 +207,8 @@ curl -X POST \
 
 ## Cost server - read-only graphql query
 
+The service sets no query price, so every request gets an empty list.
+
 ```bash
 curl -X GET \
   -H 'Content-Type: application/json' \
@@ -217,13 +219,7 @@ curl -X GET \
 ```json
 {
   "data": {
-    "costModels": [
-      {
-        "deployment": "0xbd499f7673ca32ef4a642207a8bebdd0fb03888cf2678b298438e3a1ae5206ea",
-        "model": "default => 0.00025;",
-        "variables": null
-      }
-    ]
+    "costModels": []
   }
 }
 ```
