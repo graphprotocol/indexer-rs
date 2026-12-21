@@ -69,6 +69,19 @@ const TAP_SENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const RAV_REQUEST_BUFFER: Duration = Duration::from_secs(60);
 const ESCROW_POLLING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// A pool pointed at a local port with no database behind it, so every query fails.
+pub fn unreachable_pgpool() -> PgPool {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(500))
+        .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+        .unwrap()
+}
+
 /// Generates a random prefix to be used for actor registry
 pub fn generate_random_prefix() -> String {
     const SIZE: usize = 16;

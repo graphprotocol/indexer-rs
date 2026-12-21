@@ -365,6 +365,7 @@ pub struct State {
 }
 
 /// Configuration derived from config.toml
+#[cfg_attr(any(test, feature = "test"), derive(Clone))]
 pub struct SenderAccountConfig {
     /// Buffer used for the receipts
     pub rav_request_buffer: Duration,
@@ -624,7 +625,7 @@ impl State {
     }
 
     /// Will update [`State::denied`], as well as the denylist table in the database.
-    async fn add_to_denylist(&mut self) {
+    async fn add_to_denylist(&mut self) -> anyhow::Result<()> {
         tracing::warn!(
             trusted_sender = %self.trusted_sender,
             fee_tracker = self.sender_fee_tracker.get_total_fee(),
@@ -633,15 +634,16 @@ impl State {
             sender_balance = self.sender_balance.to_u128(),
             "Denying sender."
         );
-        SenderAccount::deny_sender(&self.pgpool, self.sender).await;
+        SenderAccount::deny_sender(&self.pgpool, self.sender).await?;
         self.denied = true;
         SENDER_DENIED
             .with_label_values(&[&self.sender.to_string()])
             .set(1);
+        Ok(())
     }
 
     /// Will update [`State::denied`], as well as the denylist table in the database.
-    async fn remove_from_denylist(&mut self) {
+    async fn remove_from_denylist(&mut self) -> anyhow::Result<()> {
         tracing::info!(
             fee_tracker = self.sender_fee_tracker.get_total_fee(),
             rav_tracker = self.rav_tracker.get_total_fee(),
@@ -658,12 +660,18 @@ impl State {
         .bind(self.sender.encode_hex())
         .execute(&self.pgpool)
         .await
-        .expect("Should not fail to delete from horizon denylist");
+        .with_context(|| {
+            format!(
+                "failed to remove sender {} from the horizon denylist",
+                self.sender
+            )
+        })?;
         self.denied = false;
 
         SENDER_DENIED
             .with_label_values(&[&self.sender.to_string()])
             .set(0);
+        Ok(())
     }
 
     /// Receives a list of possible closed allocations and verify
@@ -772,131 +780,19 @@ impl Actor for SenderAccount {
         let pgpool_clone = pgpool.clone();
         let accounts_clone = escrow_accounts.clone();
         watch_pipe(accounts_clone, move |escrow_account| {
-            let myself = myself_clone.clone();
-            let pgpool = pgpool_clone.clone();
             // Get balance or default value for sender
             // this balance already takes into account thawing
             let balance = escrow_account
                 .get_balance_for_sender(&sender_id)
                 .unwrap_or_default();
-            async move {
-                let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = sqlx::query(
-                    r#"
-                    SELECT collection_id, value_aggregate
-                    FROM tap_horizon_ravs
-                    WHERE payer = $1
-                    AND service_provider = $2
-                    AND data_service = $3
-                    AND last AND NOT final;
-                "#,
-                )
-                .bind(sender_id.encode_hex())
-                .bind(config.indexer_address.encode_hex())
-                .bind(config.subgraph_service_address.encode_hex())
-                .fetch_all(&pgpool)
-                .await
-                .expect("Should not fail to fetch from tap_horizon_ravs")
-                .into_iter()
-                .filter_map(|record| {
-                    let collection_id: String = record.try_get("collection_id").ok()?;
-                    let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
-                    let collection_id = CollectionId::from_str(&collection_id).ok()?;
-                    Some((AllocationId(collection_id), value_aggregate))
-                })
-                .collect();
-
-                // Get a list from the subgraph of which allocations were already redeemed but not marked as final.
-                // Use paymentsEscrowTransactions from the network subgraph to determine if the RAVs were redeemed.
-                use indexer_query::payments_escrow_transactions_redeem::{
-                    self, PaymentsEscrowTransactionsRedeemQuery,
-                };
-
-                let collection_ids: Vec<String> = last_non_final_ravs
-                    .iter()
-                    .map(|(allocation_id, _)| {
-                        // Network subgraph stores allocationId as 20-byte address.
-                        allocation_id.0.as_address().encode_hex()
-                    })
-                    .collect();
-
-                let redeemed_ravs_allocation_ids = if !collection_ids.is_empty() {
-                    const ALLOCATION_ID_BATCH_SIZE: usize = 200;
-                    let sample_ids = collection_ids.iter().take(3).cloned().collect::<Vec<_>>();
-                    tracing::trace!(
-                        sender = %sender_id,
-                        receiver = %config.indexer_address,
-                        allocation_ids_count = collection_ids.len(),
-                        allocation_ids_sample = ?sample_ids,
-                        "Querying paymentsEscrowTransactions for redeemed allocations"
-                    );
-                    let mut redeemed_ids: Vec<String> = Vec::new();
-                    for batch in collection_ids.chunks(ALLOCATION_ID_BATCH_SIZE) {
-                        match network_subgraph
-                            .query::<PaymentsEscrowTransactionsRedeemQuery, _>(
-                                payments_escrow_transactions_redeem::Variables {
-                                    payer: sender_id.encode_hex(),
-                                    receiver: config.indexer_address.encode_hex(),
-                                    allocation_ids: Some(batch.to_vec()),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(response) => redeemed_ids.extend(
-                                response
-                                    .payments_escrow_transactions
-                                    .into_iter()
-                                    .filter_map(|tx| tx.allocation_id)
-                                    .filter_map(|allocation_id| {
-                                        AllocationIdCore::from_str(&allocation_id)
-                                            .map(|id| id.as_ref().encode_hex())
-                                            .ok()
-                                    }),
-                            ),
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    sender = %sender_id,
-                                    "Failed to query paymentsEscrowTransactions, assuming none are finalized"
-                                );
-                            }
-                        }
-                    }
-                    redeemed_ids
-                } else {
-                    vec![]
-                };
-
-                // filter the ravs marked as last that were not redeemed yet
-                let non_redeemed_ravs = last_non_final_ravs
-                    .into_iter()
-                    .filter_map(|(allocation_id, value)| {
-                        let address = allocation_id.address(); // Use existing .address() method
-                        let value = value.to_bigint()?.to_u128()?;
-                        Some((address, value))
-                    })
-                    .filter(|(allocation, _value)| {
-                        let allocation_hex = allocation.encode_hex();
-                        // Subgraph IDs can be mixed case depending on hex formatting.
-                        !redeemed_ravs_allocation_ids
-                            .iter()
-                            .any(|id| id.eq_ignore_ascii_case(&allocation_hex))
-                    })
-                    .collect::<HashMap<_, _>>();
-
-                // Update the allocation_ids
-                myself
-                    .cast(SenderAccountMessage::UpdateBalanceAndLastRavs(
-                        balance,
-                        non_redeemed_ravs,
-                    ))
-                    .unwrap_or_else(|e| {
-                        tracing::error!(
-                            "Error while updating balance for sender {}: {:?}",
-                            sender_id,
-                            e
-                        );
-                    });
-            }
+            update_balance_and_last_ravs(
+                myself_clone.clone(),
+                pgpool_clone.clone(),
+                config,
+                network_subgraph,
+                sender_id,
+                balance,
+            )
         });
 
         let denied: bool = sqlx::query_scalar(
@@ -1033,7 +929,7 @@ impl Actor for SenderAccount {
 
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
             }
             SenderAccountMessage::UpdateInvalidReceiptFees(allocation_id, unaggregated_fees) => {
@@ -1048,7 +944,7 @@ impl Actor for SenderAccount {
                 // invalid receipts can't go down
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
             }
             SenderAccountMessage::UpdateReceiptFees(allocation_id, receipt_fees) => {
@@ -1111,7 +1007,7 @@ impl Actor for SenderAccount {
                                 fee ***MONEY***.
                                 "
                             );
-                            SenderAccount::deny_sender(&state.pgpool, state.sender).await;
+                            SenderAccount::deny_sender(&state.pgpool, state.sender).await?;
                         }
 
                         // add new value
@@ -1150,7 +1046,7 @@ impl Actor for SenderAccount {
 
                 let should_deny = !state.denied && state.deny_condition_reached();
                 if should_deny {
-                    state.add_to_denylist().await;
+                    state.add_to_denylist().await?;
                 }
 
                 let has_available_slots_for_requests = state.adaptive_limiter.has_limit();
@@ -1225,7 +1121,7 @@ impl Actor for SenderAccount {
                     // This happens when a successful RAV request clears unaggregated fees,
                     // reducing total_potential_fees below the balance threshold.
                     // Action: Remove from denylist and stop retrying.
-                    (true, false) => state.remove_from_denylist().await,
+                    (true, false) => state.remove_from_denylist().await?,
 
                     // Case: Sender still denied AND deny condition still met
                     // This happens when RAV requests fail or don't sufficiently reduce fees.
@@ -1353,8 +1249,8 @@ impl Actor for SenderAccount {
                 }
                 // now that balance and rav tracker is updated, check
                 match (state.denied, state.deny_condition_reached()) {
-                    (true, false) => state.remove_from_denylist().await,
-                    (false, true) => state.add_to_denylist().await,
+                    (true, false) => state.remove_from_denylist().await?,
+                    (false, true) => state.add_to_denylist().await?,
                     (_, _) => {}
                 }
             }
@@ -1571,11 +1467,11 @@ impl Actor for SenderAccount {
 
 impl SenderAccount {
     /// Deny sender by giving `sender` [Address]
-    pub async fn deny_sender(pool: &PgPool, sender: Address) {
-        Self::deny_v2_sender(pool, sender).await;
+    pub async fn deny_sender(pool: &PgPool, sender: Address) -> anyhow::Result<()> {
+        Self::deny_v2_sender(pool, sender).await
     }
 
-    async fn deny_v2_sender(pool: &PgPool, sender: Address) {
+    async fn deny_v2_sender(pool: &PgPool, sender: Address) -> anyhow::Result<()> {
         sqlx::query(
             r#"
                 INSERT INTO tap_horizon_denylist (sender_address)
@@ -1585,8 +1481,148 @@ impl SenderAccount {
         .bind(sender.encode_hex())
         .execute(pool)
         .await
-        .expect("Should not fail to insert into horizon denylist");
+        .with_context(|| format!("failed to add sender {sender} to the horizon denylist"))?;
+        Ok(())
     }
+}
+
+/// Sends the sender's escrow balance, and its last RAVs that are not redeemed yet, to its
+/// [SenderAccount].
+async fn update_balance_and_last_ravs(
+    myself: ActorRef<SenderAccountMessage>,
+    pgpool: PgPool,
+    config: &'static SenderAccountConfig,
+    network_subgraph: &'static SubgraphClient,
+    sender_id: Address,
+    balance: U256,
+) {
+    let rav_rows = match sqlx::query(
+        r#"
+        SELECT collection_id, value_aggregate
+        FROM tap_horizon_ravs
+        WHERE payer = $1
+        AND service_provider = $2
+        AND data_service = $3
+        AND last AND NOT final;
+    "#,
+    )
+    .bind(sender_id.encode_hex())
+    .bind(config.indexer_address.encode_hex())
+    .bind(config.subgraph_service_address.encode_hex())
+    .fetch_all(&pgpool)
+    .await
+    {
+        Ok(rav_rows) => rav_rows,
+        Err(error) => {
+            tracing::error!(
+                sender = %sender_id,
+                %error,
+                "Could not load the sender's last RAVs, skipping this balance update"
+            );
+            return;
+        }
+    };
+    let last_non_final_ravs: Vec<(AllocationId, BigDecimal)> = rav_rows
+        .into_iter()
+        .filter_map(|record| {
+            let collection_id: String = record.try_get("collection_id").ok()?;
+            let value_aggregate: BigDecimal = record.try_get("value_aggregate").ok()?;
+            let collection_id = CollectionId::from_str(&collection_id).ok()?;
+            Some((AllocationId(collection_id), value_aggregate))
+        })
+        .collect();
+
+    // Get a list from the subgraph of which allocations were already redeemed but not marked as final.
+    // Use paymentsEscrowTransactions from the network subgraph to determine if the RAVs were redeemed.
+    use indexer_query::payments_escrow_transactions_redeem::{
+        self, PaymentsEscrowTransactionsRedeemQuery,
+    };
+
+    let collection_ids: Vec<String> = last_non_final_ravs
+        .iter()
+        .map(|(allocation_id, _)| {
+            // Network subgraph stores allocationId as 20-byte address.
+            allocation_id.0.as_address().encode_hex()
+        })
+        .collect();
+
+    let redeemed_ravs_allocation_ids = if !collection_ids.is_empty() {
+        const ALLOCATION_ID_BATCH_SIZE: usize = 200;
+        let sample_ids = collection_ids.iter().take(3).cloned().collect::<Vec<_>>();
+        tracing::trace!(
+            sender = %sender_id,
+            receiver = %config.indexer_address,
+            allocation_ids_count = collection_ids.len(),
+            allocation_ids_sample = ?sample_ids,
+            "Querying paymentsEscrowTransactions for redeemed allocations"
+        );
+        let mut redeemed_ids: Vec<String> = Vec::new();
+        for batch in collection_ids.chunks(ALLOCATION_ID_BATCH_SIZE) {
+            match network_subgraph
+                .query::<PaymentsEscrowTransactionsRedeemQuery, _>(
+                    payments_escrow_transactions_redeem::Variables {
+                        payer: sender_id.encode_hex(),
+                        receiver: config.indexer_address.encode_hex(),
+                        allocation_ids: Some(batch.to_vec()),
+                    },
+                )
+                .await
+            {
+                Ok(response) => redeemed_ids.extend(
+                    response
+                        .payments_escrow_transactions
+                        .into_iter()
+                        .filter_map(|tx| tx.allocation_id)
+                        .filter_map(|allocation_id| {
+                            AllocationIdCore::from_str(&allocation_id)
+                                .map(|id| id.as_ref().encode_hex())
+                                .ok()
+                        }),
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        sender = %sender_id,
+                        "Failed to query paymentsEscrowTransactions, assuming none are finalized"
+                    );
+                }
+            }
+        }
+        redeemed_ids
+    } else {
+        vec![]
+    };
+
+    // filter the ravs marked as last that were not redeemed yet
+    let non_redeemed_ravs = last_non_final_ravs
+        .into_iter()
+        .filter_map(|(allocation_id, value)| {
+            let address = allocation_id.address(); // Use existing .address() method
+            let value = value.to_bigint()?.to_u128()?;
+            Some((address, value))
+        })
+        .filter(|(allocation, _value)| {
+            let allocation_hex = allocation.encode_hex();
+            // Subgraph IDs can be mixed case depending on hex formatting.
+            !redeemed_ravs_allocation_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&allocation_hex))
+        })
+        .collect::<HashMap<_, _>>();
+
+    // Update the allocation_ids
+    myself
+        .cast(SenderAccountMessage::UpdateBalanceAndLastRavs(
+            balance,
+            non_redeemed_ravs,
+        ))
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                "Error while updating balance for sender {}: {:?}",
+                sender_id,
+                e
+            );
+        });
 }
 
 /// Force initialization of all LazyLock metrics in this module.
@@ -1614,7 +1650,7 @@ pub mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use indexer_monitor::EscrowAccounts;
+    use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
     use ractor::{call, Actor, ActorRef, ActorStatus};
     use rand;
     use serde_json::json;
@@ -1629,16 +1665,17 @@ pub mod tests {
         },
         CollectionId,
     };
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, watch};
     use wiremock::{
         matchers::{body_string_contains, method},
         Mock, MockServer, ResponseTemplate,
     };
 
     use super::{
-        RavInformation, SenderAccountMessage, ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE,
-        INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER, RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED,
-        SENDER_FEE_TRACKER, TAP_V2, UNAGGREGATED_FEES_BY_VERSION,
+        update_balance_and_last_ravs, RavInformation, SenderAccountMessage,
+        ALLOCATION_RECONCILIATION_RUNS, ESCROW_BALANCE, INVALID_RECEIPT_FEES, MAX_FEE_PER_SENDER,
+        RAV_REQUEST_TRIGGER_VALUE, SENDER_DENIED, SENDER_FEE_TRACKER, TAP_V2,
+        UNAGGREGATED_FEES_BY_VERSION,
     };
     use crate::{
         agent::{
@@ -1648,9 +1685,12 @@ pub mod tests {
         },
         assert_not_triggered, assert_triggered,
         test::{
-            actors::{create_mock_sender_allocation, MockSenderAllocation},
-            create_rav_v2, create_sender_account, store_rav_v2_with_options, ESCROW_VALUE,
-            TRIGGER_VALUE,
+            actors::{
+                create_mock_sender_account, create_mock_sender_allocation, MockSenderAllocation,
+            },
+            create_rav_v2, create_sender_account, get_sender_account_config,
+            store_rav_v2_with_options, unreachable_pgpool, DUMMY_URL, ESCROW_VALUE,
+            TAP_EIP712_DOMAIN_SEPARATOR_V2, TRIGGER_VALUE,
         },
     };
 
@@ -3231,6 +3271,84 @@ pub mod tests {
                 .get(),
             0.0,
             "RAV_REQUEST_TRIGGER_VALUE should be 0 after cleanup"
+        );
+    }
+    #[tokio::test]
+    async fn test_balance_update_skips_the_update_when_database_is_unreachable() {
+        let network_subgraph = network_subgraph_without_server().await;
+        let (mut messages, sender_account) = create_mock_sender_account().await;
+
+        update_balance_and_last_ravs(
+            sender_account,
+            unreachable_pgpool(),
+            get_sender_account_config(),
+            network_subgraph,
+            SENDER.1,
+            U256::from(ESCROW_VALUE),
+        )
+        .await;
+
+        let update = tokio::time::timeout(Duration::from_millis(200), messages.recv()).await;
+        assert!(
+            update.is_err(),
+            "A failed RAV lookup should skip the balance update, got {update:?}"
+        );
+    }
+
+    async fn network_subgraph_without_server() -> &'static SubgraphClient {
+        Box::leak(Box::new(
+            SubgraphClient::new(
+                reqwest::Client::new(),
+                None,
+                DeploymentDetails::for_query_url(DUMMY_URL).unwrap(),
+            )
+            .await,
+        ))
+    }
+
+    /// A SenderAccount state whose database cannot be reached, so every query on it fails.
+    async fn state_without_database() -> super::State {
+        let config = get_sender_account_config();
+        let escrow_accounts = watch::channel(EscrowAccounts::default()).1;
+        super::State {
+            prefix: None,
+            sender_fee_tracker: super::SenderFeeTracker::new(config.rav_request_buffer),
+            rav_tracker: super::SimpleFeeTracker::default(),
+            invalid_receipts_tracker: super::SimpleFeeTracker::default(),
+            allocation_ids: HashSet::new(),
+            scheduled_rav_request: None,
+            sender: SENDER.1,
+            denied: false,
+            sender_balance: U256::from(ESCROW_VALUE),
+            retry_interval: RETRY_DURATION,
+            adaptive_limiter: super::AdaptiveLimiter::new(1, 1..50),
+            escrow_accounts: escrow_accounts.clone(),
+            escrow_accounts_strict: escrow_accounts,
+            network_subgraph: network_subgraph_without_server().await,
+            domain_separator_v2: TAP_EIP712_DOMAIN_SEPARATOR_V2.clone(),
+            pgpool: unreachable_pgpool(),
+            aggregator: super::GraphTallyAggregatorClient::new(
+                super::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            ),
+            backoff_info: super::BackoffInfo::default(),
+            trusted_sender: false,
+            config,
+            indexer_allocations: watch::channel(HashSet::new()).1,
+            reconciliation_handle: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_allowing_a_sender_without_a_database_keeps_it_denied() {
+        let mut state = state_without_database().await;
+        state.denied = true;
+
+        let result = state.remove_from_denylist().await;
+
+        assert!(result.is_err());
+        assert!(
+            state.denied,
+            "A sender should stay denied when the denylist cannot be updated"
         );
     }
 }
