@@ -140,6 +140,10 @@ max_cost_model_batch_size = 200
 # Prevents DoS attacks via unbounded request buffering.
 # Default: 2MB (2097152 bytes). Increase if you need to support larger GraphQL queries.
 max_request_body_size = 2097152
+# Largest reply from graph-node or the network subgraph, in bytes, on every route that reads one.
+# A larger reply is refused rather than held in memory. Default: 50MB (52428800 bytes), the size
+# above which the gateway discards a paid query's reply anyway.
+max_response_body_size = 52428800
 
 [service.tap]
 # Maximum value of a receipt, in GRT wei.

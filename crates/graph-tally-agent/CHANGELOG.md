@@ -4,6 +4,17 @@
 
 
 
+## [3.0.0](https://github.com/graphprotocol/indexer-rs/compare/graph-tally-agent-v2.2.2...graph-tally-agent-v3.0.0) (2026-12-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **agent:** release the 2.2.2 breaking changes as 3.0.0 ([#1193](https://github.com/graphprotocol/indexer-rs/issues/1193))
+
+### Bug Fixes
+
+* **agent:** release the 2.2.2 breaking changes as 3.0.0 ([#1193](https://github.com/graphprotocol/indexer-rs/issues/1193)) ([a8604f8](https://github.com/graphprotocol/indexer-rs/commit/a8604f81c5f10a355fe17584ec188ed76baa82fb))
+
 ## [2.2.2](https://github.com/graphprotocol/indexer-rs/compare/indexer-tap-agent-v2.2.2...graph-tally-agent-v2.2.2) (2026-12-16)
 
 This is the first release under the graph-tally-agent name. It is not the indexer-tap-agent 2.2.2 further down, and its breaking changes are released again as 3.0.0.

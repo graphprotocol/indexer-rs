@@ -8,6 +8,7 @@ mod deployment_to_allocation;
 mod dispute_manager;
 mod escrow_accounts;
 mod freshness;
+mod http_client;
 
 pub use crate::{
     allocations::{indexer_allocations, AllocationWatcher},
@@ -19,4 +20,5 @@ pub use crate::{
         empty_escrow_accounts_watcher, escrow_accounts_v2, EscrowAccounts, EscrowAccountsError,
         EscrowAccountsWatcher,
     },
+    http_client::http_client_builder,
 };

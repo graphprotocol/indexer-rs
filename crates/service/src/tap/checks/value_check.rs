@@ -16,6 +16,7 @@ use graph_tally_core::receipt::{
     Context, WithValueAndTimestamp,
 };
 use graphql::graphql_parser::query as q;
+use indexer_watcher::notifications::{recv_notification, RECONNECT_DELAY};
 use sqlx::Row;
 use sqlx::{
     postgres::{PgListener, PgNotification},
@@ -98,7 +99,7 @@ impl CostModelWatcher {
                 _ = cancel_token.cancelled() => {
                     break;
                 }
-                Ok(pg_notification) = pglistener.recv() => {
+                Ok(pg_notification) = recv_notification(&mut pglistener, RECONNECT_DELAY) => {
                     cost_model_watcher.new_notification(
                         pg_notification,
                     ).await;

@@ -487,7 +487,7 @@ pub async fn validate_and_create_rca(
 
     // Resolve chain ID for logging context
     let chain_id = registry
-        .get_network_by_id(network_name)
+        .get_network_by_graph_id(network_name)
         .map(|n| n.caip2_id.to_string())
         .or_else(|| additional_networks.get(network_name).cloned())
         .unwrap_or_else(|| "unknown".to_string());

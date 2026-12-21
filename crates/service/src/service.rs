@@ -30,7 +30,6 @@ use indexer_dips::{
 };
 use indexer_monitor::{DeploymentDetails, SubgraphClient};
 use ipnet::IpNet;
-use release::IndexerServiceRelease;
 use reqwest::Url;
 use thegraph_core::alloy::primitives::{Address, U256};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
@@ -81,6 +80,8 @@ pub struct GraphNodeState {
     pub graph_node_client: reqwest::Client,
     pub graph_node_status_url: Url,
     pub graph_node_query_base_url: Url,
+    /// Largest graph-node reply, in bytes, that a route reads before refusing it.
+    pub max_response_body_size: usize,
 }
 
 /// Run the subgraph indexer service
@@ -100,8 +101,6 @@ pub async fn run() -> anyhow::Result<()> {
         })?;
 
     // Parse basic configurations
-    build_info::build_info!(fn build_info);
-    let release = IndexerServiceRelease::from(build_info());
 
     let http_client =
         create_http_client(HTTP_CLIENT_TIMEOUT, true).context("Failed to create HTTP client")?;
@@ -228,7 +227,6 @@ pub async fn run() -> anyhow::Result<()> {
         .domain_separator_v2(domain_separator_v2.clone())
         .graph_node(config.graph_node)
         .http_client(http_client)
-        .release(release)
         .indexer(config.indexer)
         .service(config.service)
         .blockchain(config.blockchain)
@@ -530,9 +528,6 @@ async fn start_dips_server(
         .timeout(DIPS_REQUEST_TIMEOUT)
         // The overall limit is checked in the handler, once a proposal is known to be trusted.
         .layer(per_ip_layer)
-        // tower_governor hardcodes Response<axum::body::Body> but tonic's Routes returns
-        // tonic's body, so convert it before the per-IP limit layer. tonic serves any http_body.
-        .map_response(|res: axum::http::Response<tonic::body::Body>| res.map(axum::body::Body::new))
         .into_inner();
 
     tonic::transport::Server::builder()
@@ -544,7 +539,7 @@ async fn start_dips_server(
 
 fn dips_per_ip_layer(
     trusted_proxies: Arc<[IpNet]>,
-) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware> {
+) -> GovernorLayer<CallerIpKeyExtractor, NoOpMiddleware, tonic::body::Body> {
     rate_limit::per_ip_rate_limit_refusing_with(
         "dips",
         Duration::from_millis(DIPS_PER_IP_REPLENISH_MS),
@@ -584,7 +579,7 @@ fn create_http_client(
     timeout: Duration,
     tcp_nodelay: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    indexer_monitor::http_client_builder()
         .tcp_nodelay(tcp_nodelay)
         .timeout(timeout)
         .build()
@@ -621,6 +616,7 @@ mod tests {
         SubmitAgreementProposalResponse,
     };
     use tonic::{transport::Channel, Code};
+    use tower::Layer;
 
     use super::*;
 
@@ -763,11 +759,11 @@ mod tests {
     /// Without a cleanup, every IP the DIPs limiter sees would stay in memory until restart.
     #[tokio::test]
     async fn test_dips_per_ip_limiter_has_a_cleanup() {
-        // Arrange & Act
-        let layer = dips_per_ip_layer(Arc::from(Vec::new()));
+        // Arrange & Act: the layer does not show its limiter, but each service it builds holds it.
+        let limiter = dips_per_ip_layer(Arc::from(Vec::new())).layer(()).limiter;
 
         // Assert: the cleanup task holds the only weak handle to the limiter.
-        assert_eq!(Arc::weak_count(layer.config.limiter()), 1);
+        assert_eq!(Arc::weak_count(&limiter), 1);
     }
 
     /// A port already in use must fail DIPs startup, rather than leave DIPs advertised with
@@ -929,6 +925,69 @@ mod tests {
 
         // Assert
         assert_eq!(result, "0.123456789012345678");
+    }
+
+    /// The HTTP client must speak TLS to an https:// URL, such as a network subgraph behind a
+    /// gateway. Without a TLS backend, reqwest refuses every https:// URL before connecting.
+    #[tokio::test]
+    async fn test_http_client_starts_tls_for_https_urls() {
+        // Arrange: a local server that keeps the first byte the client sends, then hangs up.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_byte = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncReadExt::read_u8(&mut socket).await.unwrap()
+        });
+        let client = create_http_client(Duration::from_secs(5), true).unwrap();
+
+        // Act
+        let result = client.get(format!("https://{addr}/")).send().await;
+
+        // Assert: the request fails, as the server hangs up, but only once a TLS handshake has
+        // begun. Every TLS handshake opens with a record of type 0x16.
+        let error = format!("{:?}", result.expect_err("the server hangs up"));
+        assert!(!error.contains("scheme is not http"), "no TLS: {error}");
+        let first_byte = tokio::time::timeout(Duration::from_secs(5), first_byte)
+            .await
+            .expect("the client never connected")
+            .unwrap();
+        assert_eq!(first_byte, 0x16, "not a TLS handshake");
+    }
+
+    /// Builds the HTTP client. The next test runs this on its own, in a process that finds no CA
+    /// certificates on the system.
+    #[test]
+    #[ignore = "run by test_http_client_builds_without_system_ca_certificates"]
+    fn build_http_client_without_system_ca_certificates() {
+        create_http_client(Duration::from_secs(5), true).unwrap();
+    }
+
+    /// A host or image without a CA bundle must still get an HTTP client. Otherwise the service
+    /// cannot start, even when every URL it uses is plain http.
+    #[test]
+    fn test_http_client_builds_without_system_ca_certificates() {
+        // Arrange: this test binary again, in a child process so the empty CA settings stay there.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "service::tests::build_http_client_without_system_ca_certificates",
+            ])
+            .args(["--ignored", "--nocapture"])
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env_remove("SSL_CERT_DIR");
+
+        // Act
+        let output = child.output().unwrap();
+
+        // Assert
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the client was not built: {stdout}"
+        );
     }
 
     #[test]

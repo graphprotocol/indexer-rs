@@ -1,6 +1,6 @@
 [package]
 name = "graph-tally-agent"
-version = "2.2.2"
+version = "3.0.0"
 edition = "2021"
 publish = false
 
@@ -25,6 +25,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 sqlx.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -48,7 +49,6 @@ futures.workspace = true
 bon.workspace = true
 test-assets = { path = "../test-assets", optional = true }
 rand = { workspace = true, optional = true }
-itertools.workspace = true
 educe.workspace = true
 
 
@@ -58,7 +58,6 @@ educe.workspace = true
 # feature enabled in order to enable test-only infrastructure within our app when running tests.
 my-crate = { package = "graph-tally-agent", path = ".", features = ["test"] }
 tempfile.workspace = true
-serial_test.workspace = true
 wiremock.workspace = true
 wiremock-grpc.workspace = true
 test-assets = { path = "../test-assets" }

@@ -125,7 +125,7 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> Status {
 
 /// Answers a request the DIPs per-IP limit refused with a gRPC status, which gRPC clients can
 /// read, instead of the limiter's default plain HTTP 429.
-pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<axum::body::Body> {
+pub(crate) fn per_ip_refusal(error: GovernorError) -> Response<tonic::body::Body> {
     let status = match error {
         // The limiter's wait is in whole seconds rounded down, always 0 at the DIPs per-IP pace,
         // so it is left out rather than tell the caller to retry in 0 seconds.

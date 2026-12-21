@@ -113,9 +113,13 @@ pub async fn start_agent(
         },
         ..
     } = &*CONFIG;
-    let pgpool = database::connect(database.clone()).await;
+    let pgpool = database::connect(database.clone())
+        .await
+        .context("Failed to connect to the database")?;
 
-    let http_client = reqwest::Client::new();
+    let http_client = indexer_monitor::http_client_builder()
+        .build()
+        .context("Failed to build the HTTP client")?;
 
     let network_subgraph = Box::leak(Box::new(
         SubgraphClient::new(

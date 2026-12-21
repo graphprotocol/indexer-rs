@@ -15,7 +15,7 @@ use graph_tally_aggregator::{server::run_server, signers::SignerRegistry};
 use graph_tally_core::signed_message::Eip712SignedMessage;
 use indexer_monitor::{DeploymentDetails, EscrowAccounts, SubgraphClient};
 use ractor::{concurrency::JoinHandle, Actor, ActorRef};
-use rand::{distr::Alphanumeric, rng, Rng};
+use rand::{distr::Alphanumeric, rng, RngExt};
 use reqwest::Url;
 use sqlx::{types::BigDecimal, PgPool, Row};
 use test_assets::{flush_messages, TAP_SENDER as SENDER, TAP_SIGNER as SIGNER};
@@ -68,6 +68,19 @@ const TAP_SENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RAV_REQUEST_BUFFER: Duration = Duration::from_secs(60);
 const ESCROW_POLLING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A pool pointed at a local port with no database behind it, so every query fails.
+pub fn unreachable_pgpool() -> PgPool {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(500))
+        .connect_lazy(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+        .unwrap()
+}
 
 /// Generates a random prefix to be used for actor registry
 pub fn generate_random_prefix() -> String {
