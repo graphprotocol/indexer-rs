@@ -107,6 +107,7 @@ impl ServiceRouter {
             max_cost_model_batch_size,
             max_request_body_size,
             max_status_request_body_size,
+            max_response_body_size,
             ..
         } = self.service;
 
@@ -194,7 +195,7 @@ impl ServiceRouter {
                     post(static_subgraph_request_handler)
                         .route_layer(auth_layer)
                         .route_layer(static_subgraph_rate_limiter)
-                        .with_state(network_subgraph),
+                        .with_state((*network_subgraph, max_response_body_size)),
                 )
             }
             (_, true, _) => {
@@ -245,7 +246,10 @@ impl ServiceRouter {
 
             handler = handler
                 // create attestation
-                .route_layer(from_fn(attestation_middleware))
+                .route_layer(from_fn_with_state(
+                    max_response_body_size,
+                    attestation_middleware,
+                ))
                 // inject signer
                 .route_layer(from_fn_with_state(attestation_state, signer_middleware));
 
@@ -349,6 +353,7 @@ impl ServiceRouter {
             graph_node_client: self.http_client.clone(),
             graph_node_status_url: self.graph_node.status_url.clone(),
             graph_node_query_base_url: self.graph_node.query_url,
+            max_response_body_size,
         };
 
         // data layer
@@ -367,6 +372,7 @@ impl ServiceRouter {
             db: self.database.clone(),
             http_client: self.http_client.clone(),
             graph_node_status_url: self.graph_node.status_url.clone(),
+            max_response_body_size,
         };
 
         let mut misc_routes = Router::new()

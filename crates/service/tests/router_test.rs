@@ -71,6 +71,7 @@ fn build_service_router(inputs: RouterInputs) -> ServiceRouter {
                 max_cost_model_batch_size: 200,
                 max_request_body_size: MAX_REQUEST_BODY_SIZE,
                 max_status_request_body_size: 32 * 1024,
+                max_response_body_size: 50 * 1024 * 1024,
             }
         })
         .blockchain({
