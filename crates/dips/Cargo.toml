@@ -50,6 +50,7 @@ prometheus = { workspace = true, optional = true }
 # IPFS client dependencies
 derivative = "2.2.0"
 futures.workspace = true
+http-body-util = "0.1.3"
 reqwest = { workspace = true, features = ["query", "rustls"] }
 webpki-root-certs.workspace = true
 

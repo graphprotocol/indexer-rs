@@ -82,6 +82,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use async_trait::async_trait;
 use derivative::Derivative;
+use http_body_util::BodyExt;
 use reqwest::{redirect, StatusCode, Url};
 use serde::Deserialize;
 
@@ -124,6 +125,9 @@ pub(crate) const IPFS_DURESS_THRESHOLD: usize = 200;
 /// Most bytes of a non-200 reply's body read for the local log. Kubo's JSON
 /// errors fit well inside this; the rest of a longer body is never read.
 const IPFS_ERROR_BODY_MAX_BYTES: usize = 1024;
+
+/// Trailer in which Kubo reports an error it hit after it had started sending a file.
+const KUBO_STREAM_ERROR_TRAILER: &str = "x-stream-error";
 
 #[async_trait]
 pub trait IpfsFetcher: Send + Sync + std::fmt::Debug {
@@ -278,24 +282,46 @@ impl IpfsClient {
         Ok(response)
     }
 
-    /// Fetch with timeout wrapper.
-    async fn fetch_with_timeout(&self, file: &str) -> Result<GraphManifest, DipsError> {
-        let fetch_future = async {
-            let mut response = self.cat(file).await?;
-            let mut content: Vec<u8> = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| transport_error(file, e))?
-            {
-                content.extend_from_slice(&chunk);
-                if content.len() > IPFS_MAX_MANIFEST_BYTES {
+    /// Stream `file`, passing each chunk to `on_chunk`. Fails once the file passes the size
+    /// cap, or if the node stops partway, which Kubo reports only in a trailer after a 200.
+    async fn read_file(
+        &self,
+        file: &str,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Result<(), DipsError> {
+        // Read by frame, since `Response::chunk` drops trailers.
+        let mut body = reqwest::Body::from(self.cat(file).await?);
+        let mut total: usize = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| transport_error(file, e))?;
+            if let Some(chunk) = frame.data_ref() {
+                total += chunk.len();
+                if total > IPFS_MAX_MANIFEST_BYTES {
                     return Err(DipsError::ManifestTooLarge {
                         file: file.to_string(),
                         limit_bytes: IPFS_MAX_MANIFEST_BYTES,
                     });
                 }
+                on_chunk(chunk);
+            } else if let Some(reason) = frame
+                .trailers_ref()
+                .and_then(|trailers| trailers.get(KUBO_STREAM_ERROR_TRAILER))
+            {
+                tracing::warn!(file = %file, reason = ?reason, "IPFS node stopped partway through a file");
+                return Err(DipsError::SubgraphManifestUnavailable(format!(
+                    "{file}: the IPFS node stopped partway through the file"
+                )));
             }
+        }
+        Ok(())
+    }
+
+    /// Fetch with timeout wrapper.
+    async fn fetch_with_timeout(&self, file: &str) -> Result<GraphManifest, DipsError> {
+        let fetch_future = async {
+            let mut content: Vec<u8> = Vec::new();
+            self.read_file(file, |chunk| content.extend_from_slice(chunk))
+                .await?;
 
             let manifest: GraphManifest = serde_yaml::from_slice(&content)
                 .map_err(|e| DipsError::InvalidSubgraphManifest(format!("{file}: {e}")))?;
@@ -316,26 +342,7 @@ impl IpfsClient {
     /// Stream a linked file to prove it is retrievable, counting bytes against
     /// the cap and discarding them so peak memory is one chunk, not the file.
     async fn verify_with_timeout(&self, file: &str) -> Result<(), DipsError> {
-        let verify_future = async {
-            let mut response = self.cat(file).await?;
-            let mut total: usize = 0;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| transport_error(file, e))?
-            {
-                total += chunk.len();
-                if total > IPFS_MAX_MANIFEST_BYTES {
-                    return Err(DipsError::ManifestTooLarge {
-                        file: file.to_string(),
-                        limit_bytes: IPFS_MAX_MANIFEST_BYTES,
-                    });
-                }
-            }
-            Ok(())
-        };
-
-        tokio::time::timeout(IPFS_FETCH_TIMEOUT, verify_future)
+        tokio::time::timeout(IPFS_FETCH_TIMEOUT, self.read_file(file, |_| ()))
             .await
             .map_err(|_| {
                 DipsError::SubgraphManifestUnavailable(format!(
@@ -907,6 +914,52 @@ mod test {
         // The causes can name hosts, such as a TLS error listing a certificate's names.
         assert!(!message.contains("refused"), "{message}");
         assert!(logs_contain("Connection refused"));
+    }
+
+    /// The URL of a node that answers every call with 200 and part of a file, then reports in a
+    /// trailer that it could not send the rest. The mock server cannot send trailers.
+    async fn node_that_stops_partway() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let part = "dataSources:\n  - network: scroll\n";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nTrailer: X-Stream-Error\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{part}\r\n0\r\nX-Stream-Error: block was not found\r\n\r\n",
+            part.len()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_file_the_node_stops_sending_partway_is_a_failed_fetch() {
+        // Arrange: the part that arrives is a valid manifest on its own.
+        let url = node_that_stops_partway().await;
+        let client =
+            IpfsClient::new(&url, Arc::new(AtomicUsize::new(IPFS_DURESS_THRESHOLD + 1))).unwrap();
+
+        // Act
+        let fetched = client.fetch(CID).await.map(|_| ());
+        let verified = client.verify_file(CID).await;
+
+        // Assert
+        for result in [fetched, verified] {
+            let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+                panic!("expected SubgraphManifestUnavailable, got {result:?}");
+            };
+            assert!(message.contains("stopped partway"), "{message}");
+            assert!(!message.contains("block was not found"), "{message}");
+        }
+        assert!(logs_contain("block was not found"));
     }
 
     #[test]
