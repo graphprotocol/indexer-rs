@@ -46,9 +46,9 @@
 //! persisted, so dipper resending gets a fresh validation, and that resend is
 //! the retry mechanism for anything the budget cut off.
 //!
-//! Linked files are verified in parallel inside whatever remains of the
-//! budget, floored at `IPFS_FILE_PHASE_FLOOR` so a slow manifest cannot
-//! starve them to zero: overall worst case 50 seconds.
+//! Linked files are verified `IPFS_VERIFY_CONCURRENCY` at a time inside what remains of
+//! the budget, floored at `IPFS_FILE_PHASE_FLOOR`: overall worst case 50 seconds. A
+//! manifest linking more than `MAX_LINKED_FILES` files is rejected before any is fetched.
 //!
 //! Retries are also skipped when the service is busy: if more than 200
 //! proposal requests are in flight (`IPFS_DURESS_THRESHOLD`) as a fetch
@@ -78,7 +78,7 @@
 //!
 //! Those checks are the indexer-agent's responsibility.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use derivative::Derivative;
@@ -104,6 +104,14 @@ pub(crate) const IPFS_PHASE_BUDGET: Duration = Duration::from_secs(40);
 /// Least time the linked-file phase gets even when the manifest fetch spent the
 /// whole budget, so a slow manifest cannot starve it to zero.
 pub(crate) const IPFS_FILE_PHASE_FLOOR: Duration = Duration::from_secs(10);
+
+/// Most distinct files a manifest may link. Real manifests link a few dozen; the cap
+/// bounds how much work 1 proposal can cause the indexer.
+pub(crate) const MAX_LINKED_FILES: usize = 1_000;
+
+/// Linked files verified at the same time, so 1 proposal cannot flood the IPFS node.
+/// Real manifests link a few dozen, so 64 verifies a typical one all at once.
+pub(crate) const IPFS_VERIFY_CONCURRENCY: usize = 64;
 
 /// Maximum number of IPFS fetch attempts (1 initial + 1 retry), sized with
 /// `IPFS_FETCH_TIMEOUT` so every attempt completes inside `IPFS_PHASE_BUDGET`.
@@ -378,14 +386,15 @@ impl GraphManifest {
             .flat_map(|m| m.abis.iter())
             .filter_map(|a| a.file.as_ref());
 
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
         for link in schema_link.chain(mapping_links).chain(abi_links) {
             let cid = link.path.strip_prefix("/ipfs/").unwrap_or(&link.path);
-            if !cid.is_empty() && !seen.contains(&cid) {
-                seen.push(cid);
+            if !cid.is_empty() && seen.insert(cid) {
+                files.push(cid);
             }
         }
-        seen
+        files
     }
 }
 

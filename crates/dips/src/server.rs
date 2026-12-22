@@ -160,7 +160,9 @@ fn reject_reason_from_error(err: &DipsError) -> RejectReason {
         DipsError::InvalidSignature(_) => RejectReason::InvalidSignature,
         DipsError::UnexpectedServiceProvider { .. } => RejectReason::UnexpectedServiceProvider,
         DipsError::UnsupportedMetadataVersion(_) => RejectReason::UnsupportedMetadataVersion,
-        DipsError::ManifestTooLarge { .. } => RejectReason::ManifestTooLarge,
+        DipsError::ManifestTooLarge { .. } | DipsError::TooManyLinkedFiles { .. } => {
+            RejectReason::ManifestTooLarge
+        }
         DipsError::CapacityExceeded { .. } => RejectReason::CapacityExceeded,
         // A re-sent proposal that conflicts or was already rejected: re-reject
         // without re-running the pipeline.
@@ -567,6 +569,21 @@ mod tests {
         let err = DipsError::ManifestTooLarge {
             file: "QmTest".to_string(),
             limit_bytes: 25 * 1024 * 1024,
+        };
+
+        // Act
+        let reason = super::reject_reason_from_error(&err);
+
+        // Assert
+        assert_eq!(reason, RejectReason::ManifestTooLarge);
+    }
+
+    #[test]
+    fn test_reject_reason_too_many_linked_files() {
+        // Arrange
+        let err = DipsError::TooManyLinkedFiles {
+            deployment_id: "QmTest".to_string(),
+            limit: 1_000,
         };
 
         // Act
