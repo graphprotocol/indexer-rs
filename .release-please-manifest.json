@@ -1,5 +1,5 @@
 {
-  "crates/graph-tally-agent": "3.0.0",
-  "crates/config": "3.0.0",
-  "crates/service": "3.0.0"
+  "crates/graph-tally-agent": "3.0.1",
+  "crates/config": "3.0.1",
+  "crates/service": "3.0.1"
 }
