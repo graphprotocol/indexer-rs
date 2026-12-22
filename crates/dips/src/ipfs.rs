@@ -109,7 +109,8 @@ pub(crate) const IPFS_FILE_PHASE_FLOOR: Duration = Duration::from_secs(10);
 pub(crate) const MAX_LINKED_FILES: usize = 1_000;
 
 /// Linked files verified at the same time, so 1 proposal cannot flood the IPFS node.
-pub(crate) const IPFS_VERIFY_CONCURRENCY: usize = 8;
+/// Real manifests link a few dozen, so 64 verifies a typical one all at once.
+pub(crate) const IPFS_VERIFY_CONCURRENCY: usize = 64;
 
 /// Maximum number of IPFS fetch attempts (1 initial + 1 retry), sized with
 /// `IPFS_FETCH_TIMEOUT` so every attempt completes inside `IPFS_PHASE_BUDGET`.

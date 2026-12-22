@@ -547,7 +547,7 @@ pub async fn validate_and_create_rca(
 
     // Files graph-node resolves at deploy time must be retrievable now, or accepting
     // creates an agreement the indexer can never serve. Checked last so cheaper
-    // rejections come first; a few at a time, within what remains of the IPFS budget.
+    // rejections come first; a limited number at a time, within what remains of the budget.
     let linked_files = manifest.linked_files();
     if linked_files.len() > ipfs::MAX_LINKED_FILES {
         return Err(DipsError::TooManyLinkedFiles {
@@ -1528,7 +1528,7 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
-    async fn test_validate_and_create_rca_verifies_linked_files_a_few_at_a_time() {
+    async fn test_validate_and_create_rca_verifies_linked_files_64_at_a_time() {
         // Arrange
         let service_provider = Address::repeat_byte(0x11);
         let rca = create_test_rca(
@@ -1538,7 +1538,7 @@ pub(crate) mod test {
             U256::from(100),
         );
         let fetcher = Arc::new(CountingIpfsFetcher {
-            links: 20,
+            links: 200,
             ..Default::default()
         });
         let ctx = context_with_fetcher(fetcher.clone());
@@ -1547,16 +1547,15 @@ pub(crate) mod test {
         let result =
             super::validate_and_create_rca(ctx, &service_provider, rca_to_wire_bytes(rca)).await;
 
-        // Assert: every file is verified, but never more than 8 at once.
+        // Assert: every file is verified, 64 at once and never more.
         assert!(result.is_ok(), "Expected acceptance, got: {:?}", result);
-        assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 20);
-        let peak = fetcher.peak_in_flight.load(Ordering::SeqCst);
-        assert!(peak <= 8, "{peak} linked files were verified at once");
+        assert_eq!(fetcher.verifications.load(Ordering::SeqCst), 200);
+        assert_eq!(fetcher.peak_in_flight.load(Ordering::SeqCst), 64);
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_validate_and_create_rca_slow_linked_files_report_how_far_they_got() {
-        // Arrange: 1,000 files at 1 second each cannot all be verified 8 at a time
+        // Arrange: 1,000 files at 5 seconds each cannot all be verified 64 at a time
         // within the 40 second budget.
         let service_provider = Address::repeat_byte(0x11);
         let rca = create_test_rca(
@@ -1567,7 +1566,7 @@ pub(crate) mod test {
         );
         let fetcher = Arc::new(CountingIpfsFetcher {
             links: 1_000,
-            extra_delay: Duration::from_secs(1),
+            extra_delay: Duration::from_secs(5),
             ..Default::default()
         });
         let ctx = context_with_fetcher(fetcher.clone());
