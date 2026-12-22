@@ -193,6 +193,7 @@ pub enum DipsError {
     InvalidSignature(String),
     #[error("RCA service provider {actual} does not match the expected address {expected}")]
     UnexpectedServiceProvider { expected: Address, actual: Address },
+    /// Its text reaches the proposal's sender, so it holds only the indexer's own words.
     #[error("cannot get subgraph manifest for {0}")]
     SubgraphManifestUnavailable(String),
     #[error("invalid subgraph id {0}")]
