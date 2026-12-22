@@ -359,8 +359,8 @@ fn kubo_cat_url(url: &str) -> anyhow::Result<Url> {
     // The URL stays out of these errors, since it can carry a password.
     let mut cat_url = Url::parse(url).context("invalid IPFS URL")?;
     anyhow::ensure!(
-        !cat_url.cannot_be_a_base(),
-        "IPFS URL has no host to send API calls to"
+        matches!(cat_url.scheme(), "http" | "https"),
+        "IPFS URL must start with http:// or https://"
     );
     cat_url.set_path("/api/v0/cat");
     cat_url.set_query(None);
@@ -692,13 +692,26 @@ mod test {
 
     #[test]
     fn bad_ipfs_url_errors_leave_the_url_out() {
-        // Arrange: 1 URL that does not parse and 1 with no host, both holding a password.
+        // Arrange: 1 URL that does not parse and 1 that is not HTTP, both holding a password.
         for url in ["http://user:secret@[::1", "mailto:user:secret@example.com"] {
             // Act
             let error = IpfsClient::new(url, Arc::new(AtomicUsize::new(0))).unwrap_err();
 
             // Assert
             assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn only_http_and_https_ipfs_urls_are_accepted() {
+        let new = |url| IpfsClient::new(url, Arc::new(AtomicUsize::new(0)));
+
+        for url in ["file:///tmp", "ftp://ipfs.example", "ws://ipfs.example"] {
+            let error = new(url).unwrap_err();
+            assert!(error.to_string().contains("http://"), "{url}: {error:#}");
+        }
+        for url in ["http://ipfs.example:5001", "https://ipfs.example/ipfs/"] {
+            assert!(new(url).is_ok(), "{url}");
         }
     }
 
