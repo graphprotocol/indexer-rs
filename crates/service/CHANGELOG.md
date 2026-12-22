@@ -6,6 +6,15 @@
 
 
 
+## [3.0.1](https://github.com/graphprotocol/indexer-rs/compare/indexer-service-rs-v3.0.0...indexer-service-rs-v3.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **service:** cap graph-node reply size on paid queries ([#1276](https://github.com/graphprotocol/indexer-rs/issues/1276)) ([c47a20c](https://github.com/graphprotocol/indexer-rs/commit/c47a20cd76e4a0e3d3d9385e10d70748a4fc6897))
+* **service:** cap reply size on status, health and network ([#1283](https://github.com/graphprotocol/indexer-rs/issues/1283)) ([da7da72](https://github.com/graphprotocol/indexer-rs/commit/da7da72f88c80ad10843a0a246875ec03d3e3392))
+* **service:** stop /cost callers growing the service's memory ([#1236](https://github.com/graphprotocol/indexer-rs/issues/1236)) ([2e36051](https://github.com/graphprotocol/indexer-rs/commit/2e360519d77f7cd387c54e8154c6756261378a2c))
+
 ## [3.0.0](https://github.com/graphprotocol/indexer-rs/compare/indexer-service-rs-v2.2.2...indexer-service-rs-v3.0.0) (2026-12-16)
 
 

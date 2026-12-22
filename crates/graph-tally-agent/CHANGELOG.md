@@ -4,6 +4,17 @@
 
 
 
+## [3.0.1](https://github.com/graphprotocol/indexer-rs/compare/graph-tally-agent-v3.0.0...graph-tally-agent-v3.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **agent:** retry a sender restart after a failed database read ([#1277](https://github.com/graphprotocol/indexer-rs/issues/1277)) ([5059f2d](https://github.com/graphprotocol/indexer-rs/commit/5059f2d3e41fc46c43899b19013a6a1cd3e258d5))
+* **agent:** retry a sender whose account fails to start ([#1284](https://github.com/graphprotocol/indexer-rs/issues/1284)) ([a4cd11d](https://github.com/graphprotocol/indexer-rs/commit/a4cd11de9f7f79d9bdf2cf5795bc156528bf42bc))
+* **agent:** stop 3 more database errors panicking the agent ([#1282](https://github.com/graphprotocol/indexer-rs/issues/1282)) ([53bc98f](https://github.com/graphprotocol/indexer-rs/commit/53bc98fdc7af8d29a55f628b39af81a2494728d3))
+* **agent:** stop the agent panicking when its database fails ([#1275](https://github.com/graphprotocol/indexer-rs/issues/1275)) ([45be4a1](https://github.com/graphprotocol/indexer-rs/commit/45be4a174a67d0c1af25411af58c79c8b70a8bd3))
+* **agent:** stop the agent when it cannot subscribe to receipts ([#1280](https://github.com/graphprotocol/indexer-rs/issues/1280)) ([318035f](https://github.com/graphprotocol/indexer-rs/commit/318035f83620fe36326d3c0abfe13ae930234bdd))
+
 ## [3.0.0](https://github.com/graphprotocol/indexer-rs/compare/graph-tally-agent-v2.2.2...graph-tally-agent-v3.0.0) (2026-12-17)
 
 
