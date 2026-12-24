@@ -274,6 +274,14 @@ role_subgraph_max_lag_secs = 1800
 # TCP-level balancer. Default: [] (trust no proxy).
 # trusted_proxies = ["10.0.0.5", "10.0.1.0/28"]
 
+# A sender without the agreement-manager role can still propose if it is the agreement's payer,
+# signs the proposal itself and holds escrow for you under the RecurringCollector. That escrow
+# must cover this many days of payment at the rates the proposal offers. Default 30.
+# escrow_floor_days = 30
+# The entity count those days are priced for, since a subgraph's real count is unknown until it
+# is indexed. Default 10000000 (10 million).
+# escrow_floor_entities = 10000000
+
 # The figures below are suggestions. suggested-min-grt-per-30-days.json, next to this file,
 # holds the same figures for dipper, which reads them to decide how high a price it accepts.
 [dips.min_grt_per_30_days]  # base rate component (per-network)

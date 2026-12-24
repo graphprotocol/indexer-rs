@@ -20,6 +20,7 @@ use indexer_config::{
 };
 use indexer_dips::{
     database::PsqlRcaStore,
+    escrow::EscrowFloor,
     ipfs::IpfsClient,
     price::PriceCalculator,
     proto::indexer::graphprotocol::indexer::dips::indexer_dips_service_server::{
@@ -131,8 +132,8 @@ pub async fn run() -> anyhow::Result<()> {
     let blockchain_chain_id = config.blockchain.chain_id as u64;
     let ipfs_url = config.service.ipfs_url.clone();
 
-    // V2 escrow accounts (used by DIPs) live in the network subgraph; no
-    // separate escrow subgraph is queried.
+    // Query-fee (V2) escrow accounts live in the network subgraph; no separate
+    // escrow subgraph is queried.
     let collector_address = config.blockchain.receipts_verifier_address_v2;
     let escrow_min_balance_grt_wei = config.subgraphs.network.escrow_min_balance_grt_wei.clone();
     let max_signers_per_payer = config.subgraphs.network.max_signers_per_payer;
@@ -182,6 +183,7 @@ pub async fn run() -> anyhow::Result<()> {
                         settings,
                         blockchain_chain_id,
                         indexing_payments_subgraph,
+                        network_subgraph,
                         &ipfs_url,
                         database.clone(),
                         indexer_address,
@@ -262,10 +264,12 @@ pub async fn run() -> anyhow::Result<()> {
 /// Initialize and start the DIPS gRPC server. Errors return to the caller,
 /// which runs the service without DIPs rather than letting an optional
 /// subsystem take down query serving.
+#[allow(clippy::too_many_arguments)]
 async fn start_dips(
     settings: DipsSettings<'_>,
     blockchain_chain_id: u64,
     indexing_payments_subgraph: &'static SubgraphClient,
+    network_subgraph: &'static SubgraphClient,
     ipfs_url: &Url,
     database: sqlx::PgPool,
     indexer_address: Address,
@@ -275,6 +279,7 @@ async fn start_dips(
         dips,
         recurring_collector,
         indexing_payments: _,
+        network,
         trusted_proxies,
     } = settings;
     let DipsConfig {
@@ -291,6 +296,8 @@ async fn start_dips(
         role_subgraph_max_lag_secs,
         max_new_agreements_per_24h,
         trusted_proxies: _,
+        escrow_floor_days,
+        escrow_floor_entities,
     } = dips;
 
     // Prefer the domain the deployed contract reports (EIP-5267) so it tracks
@@ -321,6 +328,8 @@ async fn start_dips(
         supported_networks = ?supported_networks,
         ipfs_url = %ipfs_url,
         max_new_agreements_per_24h = ?max_new_agreements_per_24h,
+        escrow_floor_days,
+        escrow_floor_entities,
         "DIPs configuration loaded"
     );
     for (network, grt) in min_grt_per_30_days.iter() {
@@ -392,6 +401,32 @@ async fn start_dips(
     )
     .await;
 
+    // A payer without the agreement-manager role may still propose if it holds enough escrow for
+    // this indexer under the RecurringCollector. Only balances are read from this watcher: the
+    // signer list it also loads belongs to the query-fee collector.
+    let escrow_source = match indexer_monitor::escrow_accounts_v2(
+        network_subgraph,
+        indexer_address,
+        network.config.syncing_interval_secs,
+        true,
+        recurring_collector,
+        network.escrow_min_balance_grt_wei.clone(),
+        network.max_signers_per_payer,
+    )
+    .await
+    {
+        Ok(watcher) => watcher,
+        // Proposals from agreement managers need no escrow, so keep serving them.
+        Err(error) => {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "Could not load RecurringCollector escrow balances from the network subgraph; \
+                 until a restart, payers without the agreement-manager role are refused"
+            );
+            indexer_monitor::empty_escrow_accounts_watcher()
+        }
+    };
+
     // Build server context
     let ctx = Arc::new(DipsServerContext {
         rca_store: Arc::new(PsqlRcaStore { pool: database }),
@@ -409,6 +444,11 @@ async fn start_dips(
         proposal_limiter: Arc::new(ProposalLimiter::new(Quota::per_second(
             DIPS_PROPOSAL_LIMIT_PER_SEC,
         ))),
+        escrow_source: Arc::new(escrow_source),
+        escrow_floor: EscrowFloor {
+            days: *escrow_floor_days,
+            assumed_entities: *escrow_floor_entities,
+        },
     });
 
     // Create DIPS server

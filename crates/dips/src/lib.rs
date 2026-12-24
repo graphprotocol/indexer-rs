@@ -32,7 +32,9 @@
 //!    agreement-manager role; this runs before anything in the agreement is
 //!    validated. The role set is read from the indexing-payments subgraph on an
 //!    interval and cached rather than read from chain per proposal, so subgraph
-//!    outages and lag change the answer (see [`trusted_signers`])
+//!    outages and lag change the answer (see [`trusted_signers`]). A signer without the
+//!    role is still admitted when it is the agreement's own payer and holds enough
+//!    escrow for this indexer, which reads the offered rates early (see [`escrow`])
 //! 2. **Service provider** - RCA is addressed to this indexer
 //! 3. **Timestamps** - Deadline and end time haven't passed
 //! 4. **Replay/idempotency** - Once the deterministic agreement id is derived,
@@ -50,8 +52,8 @@
 //! shared by every connection. One over it is answered with a `RESOURCE_EXHAUSTED` status, which
 //! the sender retries, and nothing after step 3 runs for it.
 //!
-//! Authorization is decided on the recovered signer, not on the payer address
-//! carried in the proposal. On-chain offer existence is not checked here: the
+//! Authorization is decided on the recovered signer. The payer address carried in
+//! the proposal counts only when it is that signer. On-chain offer existence is not checked here: the
 //! offer does not exist yet at proposal time, so the contract enforces it when
 //! the indexer-agent submits the `acceptIndexingAgreement` transaction.
 //!
@@ -61,6 +63,7 @@
 //! - [`store`] - Storage trait for RCA proposals
 //! - [`database`] - PostgreSQL implementation
 //! - [`trusted_signers`] - Signer authorization against the on-chain role holders
+//! - [`escrow`] - Escrow check for a payer proposing without the manager role
 //! - [`eip5267`] - EIP-5267 discovery of the RCA signing domain from RecurringCollector
 //! - [`ipfs`] - IPFS client for subgraph manifests
 //! - [`price`] - Minimum price enforcement
@@ -83,6 +86,7 @@ use thegraph_core::alloy::{
 #[cfg(feature = "db")]
 pub mod database;
 pub mod eip5267;
+pub mod escrow;
 pub mod inflight;
 pub mod ipfs;
 #[cfg(any(feature = "rpc", feature = "db"))]
@@ -239,6 +243,15 @@ pub enum DipsError {
     ReplayRejected { agreement_id: Uuid },
     #[error("agreement id {agreement_id} already stored with a different payload")]
     ReplayConflict { agreement_id: Uuid },
+    #[error(
+        "payer {payer} holds {balance} wei of escrow for this indexer, short of the {required} \
+         wei needed for this proposal and the payer's other live agreements"
+    )]
+    InsufficientEscrow {
+        payer: Address,
+        balance: U256,
+        required: U256,
+    },
 }
 
 #[cfg(feature = "rpc")]
@@ -328,6 +341,28 @@ pub(crate) fn try_extract_deployment_id(rca_bytes: &[u8]) -> Option<String> {
 /// Window over which the cap counts live agreements (pending or accepted).
 const CAPACITY_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// Decode an agreement's metadata and its pricing terms, which must be V1.
+fn decode_terms(
+    agreement: &RecurringCollectionAgreement,
+) -> Result<(AcceptIndexingAgreementMetadata, IndexingAgreementTermsV1), DipsError> {
+    let metadata = AcceptIndexingAgreementMetadata::abi_decode(agreement.metadata.as_ref())
+        .map_err(|e| {
+            DipsError::AbiDecoding(format!(
+                "Failed to decode AcceptIndexingAgreementMetadata: {e}"
+            ))
+        })?;
+
+    // Only support V1 terms (IndexingAgreementVersion.V1 = 0 in Solidity enum)
+    if metadata.version != 0 {
+        return Err(DipsError::UnsupportedMetadataVersion(metadata.version));
+    }
+
+    let terms = IndexingAgreementTermsV1::abi_decode(metadata.terms.as_ref()).map_err(|e| {
+        DipsError::AbiDecoding(format!("Failed to decode IndexingAgreementTermsV1: {e}"))
+    })?;
+    Ok((metadata, terms))
+}
+
 /// Validate and create a RecurringCollectionAgreement.
 ///
 /// Runs the 10 validation steps in the order the crate-level docs list them, from
@@ -352,17 +387,35 @@ pub async fn validate_and_create_rca(
         trusted_signers,
         max_new_agreements_per_24h,
         proposal_limiter,
+        escrow_source,
+        escrow_floor,
     } = ctx.as_ref();
 
     // Decode SignedRCA
     let signed_rca = SignedRecurringCollectionAgreement::abi_decode(rca_bytes.as_ref())
         .map_err(|e| DipsError::AbiDecoding(e.to_string()))?;
 
-    // Authenticate then authorize the sender: recover the EIP-712 signer, then
-    // require it to hold the on-chain agreement-manager role before doing any work.
+    // Authenticate then authorize the sender: recover the EIP-712 signer, then require it to
+    // hold the on-chain agreement-manager role, or to be the payer holding enough escrow.
     let signer = signed_rca.recover_signer(rca_domain)?;
     tracing::debug!(%signer, "recovered RCA signer");
-    trusted_signers.verify_trusted(signer).await?;
+    // A payer's terms are kept to check its escrow again below, against its other agreements.
+    let payer_terms = match trusted_signers.verify_trusted(signer).await {
+        Ok(()) => None,
+        Err(DipsError::SenderNotTrusted { .. }) if signer == signed_rca.agreement.payer => {
+            let (_, terms) = decode_terms(&signed_rca.agreement)?;
+            escrow::verify_payer_escrow(
+                escrow_source.as_ref(),
+                *escrow_floor,
+                price_calculator,
+                signed_rca.agreement.payer,
+                &terms,
+                &[],
+            )?;
+            Some(terms)
+        }
+        Err(error) => return Err(error),
+    };
 
     // Validate service provider
     signed_rca.validate(expected_service_provider)?;
@@ -384,7 +437,7 @@ pub async fn validate_and_create_rca(
         return Err(DipsError::AgreementExpired { ends_at, now });
     }
 
-    // Only here, once the proposal is from a trusted sender, for this indexer and still open, so
+    // Only here, once the proposal is from an admitted sender, for this indexer and still open, so
     // other senders cannot use up the limit. Before the store lookup and IPFS, which it protects.
     if !proposal_limiter.admit() {
         return Err(DipsError::ProposalLimitReached);
@@ -420,6 +473,23 @@ pub async fn validate_and_create_rca(
         }
     }
 
+    // One escrow balance backs all of a payer's agreements with this indexer. Read only past the
+    // limiter, as it loads every live proposal; like the capacity cap, proposals sent together
+    // may overshoot.
+    if let Some(terms) = &payer_terms {
+        let payer = signed_rca.agreement.payer;
+        let live = rca_store.live_payloads().await?;
+        let others = escrow::terms_of_payer(payer, &live, agreement_id);
+        escrow::verify_payer_escrow(
+            escrow_source.as_ref(),
+            *escrow_floor,
+            price_calculator,
+            payer,
+            terms,
+            &others,
+        )?;
+    }
+
     // Capacity safeguard: cap live agreements (pending or accepted) per rolling
     // 24h, checked before the IPFS fetch so an over-cap proposal costs no download.
     // Count-then-store isn't atomic, so concurrent proposals may overshoot slightly.
@@ -435,24 +505,7 @@ pub async fn validate_and_create_rca(
         }
     }
 
-    // Decode metadata
-    let metadata =
-        AcceptIndexingAgreementMetadata::abi_decode(signed_rca.agreement.metadata.as_ref())
-            .map_err(|e| {
-                DipsError::AbiDecoding(format!(
-                    "Failed to decode AcceptIndexingAgreementMetadata: {e}"
-                ))
-            })?;
-
-    // Only support V1 terms (IndexingAgreementVersion.V1 = 0 in Solidity enum)
-    if metadata.version != 0 {
-        return Err(DipsError::UnsupportedMetadataVersion(metadata.version));
-    }
-
-    // Decode terms
-    let terms = IndexingAgreementTermsV1::abi_decode(metadata.terms.as_ref()).map_err(|e| {
-        DipsError::AbiDecoding(format!("Failed to decode IndexingAgreementTermsV1: {e}"))
-    })?;
+    let (metadata, terms) = decode_terms(&signed_rca.agreement)?;
 
     // Convert bytes32 deployment ID to IPFS hash
     let deployment_id = bytes32_to_ipfs_hash(&metadata.subgraphDeploymentId.0);
@@ -615,6 +668,7 @@ pub(crate) mod test {
 
     use crate::{
         derive_agreement_id,
+        escrow::{EscrowFloor, StaticEscrow},
         ipfs::{EmptyNetworkIpfsFetcher, FailingIpfsFetcher, MockIpfsFetcher},
         price::PriceCalculator,
         rca_eip712_domain,
@@ -670,6 +724,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter,
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         })
     }
 
@@ -698,12 +754,152 @@ pub(crate) mod test {
             trusted_signers: Arc::new(StaticTrustedSigners::default()),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
         let rca_bytes = rca_to_wire_bytes(rca);
 
         let result = super::validate_and_create_rca(ctx, &service_provider, rca_bytes).await;
 
         assert!(matches!(result, Err(DipsError::SenderNotTrusted { .. })));
+    }
+
+    /// The floor the payer-escrow tests use: 1 day at the offered rates, no entities.
+    const ONE_DAY: EscrowFloor = EscrowFloor {
+        days: 1,
+        assumed_entities: 0,
+    };
+
+    /// A context whose trusted set is empty, so the test signer only gets in as a payer with escrow.
+    fn payer_escrow_ctx(escrow: StaticEscrow) -> Arc<DipsServerContext> {
+        Arc::new(DipsServerContext {
+            trusted_signers: Arc::new(StaticTrustedSigners::default()),
+            escrow_source: Arc::new(escrow),
+            escrow_floor: ONE_DAY,
+            ..(*create_test_context()).clone()
+        })
+    }
+
+    /// A proposal paid for by the test signer, and the escrow it needs under [`ONE_DAY`].
+    fn payer_signed_rca(service_provider: Address) -> (RecurringCollectionAgreement, U256) {
+        let rca = create_test_rca(
+            test_signer().address(),
+            service_provider,
+            U256::from(200),
+            U256::from(100),
+        );
+        let (_, terms) = super::decode_terms(&rca).unwrap();
+        let needed = ONE_DAY.required(&terms, &create_test_context().price_calculator);
+        (rca, needed)
+    }
+
+    #[tokio::test]
+    async fn payer_with_enough_escrow_is_admitted() {
+        let service_provider = Address::repeat_byte(0x11);
+        let (rca, needed) = payer_signed_rca(service_provider);
+        let escrow = StaticEscrow([(test_signer().address(), needed)].into_iter().collect());
+
+        let result = super::validate_and_create_rca(
+            payer_escrow_ctx(escrow),
+            &service_provider,
+            rca_to_wire_bytes(rca),
+        )
+        .await;
+
+        assert!(result.is_ok(), "got: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn payer_short_of_its_escrow_floor_is_refused() {
+        let service_provider = Address::repeat_byte(0x11);
+        let (rca, needed) = payer_signed_rca(service_provider);
+        let short = needed - U256::from(1);
+        let escrow = StaticEscrow([(test_signer().address(), short)].into_iter().collect());
+
+        let result = super::validate_and_create_rca(
+            payer_escrow_ctx(escrow),
+            &service_provider,
+            rca_to_wire_bytes(rca),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DipsError::InsufficientEscrow { balance, .. }) if balance == short),
+            "got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn payer_holding_no_escrow_is_refused() {
+        let service_provider = Address::repeat_byte(0x11);
+        let (rca, _) = payer_signed_rca(service_provider);
+
+        let result = super::validate_and_create_rca(
+            payer_escrow_ctx(StaticEscrow::default()),
+            &service_provider,
+            rca_to_wire_bytes(rca),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DipsError::InsufficientEscrow { .. })),
+            "got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn signer_is_not_admitted_on_another_payers_escrow() {
+        let service_provider = Address::repeat_byte(0x11);
+        let payer = Address::repeat_byte(0x42);
+        let rca = create_test_rca(payer, service_provider, U256::from(200), U256::from(100));
+        let escrow = StaticEscrow([(payer, U256::MAX)].into_iter().collect());
+
+        let result = super::validate_and_create_rca(
+            payer_escrow_ctx(escrow),
+            &service_provider,
+            rca_to_wire_bytes(rca),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DipsError::SenderNotTrusted { .. })),
+            "got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn payer_escrow_must_also_cover_its_live_agreements() {
+        let service_provider = Address::repeat_byte(0x11);
+        let (first, needed) = payer_signed_rca(service_provider);
+        let mut second = first.clone();
+        second.nonce = U256::from(2);
+        let escrow = StaticEscrow([(test_signer().address(), needed)].into_iter().collect());
+        let ctx = payer_escrow_ctx(escrow);
+        let send = |rca: &RecurringCollectionAgreement| {
+            super::validate_and_create_rca(
+                ctx.clone(),
+                &service_provider,
+                rca_to_wire_bytes(rca.clone()),
+            )
+        };
+
+        assert!(send(&first).await.is_ok());
+        let refused = send(&second).await;
+        assert!(
+            matches!(refused, Err(DipsError::InsufficientEscrow { required, .. }) if required == needed * U256::from(2)),
+            "got: {refused:?}"
+        );
+        // A re-send of the stored proposal is answered from the store, not counted twice.
+        assert!(send(&first).await.is_ok());
+
+        // Once the first agreement is no longer live, its escrow is free again.
+        let store = ctx
+            .rca_store
+            .as_any()
+            .downcast_ref::<InMemoryRcaStore>()
+            .unwrap();
+        store.data.write().await[0].3 = crate::store::STATUS_COMPLETED.to_string();
+        assert!(send(&second).await.is_ok());
     }
 
     /// Sign an RCA with the fixed test key over the test domain and ABI-encode
@@ -783,6 +979,9 @@ pub(crate) mod test {
             panic!("the store must not be reached");
         }
         async fn count_since(&self, _: std::time::Duration) -> Result<u64, DipsError> {
+            panic!("the store must not be reached");
+        }
+        async fn live_payloads(&self) -> Result<Vec<(uuid::Uuid, Vec<u8>)>, DipsError> {
             panic!("the store must not be reached");
         }
         fn as_any(&self) -> &dyn std::any::Any {
@@ -1179,6 +1378,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1356,6 +1557,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1397,6 +1600,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1437,6 +1642,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1635,6 +1842,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1673,6 +1882,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1711,6 +1922,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         let rca_bytes = rca_to_wire_bytes(rca);
@@ -1841,6 +2054,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         })
     }
 
@@ -2022,6 +2237,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: None,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         // Act
@@ -2062,6 +2279,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: Some(1),
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         });
 
         // Act
@@ -2087,6 +2306,8 @@ pub(crate) mod test {
             trusted_signers: trusted_signers_for_test(),
             max_new_agreements_per_24h: max,
             proposal_limiter: ProposalLimiter::unlimited(),
+            escrow_source: Arc::new(StaticEscrow::default()),
+            escrow_floor: EscrowFloor::NONE,
         })
     }
 
@@ -2127,6 +2348,10 @@ pub(crate) mod test {
             Err(DipsError::UnknownError(anyhow::anyhow!(
                 "count failed (test)"
             )))
+        }
+
+        async fn live_payloads(&self) -> Result<Vec<(uuid::Uuid, Vec<u8>)>, DipsError> {
+            self.0.live_payloads().await
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
