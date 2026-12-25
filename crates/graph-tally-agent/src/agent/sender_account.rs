@@ -326,6 +326,8 @@ pub struct State {
     /// This uses a simple algorithm where it increases by one in case
     /// of a success or decreases by half in case of a failure
     adaptive_limiter: AdaptiveLimiter,
+    /// Allocations with a RAV request that has not been answered yet
+    rav_requests_in_flight: HashSet<Address>,
 
     /// Watcher containing the escrow accounts
     escrow_accounts: Receiver<EscrowAccounts>,
@@ -569,6 +571,7 @@ impl State {
             })?;
         self.adaptive_limiter.acquire();
         self.sender_fee_tracker.start_rav_request(allocation_id);
+        self.rav_requests_in_flight.insert(allocation_id);
 
         Ok(())
     }
@@ -582,8 +585,16 @@ impl State {
         allocation_id: Address,
         rav_response: (UnaggregatedReceipts, anyhow::Result<Option<RavInformation>>),
     ) {
-        self.sender_fee_tracker.finish_rav_request(allocation_id);
         let (fees, rav_result) = rav_response;
+        if !self.rav_requests_in_flight.remove(&allocation_id) {
+            // The allocation stopped and its request was already released. A RAV it managed to
+            // create still counts, but its fees must not be tracked again.
+            if let Ok(Some(rav)) = rav_result {
+                self.update_rav(allocation_id, rav.value_aggregate);
+            }
+            return;
+        }
+        self.sender_fee_tracker.finish_rav_request(allocation_id);
         match rav_result {
             Ok(signed_rav) => {
                 self.sender_fee_tracker.ok_rav_request(allocation_id);
@@ -603,6 +614,14 @@ impl State {
             }
         };
         self.update_sender_fee(allocation_id, fees);
+    }
+
+    /// Gives back what a RAV request holds when its allocation stops before answering it.
+    fn release_rav_request(&mut self, allocation_id: Address) {
+        if self.rav_requests_in_flight.remove(&allocation_id) {
+            self.sender_fee_tracker.finish_rav_request(allocation_id);
+            self.adaptive_limiter.release();
+        }
     }
 
     fn update_rav(&mut self, allocation_id: Address, rav_value: u128) {
@@ -915,6 +934,7 @@ impl Actor for SenderAccount {
             sender_balance,
             retry_interval,
             adaptive_limiter: AdaptiveLimiter::new(INITIAL_RAV_REQUEST_CONCURRENT, 1..50),
+            rav_requests_in_flight: HashSet::new(),
             escrow_accounts,
             escrow_accounts_strict,
             network_subgraph,
@@ -1365,6 +1385,8 @@ impl Actor for SenderAccount {
                     return Ok(());
                 };
 
+                state.release_rav_request(allocation_id);
+
                 // remove from sender_fee_tracker
                 state.sender_fee_tracker.remove(allocation_id);
 
@@ -1439,8 +1461,13 @@ impl Actor for SenderAccount {
                     return Ok(());
                 };
 
+                let allocation_id = *allocation_id;
+
+                // The failed actor cannot answer a request it had in progress.
+                state.release_rav_request(allocation_id.address());
+
                 if let Err(error) = state
-                    .create_sender_allocation(myself.clone(), *allocation_id)
+                    .create_sender_allocation(myself.clone(), allocation_id)
                     .await
                 {
                     tracing::error!(
@@ -2049,6 +2076,64 @@ pub mod tests {
         tokio::time::sleep(BUFFER_DURATION).await;
 
         assert_not_triggered!(&triggered_rav_request);
+    }
+
+    /// An allocation can stop while its RAV request is still waiting for an answer. That request
+    /// must not keep a slot of the limiter, or count as fees being requested.
+    #[tokio::test]
+    async fn test_stopped_allocation_releases_its_rav_request() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) =
+            create_sender_account().pgpool(pgpool).call().await;
+
+        // The first allocation reports to another actor, so its request is never answered.
+        let (_unanswered, silent_sender) = create_mock_sender_account().await;
+        let (mock, first_triggered, _) =
+            MockSenderAllocation::new_with_triggered_rav_request(silent_sender);
+        let (first_allocation, _) = MockSenderAllocation::spawn_linked(
+            Some(format!("{prefix}:{}:{ALLOCATION_ID_0}", SENDER.1)),
+            mock,
+            (),
+            sender_account.get_cell(),
+        )
+        .await
+        .unwrap();
+        let (second_triggered, _, _) = create_mock_sender_allocation(
+            prefix,
+            SENDER.1,
+            ALLOCATION_ID_1,
+            sender_account.clone(),
+        )
+        .await;
+
+        let send = |allocation_id: Address, fees: ReceiptFees| {
+            sender_account
+                .cast(SenderAccountMessage::UpdateReceiptFees(
+                    AllocationId(CollectionId::from(allocation_id)),
+                    fees,
+                ))
+                .unwrap();
+        };
+        let receipt = || ReceiptFees::NewReceipt(TRIGGER_VALUE, get_current_timestamp_u64_ns());
+
+        send(ALLOCATION_ID_0, receipt());
+        tokio::time::sleep(BUFFER_DURATION).await;
+        send(ALLOCATION_ID_0, ReceiptFees::Retry);
+        flush_messages(&mut msg_receiver).await;
+        assert_triggered!(&first_triggered);
+
+        // Stop it without ever answering the request.
+        first_allocation.stop_and_wait(None, None).await.unwrap();
+        flush_messages(&mut msg_receiver).await;
+
+        send(ALLOCATION_ID_1, receipt());
+        tokio::time::sleep(BUFFER_DURATION).await;
+        send(ALLOCATION_ID_1, ReceiptFees::Retry);
+        flush_messages(&mut msg_receiver).await;
+        assert_triggered!(&second_triggered);
+
+        sender_account.stop_and_wait(None, None).await.unwrap();
     }
 
     #[tokio::test]
@@ -3360,6 +3445,7 @@ pub mod tests {
             sender_balance: U256::from(ESCROW_VALUE),
             retry_interval: RETRY_DURATION,
             adaptive_limiter: super::AdaptiveLimiter::new(1, 1..50),
+            rav_requests_in_flight: HashSet::new(),
             escrow_accounts: escrow_accounts.clone(),
             escrow_accounts_strict: escrow_accounts,
             network_subgraph: network_subgraph_without_server().await,
