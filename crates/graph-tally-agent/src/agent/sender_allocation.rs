@@ -450,7 +450,21 @@ where
             }
             SenderAllocationMessage::TriggerRavRequest => {
                 let rav_result = if state.unaggregated_fees.value > 0 {
-                    state.request_rav().await.map(|_| state.latest_rav.as_ref())
+                    let result = state.request_rav().await;
+                    if result.is_err() {
+                        // Notifications can arrive out of id order, and `NewReceipt` skips the
+                        // late ones. A successful RAV recounts from the database, so do the same
+                        // here: otherwise they stay uncounted while requests keep failing.
+                        match state.recalculate_all_unaggregated_fees().await {
+                            Ok(fees) => state.unaggregated_fees = fees,
+                            Err(err) => tracing::error!(
+                                error = %err,
+                                allocation_id = %state.allocation_id,
+                                "Error recalculating unaggregated fees after a failed RAV request",
+                            ),
+                        }
+                    }
+                    result.map(|_| state.latest_rav.as_ref())
                 } else {
                     Err(anyhow!("Unaggregated fee equals zero"))
                 };
@@ -1859,6 +1873,55 @@ mod tests {
 
         let _ = receiver.recv().await;
         assert_eq!(sender_allocation.get_status(), ActorStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn test_failed_rav_request_counts_receipts_without_a_notification() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let (mut receiver, sender_account_ref) = create_mock_sender_account().await;
+        let mut args = build_sender_allocation_args_with_balance(
+            test_db.pool.clone(),
+            sender_account_ref,
+            ESCROW_VALUE,
+        )
+        .await;
+        // Nothing listens here, so the RAV request fails.
+        args.sender_aggregator = GraphTallyAggregatorClient::new(
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+        );
+        let (sender_allocation, _) =
+            SenderAllocation::<Horizon>::spawn(None, SenderAllocation::default(), args)
+                .await
+                .unwrap();
+        flush_messages(&mut receiver).await;
+
+        for i in 1..10 {
+            let receipt = create_received_receipt_v2(&ALLOCATION_ID_0, &SIGNER.0, i, i, i.into());
+            let signed = receipt.signed_receipt().0.clone();
+            store_receipt(&test_db.pool, &signed).await.unwrap();
+        }
+        // Only the last one is notified, as if the others' notifications had arrived too late.
+        sender_allocation
+            .cast(SenderAllocationMessage::NewReceipt(
+                NewReceiptNotification {
+                    id: 9,
+                    collection_id: CollectionId::from(ALLOCATION_ID_0).encode_hex(),
+                    signer_address: SIGNER.1,
+                    timestamp_ns: 9,
+                    value: 9,
+                },
+            ))
+            .unwrap();
+        sender_allocation
+            .cast(SenderAllocationMessage::TriggerRavRequest)
+            .unwrap();
+
+        let fees = call!(
+            sender_allocation,
+            SenderAllocationMessage::GetUnaggregatedReceipts
+        )
+        .unwrap();
+        assert_eq!(fees.value, 45u128);
     }
 
     #[tokio::test]
