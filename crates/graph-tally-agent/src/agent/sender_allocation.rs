@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, ensure};
+use anyhow::{anyhow, ensure, Context as _};
 use bigdecimal::{num_bigint::BigInt, ToPrimitive};
 use graph_tally_core::{
     manager::adapters::{RavRead, RavStore, ReceiptDelete, ReceiptRead},
@@ -990,21 +990,28 @@ where
         reason: &str,
     ) -> anyhow::Result<()> {
         // Failed Ravs are stored as json, we don't need to have a copy of the table
-        // TODO update table name?
         sqlx::query(
             r#"
-                INSERT INTO scalar_tap_rav_requests_failed (
-                    allocation_id,
-                    sender_address,
+                INSERT INTO tap_horizon_rav_requests_failed (
+                    collection_id,
+                    payer,
+                    data_service,
+                    service_provider,
                     expected_rav,
                     rav_response,
                     reason
                 )
-                VALUES ($1, $2, $3, $4, $5)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
-        .bind(T::allocation_id_to_address(&self.allocation_id).encode_hex())
+        .bind(T::to_allocation_id_enum(&self.allocation_id).0.encode_hex())
         .bind(self.sender.encode_hex())
+        .bind(
+            self.data_service
+                .context("data_service should be available in Horizon mode")?
+                .encode_hex(),
+        )
+        .bind(self.indexer_address.encode_hex())
         .bind(serde_json::to_value(expected_rav)?)
         .bind(serde_json::to_value(rav)?)
         .bind(reason)
@@ -1770,6 +1777,16 @@ mod tests {
             .store_failed_rav(&signed_rav.message, &signed_rav, "test")
             .await
             .unwrap();
+
+        let collection_id: String =
+            sqlx::query_scalar("SELECT collection_id FROM tap_horizon_rav_requests_failed")
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            collection_id,
+            CollectionId::from(ALLOCATION_ID_0).encode_hex()
+        );
     }
 
     #[tokio::test]

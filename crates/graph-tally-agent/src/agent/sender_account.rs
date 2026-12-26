@@ -1249,8 +1249,11 @@ impl Actor for SenderAccount {
                         %allocation_id,
                         "There was an error while creating Sender Allocation."
                     );
+                } else {
+                    // Only remember allocations that exist, so that the next
+                    // `UpdateAllocationIds` retries the others.
+                    state.allocation_ids.insert(allocation_id);
                 }
-                state.allocation_ids.insert(allocation_id);
             }
             SenderAccountMessage::UpdateBalanceAndLastRavs(new_balance, non_final_last_ravs) => {
                 state.sender_balance = new_balance;
@@ -1434,13 +1437,14 @@ impl Actor for SenderAccount {
                     .allocation_ids
                     .iter()
                     .find(|id| id.address() == allocation_id)
+                    .copied()
                 else {
                     tracing::error!(%allocation_id, "Could not get allocation id type from state");
                     return Ok(());
                 };
 
                 if let Err(error) = state
-                    .create_sender_allocation(myself.clone(), *allocation_id)
+                    .create_sender_allocation(myself.clone(), allocation_id)
                     .await
                 {
                     tracing::error!(
@@ -1448,6 +1452,8 @@ impl Actor for SenderAccount {
                         %allocation_id,
                         "Error while recreating Sender Allocation."
                     );
+                    // Forget it, so that the next `UpdateAllocationIds` tries again.
+                    state.allocation_ids.remove(&allocation_id);
                 }
             }
             _ => {}
@@ -2015,6 +2021,54 @@ pub mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64
+    }
+
+    #[tokio::test]
+    async fn test_failed_allocation_creation_is_retried() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let (sender_account, mut msg_receiver, prefix, _, _, _) =
+            create_sender_account().pgpool(pgpool.clone()).call().await;
+        let allocation_id = AllocationId(CollectionId::from(ALLOCATION_ID_0));
+        let name = format!("{prefix}:{}:{ALLOCATION_ID_0}", SENDER.1);
+        let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+
+        // A starting allocation reads its receipts, so this makes creating it fail.
+        sqlx::query(sqlx::AssertSqlSafe(rename(
+            "tap_horizon_receipts",
+            "receipts_away",
+        )))
+        .execute(&pgpool)
+        .await
+        .unwrap();
+        sender_account
+            .cast(SenderAccountMessage::NewAllocationId(allocation_id))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+        assert!(ActorRef::<SenderAllocationMessage>::where_is(name.clone()).is_none());
+        sqlx::query(sqlx::AssertSqlSafe(rename(
+            "receipts_away",
+            "tap_horizon_receipts",
+        )))
+        .execute(&pgpool)
+        .await
+        .unwrap();
+
+        sender_account
+            .cast(SenderAccountMessage::UpdateAllocationIds(
+                [allocation_id].into(),
+            ))
+            .unwrap();
+        // Starting a real allocation reads the database, so wait for it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ActorRef::<SenderAllocationMessage>::where_is(name.clone()).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the allocation is created on the next update");
+
+        sender_account.stop_and_wait(None, None).await.unwrap();
     }
 
     #[tokio::test]
