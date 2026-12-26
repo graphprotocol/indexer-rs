@@ -194,6 +194,8 @@ fn clone_rav_result(
 pub enum SenderAccountMessage {
     /// Updates the sender balance and
     UpdateBalanceAndLastRavs(Balance, RavMap),
+    /// What has already been collected on chain for allocations with a non-final RAV
+    UpdateTokensCollected(RavMap),
     /// Spawn and Stop SenderAllocations that were added or removed
     /// in comparision with it current state and updates the state
     UpdateAllocationIds(HashSet<AllocationId>),
@@ -300,6 +302,10 @@ pub struct State {
     ///
     /// This is used to monitor both active allocations and closed but not redeemed.
     rav_tracker: SimpleFeeTracker,
+    /// Full value of each tracked RAV
+    rav_values: RavMap,
+    /// Amount already collected on chain, per allocation
+    tokens_collected: RavMap,
     /// Simple tracker used to monitor all invalid receipts ever.
     invalid_receipts_tracker: SimpleFeeTracker,
     /// Set containing current active allocations
@@ -606,10 +612,22 @@ impl State {
     }
 
     fn update_rav(&mut self, allocation_id: Address, rav_value: u128) {
-        self.rav_tracker.update(allocation_id, rav_value);
+        self.rav_values.insert(allocation_id, rav_value);
+        self.track_pending_rav(allocation_id);
+    }
+
+    /// A RAV's value covers everything the allocation has ever earned, so only the part that has
+    /// not been collected on chain is still pending.
+    fn track_pending_rav(&mut self, allocation_id: Address) {
+        let Some(rav_value) = self.rav_values.get(&allocation_id) else {
+            return;
+        };
+        let collected = self.tokens_collected.get(&allocation_id).copied();
+        let pending = rav_value.saturating_sub(collected.unwrap_or_default());
+        self.rav_tracker.update(allocation_id, pending);
         PENDING_RAV
             .with_label_values(&[&self.sender.to_string(), &allocation_id.to_string()])
-            .set(rav_value as f64);
+            .set(pending as f64);
     }
 
     fn update_sender_fee(
@@ -907,6 +925,8 @@ impl Actor for SenderAccount {
             prefix,
             sender_fee_tracker: SenderFeeTracker::new(config.rav_request_buffer),
             rav_tracker: SimpleFeeTracker::default(),
+            rav_values: HashMap::new(),
+            tokens_collected: HashMap::new(),
             invalid_receipts_tracker: SimpleFeeTracker::default(),
             allocation_ids: allocation_ids.clone(),
             scheduled_rav_request: None,
@@ -1276,6 +1296,8 @@ impl Actor for SenderAccount {
                     // if it's being tracked and we didn't receive any update from the non_final_last_ravs
                     // remove from the tracker
                     state.rav_tracker.remove(*allocation_id);
+                    state.rav_values.remove(allocation_id);
+                    state.tokens_collected.remove(allocation_id);
 
                     let _ = PENDING_RAV.remove_label_values(&[
                         &state.sender.to_string(),
@@ -1287,6 +1309,17 @@ impl Actor for SenderAccount {
                     state.update_rav(allocation_id, value);
                 }
                 // now that balance and rav tracker is updated, check
+                match (state.denied, state.deny_condition_reached()) {
+                    (true, false) => state.remove_from_denylist().await?,
+                    (false, true) => state.add_to_denylist().await?,
+                    (_, _) => {}
+                }
+            }
+            SenderAccountMessage::UpdateTokensCollected(tokens_collected) => {
+                for (allocation_id, collected) in tokens_collected {
+                    state.tokens_collected.insert(allocation_id, collected);
+                    state.track_pending_rav(allocation_id);
+                }
                 match (state.denied, state.deny_condition_reached()) {
                     (true, false) => state.remove_from_denylist().await?,
                     (false, true) => state.add_to_denylist().await?,
@@ -1648,6 +1681,25 @@ async fn update_balance_and_last_ravs(
         })
         .collect::<HashMap<_, _>>();
 
+    // Sent first, so that the balance below is judged against what is still pending.
+    match tokens_collected(&pgpool, config, network_subgraph, sender_id).await {
+        Ok(collected) => {
+            if let Err(e) = myself.cast(SenderAccountMessage::UpdateTokensCollected(collected)) {
+                tracing::error!(
+                    "Error while updating collected tokens for sender {}: {:?}",
+                    sender_id,
+                    e
+                );
+            }
+        }
+        // The values from the last successful query stay in place.
+        Err(error) => tracing::warn!(
+            sender = %sender_id,
+            %error,
+            "Could not load the tokens collected on the sender's RAVs"
+        ),
+    }
+
     // Update the allocation_ids
     myself
         .cast(SenderAccountMessage::UpdateBalanceAndLastRavs(
@@ -1661,6 +1713,49 @@ async fn update_balance_and_last_ravs(
                 e
             );
         });
+}
+
+/// How much has been collected on chain for each of the sender's allocations with a non-final RAV.
+async fn tokens_collected(
+    pgpool: &PgPool,
+    config: &SenderAccountConfig,
+    network_subgraph: &SubgraphClient,
+    sender_id: Address,
+) -> anyhow::Result<RavMap> {
+    use indexer_query::graph_tally_tokens_collected::{self, GraphTallyTokensCollectedQuery};
+
+    let collection_ids: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT collection_id::text
+        FROM tap_horizon_ravs
+        WHERE payer = $1
+        AND service_provider = $2
+        AND data_service = $3
+        AND NOT final;
+    "#,
+    )
+    .bind(sender_id.encode_hex())
+    .bind(config.indexer_address.encode_hex())
+    .bind(config.subgraph_service_address.encode_hex())
+    .fetch_all(pgpool)
+    .await?;
+
+    let mut collected = RavMap::new();
+    for batch in collection_ids.chunks(200) {
+        let response = network_subgraph
+            .query::<GraphTallyTokensCollectedQuery, _>(graph_tally_tokens_collected::Variables {
+                payer: sender_id.encode_hex(),
+                receiver: config.indexer_address.encode_hex(),
+                collection_ids: Some(batch.iter().map(|id| format!("0x{id}")).collect()),
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        for entry in response.graph_tally_tokens_collecteds {
+            let collection_id = CollectionId::from_str(&entry.collection_id)?;
+            collected.insert(AllocationId(collection_id).address(), entry.tokens.parse()?);
+        }
+    }
+    Ok(collected)
 }
 
 /// Force initialization of all LazyLock metrics in this module.
@@ -2690,6 +2785,64 @@ pub mod tests {
         sender_account.stop_and_wait(None, None).await.unwrap();
     }
 
+    /// Value already collected on chain is no longer owed, so it must not count against the
+    /// sender's balance.
+    #[tokio::test]
+    async fn test_collected_rav_value_is_not_pending() {
+        let test_db = test_assets::setup_shared_test_db().await;
+        let pgpool = test_db.pool;
+        let signed_rav = create_rav_v2(
+            *CollectionId::from(ALLOCATION_ID_0),
+            SIGNER.0.clone(),
+            4,
+            ESCROW_VALUE,
+        );
+        store_rav_v2_with_options()
+            .pgpool(&pgpool)
+            .signed_rav(signed_rav)
+            .sender(SENDER.1)
+            .last(false)
+            .final_rav(false)
+            .call()
+            .await
+            .unwrap();
+
+        let mock_server = MockServer::start().await;
+        mock_server
+            .register(
+                Mock::given(method("POST"))
+                    .and(body_string_contains("graphTallyTokensCollecteds"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                        "graphTallyTokensCollecteds": [{
+                            "collectionId":
+                                format!("0x{}", CollectionId::from(ALLOCATION_ID_0).encode_hex()),
+                            "tokens": ESCROW_VALUE.to_string(),
+                        }]
+                    }}))),
+            )
+            .await;
+
+        let (sender_account, mut msg_receiver, _, _, _, _) = create_sender_account()
+            .pgpool(pgpool)
+            .max_amount_willing_to_lose_grt(u128::MAX)
+            .network_subgraph_endpoint(&mock_server.uri())
+            .call()
+            .await;
+        flush_messages(&mut msg_receiver).await;
+
+        sender_account
+            .cast(SenderAccountMessage::UpdateRav(RavInformation {
+                allocation_id: ALLOCATION_ID_0,
+                value_aggregate: ESCROW_VALUE,
+            }))
+            .unwrap();
+        flush_messages(&mut msg_receiver).await;
+
+        assert!(!wait_for_deny_state(&sender_account, false).await);
+
+        sender_account.stop_and_wait(None, None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_thawing_deposit_process() {
         let test_db = test_assets::setup_shared_test_db().await;
@@ -3352,6 +3505,8 @@ pub mod tests {
             prefix: None,
             sender_fee_tracker: super::SenderFeeTracker::new(config.rav_request_buffer),
             rav_tracker: super::SimpleFeeTracker::default(),
+            rav_values: HashMap::new(),
+            tokens_collected: HashMap::new(),
             invalid_receipts_tracker: super::SimpleFeeTracker::default(),
             allocation_ids: HashSet::new(),
             scheduled_rav_request: None,
