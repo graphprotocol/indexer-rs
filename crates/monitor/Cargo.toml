@@ -22,6 +22,7 @@ bip39.workspace = true
 webpki-root-certs.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 test-assets = { path = "../test-assets" }
 test-log.workspace = true
