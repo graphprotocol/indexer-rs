@@ -129,6 +129,26 @@ If you are migrating from an older stack, use the [Migration Configuration Guide
 - Use environment variables to override sensitive settings like database credentials or API tokens where applicable.
 
 
+### Starting while your network subgraph is down
+
+indexer-service and graph-tally-agent can start while your own network subgraph is unavailable, as long as they have a remote endpoint to query:
+
+```toml
+[subgraphs.network]
+# A network subgraph endpoint that does not depend on your graph-node.
+query_url = "https://example.com/network-subgraph"
+# Only if that endpoint needs authentication.
+# query_auth_token = "..."
+# Your local deployment of the network subgraph.
+deployment_id = "Qm..."
+```
+
+With `deployment_id` set, both binaries prefer the local deployment and fall back to `query_url`. Keep in mind:
+
+- At startup, each binary checks the local deployment's status on your graph-node. If that check fails, for example because graph-node cannot be reached or does not report the deployment, the local deployment is not used until the process is restarted. Every query goes to `query_url`, even after your graph-node recovers.
+- If the check succeeds but the deployment is unhealthy or not synced, queries go to `query_url` until a later status check shows it is healthy and synced again. No restart is needed.
+- The data from `query_url` must be no older than `max_data_staleness_mins`.
+
 ### Migrations
 
 - `postgres_url` is required to be set to the same database as `indexer-agent`;
