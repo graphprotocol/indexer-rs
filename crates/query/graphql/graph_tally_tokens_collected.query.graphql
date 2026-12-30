@@ -1,0 +1,17 @@
+query GraphTallyTokensCollectedQuery(
+  $payer: Bytes!
+  $receiver: Bytes!
+  $collectionIds: [Bytes!]
+) {
+  graphTallyTokensCollecteds(
+    first: 1000
+    where: {
+      payer_: { id: $payer }
+      receiver_: { id: $receiver }
+      collectionId_in: $collectionIds
+    }
+  ) {
+    collectionId
+    tokens
+  }
+}

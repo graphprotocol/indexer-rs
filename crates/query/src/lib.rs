@@ -191,6 +191,23 @@ pub mod payments_escrow_transactions_redeem {
     pub use payments_escrow_transactions_redeem_query::*;
 }
 
+pub mod graph_tally_tokens_collected {
+    use graphql_client::GraphQLQuery;
+    type BigInt = String;
+    type Bytes = String;
+
+    #[derive(GraphQLQuery)]
+    #[graphql(
+        schema_path = "graphql/network.schema.graphql",
+        query_path = "graphql/graph_tally_tokens_collected.query.graphql",
+        response_derives = "Debug",
+        variables_derives = "Clone"
+    )]
+    pub struct GraphTallyTokensCollectedQuery;
+
+    pub use graph_tally_tokens_collected_query::*;
+}
+
 pub mod agreement_manager_roles {
     use graphql_client::GraphQLQuery;
     type Bytes = String;
