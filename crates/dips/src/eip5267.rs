@@ -15,6 +15,7 @@ use thegraph_core::alloy::{
     rpc::types::TransactionRequest,
     sol,
     sol_types::{Eip712Domain, SolCall},
+    transports::http::reqwest::Url,
 };
 
 sol! {
@@ -75,7 +76,37 @@ pub async fn fetch_rca_eip712_domain(
     Ok(domain)
 }
 
+/// Calls `eip712Domain()`, with `rpc_url` cut down to its origin in any error, since the HTTP
+/// client names the full URL and its path or query can hold an API key.
 async fn call_eip712_domain(rpc_url: &str, recurring_collector: Address) -> anyhow::Result<Bytes> {
+    call_eip712_domain_unredacted(rpc_url, recurring_collector)
+        .await
+        .map_err(|err| anyhow::anyhow!(without_rpc_url(format!("{err:#}"), rpc_url)))
+}
+
+/// `message` with every form of `rpc_url` the HTTP client may print replaced by its origin.
+fn without_rpc_url(message: String, rpc_url: &str) -> String {
+    let Ok(url) = Url::parse(rpc_url) else {
+        return message.replace(rpc_url, "dips.rpc_url");
+    };
+    let origin = format!("{}/…", url.origin().ascii_serialization());
+    // The client sends any user name and password as a header, and names the URL without them.
+    let mut without_login = url.clone();
+    let _ = without_login.set_username("");
+    let _ = without_login.set_password(None);
+    [
+        rpc_url.to_string(),
+        url.to_string(),
+        without_login.to_string(),
+    ]
+    .iter()
+    .fold(message, |message, form| message.replace(form, &origin))
+}
+
+async fn call_eip712_domain_unredacted(
+    rpc_url: &str,
+    recurring_collector: Address,
+) -> anyhow::Result<Bytes> {
     let provider = ProviderBuilder::new()
         .connect(rpc_url)
         .await
@@ -283,6 +314,30 @@ mod tests {
                 "id": body["id"],
                 "result": format!("0x{}", hex::encode(&self.result)),
             }))
+        }
+    }
+
+    /// RPC providers often put an API key in the URL's path, and the HTTP client names the URL in
+    /// its errors, which the service logs.
+    #[tokio::test]
+    async fn test_call_eip712_domain_keeps_the_rpc_url_path_out_of_errors() {
+        // Arrange: a port that was just free refuses the connection.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        for rpc_url in [
+            format!("http://127.0.0.1:{port}/v3/SECRET_API_KEY"),
+            format!("http://user:SECRET_PASSWORD@127.0.0.1:{port}/v3/SECRET_API_KEY"),
+        ] {
+            // Act
+            let err = call_eip712_domain(&rpc_url, collector()).await.unwrap_err();
+
+            // Assert
+            let err = format!("{err:#}");
+            assert!(!err.contains("SECRET"), "got: {err}");
+            assert!(err.contains(&format!("127.0.0.1:{port}")), "got: {err}");
         }
     }
 
