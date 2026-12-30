@@ -3844,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "graph-tally-agent"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4701,7 +4701,7 @@ dependencies = [
 
 [[package]]
 name = "indexer-config"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "bigdecimal",
  "bip39",
@@ -4807,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "indexer-service-rs"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-graphql",
