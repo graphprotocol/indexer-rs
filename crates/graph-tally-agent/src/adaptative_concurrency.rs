@@ -60,6 +60,11 @@ impl AdaptiveLimiter {
         self.in_flight < self.current_limit
     }
 
+    /// Frees the slot of a request that will never be answered, leaving the limit as it is.
+    pub fn release(&mut self) {
+        self.in_flight -= 1;
+    }
+
     /// Callback function that removes in_flight counter
     /// and if the current limit is lower than the provided
     /// limit, increase the current limit by 1.
