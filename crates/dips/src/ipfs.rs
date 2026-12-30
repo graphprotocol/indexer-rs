@@ -80,10 +80,11 @@
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use anyhow::Context;
 use async_trait::async_trait;
 use derivative::Derivative;
-use futures::TryStreamExt;
-use ipfs_api_backend_hyper::{IpfsApi, TryFromUri};
+use http_body_util::BodyExt;
+use reqwest::{redirect, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::{
@@ -130,6 +131,13 @@ pub(crate) const IPFS_MAX_MANIFEST_BYTES: usize = 25 * 1024 * 1024;
 /// the cost of failing proposals whose one attempt hits a transient error.
 pub(crate) const IPFS_DURESS_THRESHOLD: usize = 200;
 
+/// Most bytes of a non-200 reply's body read for the local log. Kubo's JSON
+/// errors fit well inside this; the rest of a longer body is never read.
+const IPFS_ERROR_BODY_MAX_BYTES: usize = 1024;
+
+/// Trailer in which Kubo reports an error it hit after it had started sending a file.
+const KUBO_STREAM_ERROR_TRAILER: &str = "x-stream-error";
+
 #[async_trait]
 pub trait IpfsFetcher: Send + Sync + std::fmt::Debug {
     async fn fetch(&self, file: &str) -> Result<GraphManifest, DipsError>;
@@ -149,18 +157,46 @@ impl<T: IpfsFetcher> IpfsFetcher for Arc<T> {
     }
 }
 
+/// Kubo RPC client for the one call DIPs makes, `cat`. HTTPS uses rustls and trusts
+/// the host's root certificates plus the Mozilla roots built into the binary.
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct IpfsClient {
     #[derivative(Debug = "ignore")]
-    client: ipfs_api_backend_hyper::IpfsClient,
+    http: reqwest::Client,
+    /// The node's `/api/v0/cat` endpoint. Kept out of `Debug` because a
+    /// configured URL can carry credentials.
+    #[derivative(Debug = "ignore")]
+    cat_url: Url,
     inflight: InflightCounter,
 }
 
 impl IpfsClient {
     pub fn new(url: &str, inflight: InflightCounter) -> anyhow::Result<Self> {
-        let client = ipfs_api_backend_hyper::IpfsClient::from_str(url)?;
-        Ok(Self { client, inflight })
+        let cat_url = kubo_cat_url(url)?;
+        // reqwest reads the host's store but bundles no roots, so add Mozilla's. A host
+        // without a CA bundle then still gets a client.
+        let bundled_roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
+            reqwest::Certificate::from_der(cert).expect("a bundled root certificate is DER")
+        });
+        let http = reqwest::Client::builder()
+            .tls_backend_rustls()
+            .tls_certs_merge(bundled_roots)
+            // A redirect is a failed fetch, not something to follow.
+            .redirect(redirect::Policy::none())
+            // A fresh HTTP/1.1 connection for every fetch, so a connection the
+            // node closed while it sat idle cannot fail an attempt.
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            // Reach the node directly even when HTTP(S)_PROXY is set for other traffic.
+            .no_proxy()
+            .build()
+            .context("failed to build the IPFS HTTP client")?;
+        Ok(Self {
+            http,
+            cat_url,
+            inflight,
+        })
     }
 
     pub(crate) fn max_attempts(&self) -> u32 {
@@ -241,24 +277,70 @@ fn cannot_change(error: &DipsError) -> bool {
 }
 
 impl IpfsClient {
-    /// Fetch with timeout wrapper.
-    async fn fetch_with_timeout(&self, file: &str) -> Result<GraphManifest, DipsError> {
-        let fetch_future = async {
-            let mut stream = self.client.cat(file.as_ref());
-            let mut content: Vec<u8> = Vec::new();
-            while let Some(chunk) = stream
-                .try_next()
-                .await
-                .map_err(|e| DipsError::SubgraphManifestUnavailable(format!("{file}: {e}")))?
-            {
-                content.extend_from_slice(&chunk);
-                if content.len() > IPFS_MAX_MANIFEST_BYTES {
+    /// Make the Kubo RPC `cat` call for `file` and return the reply once it is
+    /// known to be a 200, for the caller to stream its body.
+    async fn cat(&self, file: &str) -> Result<reqwest::Response, DipsError> {
+        let response = self
+            .http
+            .post(self.cat_url.clone())
+            .query(&[("arg", file)])
+            .send()
+            .await
+            .map_err(|e| transport_error(file, e))?;
+
+        let status = response.status();
+        if status != StatusCode::OK {
+            let reason = error_reason(response).await;
+            tracing::warn!(file = %file, %status, reason = %reason, "IPFS node refused a call");
+            // Only the status reaches the proposal's sender: a proxy in front of the node
+            // can answer with its own page, naming hosts.
+            return Err(DipsError::SubgraphManifestUnavailable(format!(
+                "{file}: IPFS API returned {status}"
+            )));
+        }
+        Ok(response)
+    }
+
+    /// Stream `file`, passing each chunk to `on_chunk`. Fails once the file passes the size
+    /// cap, or if the node stops partway, which Kubo reports only in a trailer after a 200.
+    async fn read_file(
+        &self,
+        file: &str,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Result<(), DipsError> {
+        // Read by frame, since `Response::chunk` drops trailers.
+        let mut body = reqwest::Body::from(self.cat(file).await?);
+        let mut total: usize = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| transport_error(file, e))?;
+            if let Some(chunk) = frame.data_ref() {
+                total += chunk.len();
+                if total > IPFS_MAX_MANIFEST_BYTES {
                     return Err(DipsError::ManifestTooLarge {
                         file: file.to_string(),
                         limit_bytes: IPFS_MAX_MANIFEST_BYTES,
                     });
                 }
+                on_chunk(chunk);
+            } else if let Some(reason) = frame
+                .trailers_ref()
+                .and_then(|trailers| trailers.get(KUBO_STREAM_ERROR_TRAILER))
+            {
+                tracing::warn!(file = %file, reason = ?reason, "IPFS node stopped partway through a file");
+                return Err(DipsError::SubgraphManifestUnavailable(format!(
+                    "{file}: the IPFS node stopped partway through the file"
+                )));
             }
+        }
+        Ok(())
+    }
+
+    /// Fetch with timeout wrapper.
+    async fn fetch_with_timeout(&self, file: &str) -> Result<GraphManifest, DipsError> {
+        let fetch_future = async {
+            let mut content: Vec<u8> = Vec::new();
+            self.read_file(file, |chunk| content.extend_from_slice(chunk))
+                .await?;
 
             let manifest: GraphManifest = serde_yaml::from_slice(&content)
                 .map_err(|e| DipsError::InvalidSubgraphManifest(format!("{file}: {e}")))?;
@@ -279,26 +361,7 @@ impl IpfsClient {
     /// Stream a linked file to prove it is retrievable, counting bytes against
     /// the cap and discarding them so peak memory is one chunk, not the file.
     async fn verify_with_timeout(&self, file: &str) -> Result<(), DipsError> {
-        let verify_future = async {
-            let mut stream = self.client.cat(file.as_ref());
-            let mut total: usize = 0;
-            while let Some(chunk) = stream
-                .try_next()
-                .await
-                .map_err(|e| DipsError::SubgraphManifestUnavailable(format!("{file}: {e}")))?
-            {
-                total += chunk.len();
-                if total > IPFS_MAX_MANIFEST_BYTES {
-                    return Err(DipsError::ManifestTooLarge {
-                        file: file.to_string(),
-                        limit_bytes: IPFS_MAX_MANIFEST_BYTES,
-                    });
-                }
-            }
-            Ok(())
-        };
-
-        tokio::time::timeout(IPFS_FETCH_TIMEOUT, verify_future)
+        tokio::time::timeout(IPFS_FETCH_TIMEOUT, self.read_file(file, |_| ()))
             .await
             .map_err(|_| {
                 DipsError::SubgraphManifestUnavailable(format!(
@@ -306,6 +369,90 @@ impl IpfsClient {
                     IPFS_FETCH_TIMEOUT.as_secs()
                 ))
             })?
+    }
+}
+
+/// The Kubo RPC `cat` endpoint of the node at `url`: its scheme, host and port
+/// with the path `/api/v0/cat`. Any path, query or fragment on `url` is dropped.
+fn kubo_cat_url(url: &str) -> anyhow::Result<Url> {
+    // The URL stays out of these errors, since it can carry a password.
+    let mut cat_url = Url::parse(url).context("invalid IPFS URL")?;
+    anyhow::ensure!(
+        matches!(cat_url.scheme(), "http" | "https"),
+        "IPFS URL must start with http:// or https://"
+    );
+    cat_url.set_path("/api/v0/cat");
+    cat_url.set_query(None);
+    cat_url.set_fragment(None);
+    Ok(cat_url)
+}
+
+/// A request that failed in transport. Its whole chain of causes goes to the local log, since
+/// reqwest's own message leaves out why (refused, reset, TLS). The sender gets only the kind:
+/// a cause can name hosts, such as a TLS error listing a certificate's names.
+fn transport_error(file: &str, error: reqwest::Error) -> DipsError {
+    use std::fmt::Write;
+
+    let kind = if error.is_timeout() {
+        "the IPFS node timed out"
+    } else if error.is_connect() {
+        "could not connect to the IPFS node"
+    } else if error.is_body() || error.is_decode() {
+        "the IPFS node's reply broke off"
+    } else {
+        "the request to the IPFS node failed"
+    };
+    let error = error.without_url();
+    let mut cause = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(next) = source {
+        // Writing to a String cannot fail.
+        let _ = write!(cause, ": {next}");
+        source = next.source();
+    }
+    tracing::warn!(file = %file, cause = %cause, "IPFS request failed");
+    DipsError::SubgraphManifestUnavailable(format!("{file}: {kind}"))
+}
+
+/// Why the node refused a call, read from the start of its reply's body.
+async fn error_reason(mut response: reqwest::Response) -> String {
+    let mut body: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = IPFS_ERROR_BODY_MAX_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() >= room {
+                    truncated = chunk.len() > room;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return format!("body unreadable ({})", e.without_url()),
+        }
+    }
+    error_reason_from_body(&body, truncated)
+}
+
+/// The `Message` of Kubo's JSON error, `{"Message": "...", "Code": 0, "Type": "error"}`. Any
+/// other body, such as a proxy's HTML page, is described by its size only.
+fn error_reason_from_body(body: &[u8], truncated: bool) -> String {
+    #[derive(Deserialize)]
+    struct KuboError {
+        #[serde(rename = "Message")]
+        message: String,
+    }
+
+    if body.is_empty() {
+        return "empty body".to_string();
+    }
+    if truncated {
+        return format!("reply over {IPFS_ERROR_BODY_MAX_BYTES} bytes that is not a Kubo error");
+    }
+    match serde_json::from_slice::<KuboError>(body) {
+        Ok(error) => error.message,
+        Err(_) => format!("{}-byte reply that is not a Kubo error", body.len()),
     }
 }
 
@@ -511,11 +658,342 @@ mod test {
         Arc,
     };
 
-    use crate::ipfs::{
-        DataSource, FailingIpfsFetcher, GraphManifest, IpfsClient, IpfsFetcher, MockIpfsFetcher,
-        IPFS_DURESS_THRESHOLD, IPFS_FETCH_TIMEOUT, IPFS_FILE_PHASE_FLOOR, IPFS_MAX_ATTEMPTS,
-        IPFS_PHASE_BUDGET, IPFS_RETRY_BASE_DELAY,
+    use tracing_test::traced_test;
+    use wiremock::{
+        matchers::{method, path, query_param},
+        Mock, MockBuilder, MockServer, ResponseTemplate,
     };
+
+    use crate::{
+        ipfs::{
+            error_reason_from_body, DataSource, FailingIpfsFetcher, GraphManifest, IpfsClient,
+            IpfsFetcher, MockIpfsFetcher, IPFS_DURESS_THRESHOLD, IPFS_FETCH_TIMEOUT,
+            IPFS_FILE_PHASE_FLOOR, IPFS_MAX_ATTEMPTS, IPFS_MAX_MANIFEST_BYTES, IPFS_PHASE_BUDGET,
+            IPFS_RETRY_BASE_DELAY,
+        },
+        DipsError,
+    };
+
+    const CID: &str = "QmSCM39NPLAjNQXsnkqq6H8z8KBi5YkfYyApPYLQbbC2kb";
+
+    /// A client for the mock node with the in-flight count set to `inflight`.
+    /// The `/ipfs/` path is there to show a configured path is dropped.
+    fn client_for(server: &MockServer, inflight: usize) -> IpfsClient {
+        let url = format!("{}/ipfs/", server.uri());
+        IpfsClient::new(&url, Arc::new(AtomicUsize::new(inflight))).unwrap()
+    }
+
+    /// The Kubo RPC call the client makes for `cid`.
+    fn kubo_cat(cid: &str) -> MockBuilder {
+        Mock::given(method("POST"))
+            .and(path("/api/v0/cat"))
+            .and(query_param("arg", cid))
+    }
+
+    #[test]
+    fn error_reason_keeps_only_the_message_of_a_kubo_error() {
+        // Arrange
+        let kubo = br#"{"Message":"merkledag: not found","Code":0,"Type":"error"}"#;
+        let html = b"<html>502 Bad Gateway</html>";
+        let long = [b'a'; 1024];
+
+        // Act + Assert
+        assert_eq!(error_reason_from_body(kubo, false), "merkledag: not found");
+        assert_eq!(
+            error_reason_from_body(html, false),
+            "28-byte reply that is not a Kubo error"
+        );
+        assert_eq!(
+            error_reason_from_body(&long, true),
+            "reply over 1024 bytes that is not a Kubo error"
+        );
+        assert_eq!(error_reason_from_body(b"", false), "empty body");
+    }
+
+    #[test]
+    fn bad_ipfs_url_errors_leave_the_url_out() {
+        // Arrange: 1 URL that does not parse and 1 that is not HTTP, both holding a password.
+        for url in ["http://user:secret@[::1", "mailto:user:secret@example.com"] {
+            // Act
+            let error = IpfsClient::new(url, Arc::new(AtomicUsize::new(0))).unwrap_err();
+
+            // Assert
+            assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn only_http_and_https_ipfs_urls_are_accepted() {
+        let new = |url| IpfsClient::new(url, Arc::new(AtomicUsize::new(0)));
+
+        for url in ["file:///tmp", "ftp://ipfs.example", "ws://ipfs.example"] {
+            let error = new(url).unwrap_err();
+            assert!(error.to_string().contains("http://"), "{url}: {error:#}");
+        }
+        for url in ["http://ipfs.example:5001", "https://ipfs.example/ipfs/"] {
+            assert!(new(url).is_ok(), "{url}");
+        }
+    }
+
+    /// Builds the IPFS client. The next test runs this on its own, in a process that finds no
+    /// CA certificates on the system.
+    #[test]
+    #[ignore = "run by client_builds_without_system_ca_certificates"]
+    fn build_client_without_system_ca_certificates() {
+        IpfsClient::new("https://ipfs.example.com/", Arc::new(AtomicUsize::new(0))).unwrap();
+    }
+
+    /// A host or image without a CA bundle must still get an IPFS client, as the service's
+    /// other HTTP clients do.
+    #[test]
+    fn client_builds_without_system_ca_certificates() {
+        // Arrange: this test binary again, in a child process so the empty CA settings stay there.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "ipfs::test::build_client_without_system_ca_certificates",
+            ])
+            .args(["--ignored", "--nocapture"])
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env_remove("SSL_CERT_DIR");
+
+        // Act
+        let output = child.output().unwrap();
+
+        // Assert
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the client was not built: {stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_and_verify_read_the_file_through_kubo_cat() {
+        // Arrange
+        let server = MockServer::start().await;
+        kubo_cat(CID)
+            .respond_with(ResponseTemplate::new(200).set_body_string(MANIFEST))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, 0);
+
+        // Act
+        let manifest = client.fetch(CID).await.unwrap();
+        let verified = client.verify_file(CID).await;
+
+        // Assert
+        assert_eq!(manifest.network(), Some("scroll"));
+        assert!(verified.is_ok(), "{verified:?}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_and_verify_stop_one_byte_past_the_size_cap() {
+        // Arrange: above the duress threshold each call makes 1 attempt, which
+        // keeps the retry pause out of this test.
+        let server = MockServer::start().await;
+        let over_cap = vec![b'a'; IPFS_MAX_MANIFEST_BYTES + 1];
+        kubo_cat("QmAtCap")
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b'a'; IPFS_MAX_MANIFEST_BYTES]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        kubo_cat("QmOverCap")
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(over_cap))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, IPFS_DURESS_THRESHOLD + 1);
+
+        // Act
+        let at_cap = client.verify_file("QmAtCap").await;
+        let fetched_over_cap = client.fetch("QmOverCap").await;
+        let verified_over_cap = client.verify_file("QmOverCap").await;
+
+        // Assert
+        assert!(at_cap.is_ok(), "{at_cap:?}");
+        for result in [fetched_over_cap.map(|_| ()), verified_over_cap] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(DipsError::ManifestTooLarge { file, limit_bytes })
+                        if file == "QmOverCap" && *limit_bytes == IPFS_MAX_MANIFEST_BYTES
+                ),
+                "{result:?}"
+            );
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn non_200_reply_is_unavailable_with_its_status_and_is_retried() {
+        // Arrange
+        let server = MockServer::start().await;
+        kubo_cat(CID)
+            .respond_with(
+                ResponseTemplate::new(500).set_body_string(
+                    r#"{"Message":"merkledag: not found","Code":0,"Type":"error"}"#,
+                ),
+            )
+            .expect(IPFS_MAX_ATTEMPTS as u64)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, 0);
+
+        // Act
+        let result = client.fetch(CID).await;
+
+        // Assert
+        let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+            panic!("expected SubgraphManifestUnavailable, got {result:?}");
+        };
+        assert!(message.starts_with(CID), "{message}");
+        assert!(message.contains("500 Internal Server Error"), "{message}");
+        // Kubo's reason goes to the local log only, not to the proposal's sender.
+        assert!(!message.contains("merkledag"), "{message}");
+        assert!(logs_contain("merkledag: not found"));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_proxy_error_page_reaches_neither_the_sender_nor_the_log() {
+        // Arrange: a proxy in front of the node answers with its own page, naming a host.
+        let page = "<html><h1>502 Bad Gateway</h1>upstream ipfs-0.internal:5001</html>";
+        let server = MockServer::start().await;
+        kubo_cat(CID)
+            .respond_with(ResponseTemplate::new(502).set_body_string(page))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, IPFS_DURESS_THRESHOLD + 1);
+
+        // Act
+        let result = client.verify_file(CID).await;
+
+        // Assert
+        let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+            panic!("expected SubgraphManifestUnavailable, got {result:?}");
+        };
+        assert!(message.contains("502 Bad Gateway"), "{message}");
+        assert!(!message.contains("ipfs-0.internal"), "{message}");
+        assert!(!logs_contain("ipfs-0.internal"));
+        assert!(logs_contain(&format!(
+            "{}-byte reply that is not a Kubo error",
+            page.len()
+        )));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn redirect_is_a_failed_fetch_and_is_not_followed() {
+        // Arrange: 1 attempt under duress, so the cat call is expected exactly once.
+        let server = MockServer::start().await;
+        kubo_cat(CID)
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", "/elsewhere/api/v0/cat"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/elsewhere/api/v0/cat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(MANIFEST))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = client_for(&server, IPFS_DURESS_THRESHOLD + 1);
+
+        // Act
+        let result = client.fetch(CID).await;
+
+        // Assert
+        assert!(
+            matches!(&result, Err(DipsError::SubgraphManifestUnavailable(m)) if m.contains("307")),
+            "{result:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn connection_failure_tells_the_sender_its_kind_and_logs_its_cause() {
+        // Arrange: a port nothing listens on once its listener is dropped.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/ipfs/");
+        let client =
+            IpfsClient::new(&url, Arc::new(AtomicUsize::new(IPFS_DURESS_THRESHOLD + 1))).unwrap();
+
+        // Act
+        let result = client.verify_file(CID).await;
+
+        // Assert
+        let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+            panic!("expected SubgraphManifestUnavailable, got {result:?}");
+        };
+        assert!(!message.contains("127.0.0.1"), "{message}");
+        assert!(message.contains("could not connect"), "{message}");
+        // The causes can name hosts, such as a TLS error listing a certificate's names.
+        assert!(!message.contains("refused"), "{message}");
+        assert!(logs_contain("Connection refused"));
+    }
+
+    /// The URL of a node that answers every call with 200 and part of a file, then reports in a
+    /// trailer that it could not send the rest. The mock server cannot send trailers.
+    async fn node_that_stops_partway() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let part = "dataSources:\n  - network: scroll\n";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nTrailer: X-Stream-Error\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{part}\r\n0\r\nX-Stream-Error: block was not found\r\n\r\n",
+            part.len()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_file_the_node_stops_sending_partway_is_a_failed_fetch() {
+        // Arrange: the part that arrives is a valid manifest on its own.
+        let url = node_that_stops_partway().await;
+        let client =
+            IpfsClient::new(&url, Arc::new(AtomicUsize::new(IPFS_DURESS_THRESHOLD + 1))).unwrap();
+
+        // Act
+        let fetched = client.fetch(CID).await.map(|_| ());
+        let verified = client.verify_file(CID).await;
+
+        // Assert
+        for result in [fetched, verified] {
+            let Err(DipsError::SubgraphManifestUnavailable(message)) = result else {
+                panic!("expected SubgraphManifestUnavailable, got {result:?}");
+            };
+            assert!(message.contains("stopped partway"), "{message}");
+            assert!(!message.contains("block was not found"), "{message}");
+        }
+        assert!(logs_contain("block was not found"));
+    }
 
     #[test]
     fn ipfs_worst_case_fits_default_proxy_timeouts() {
